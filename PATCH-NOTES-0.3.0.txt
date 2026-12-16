@@ -1,0 +1,11 @@
+ExdiVBox 0.3.0 — legacy EXDI ABI replacement
+
+- Replaced the v3 IeXdiServer3 COM surface with the original IeXdiServer IID from Microsoft's XP SP1 exdi.idl.
+- Exposes the legacy IeXdiX86Context IID and the legacy 220-byte CONTEXT_X86 layout.
+- Retained the verified 0.2.3 GDB/RSP backend and its target.xml register mapping.
+- Added a MIDL-generated proxy/stub build and AppID DllSurrogate registration for legacy out-of-process activation.
+- Added a COM surrogate activation probe and registry-backed settings because dllhost does not inherit the WinDbg process environment.
+- Changed the launcher to historical exdi:clsid syntax, without the InProc parameter rejected by WinDbg 6.12.
+- x86 guest inspection only. No AMD64 context exists in the XP SP1 legacy IDL.
+- Still halted/read-only: run, stepping, memory/register writes, physical memory, breakpoints, and reboot are not implemented.
+- WinDbg 6.12 COM activation and cross-process marshaling remain to be validated. The MIDL proxy/stub build and the VS2019 projects have not been executed with MSVC in this environment.

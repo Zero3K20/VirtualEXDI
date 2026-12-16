@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files"><UniqueIdentifier>{235C6B76-DC1F-4819-8F73-B9BEFDA8E118}</UniqueIdentifier></Filter>
+    <Filter Include="Header Files"><UniqueIdentifier>{BB813128-9681-47D1-B45A-D1752B8CAC7E}</UniqueIdentifier></Filter>
+    <Filter Include="Other Files"><UniqueIdentifier>{4ACF4442-4C6B-4810-AFE2-F6D289315FC5}</UniqueIdentifier></Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\ComProbe.cpp"><Filter>Source Files</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\ExdiLegacyAbi.h"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+</Project>

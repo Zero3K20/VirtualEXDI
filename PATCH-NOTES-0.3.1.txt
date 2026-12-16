@@ -1,0 +1,7 @@
+ExdiVBox 0.3.1 build-system correction
+
+- Added ExdiVBoxProxy as a first-class Visual Studio solution project.
+- ExdiVBox depends on ExdiVBoxProxy, so solution builds generate the MIDL proxy/stub first.
+- Removed the post-build event from ExdiVBox.vcxproj; the script is invoked by the proxy project.
+- Removed rpcndr.lib from the proxy link inputs. The generated proxy uses the RPC runtime import libraries rpcrt4.lib and rpcns4.lib plus uuid.lib; rpcndr.lib is not a standard import library in the installed Windows SDK toolchain.
+- No EXDI COM implementation or GDB/RSP transport code was changed.

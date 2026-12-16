@@ -1,0 +1,127 @@
+import "oaidl.idl";
+import "ocidl.idl";
+
+typedef __int64 ADDRESS_TYPE;
+typedef ADDRESS_TYPE* PADDRESS_TYPE;
+
+typedef enum _RUN_STATUS_TYPE { rsRunning, rsHalted, rsError, rsUnknown } RUN_STATUS_TYPE;
+typedef enum _HALT_REASON_TYPE { hrNone, hrUser, hrException, hrBp, hrStep, hrUnknown } HALT_REASON_TYPE;
+typedef enum _CBP_KIND { cbptAlgo, cbptHW, cbptSW } CBP_KIND;
+typedef enum _DATA_ACCESS_TYPE { daWrite = 0, daRead = 1, daBoth = 2 } DATA_ACCESS_TYPE;
+typedef enum _MEM_TYPE { mtVirtual, mtPhysicalOrPeriIO, mtContext } MEM_TYPE;
+typedef enum _EXCEPTION_DEFAULT_ACTION_TYPE { edaIgnore, edaNotify, edaStop } EXCEPTION_DEFAULT_ACTION_TYPE;
+
+typedef struct _EXCEPTION_TYPE { DWORD dwCode; ADDRESS_TYPE Address; } EXCEPTION_TYPE;
+typedef struct _EXCEPTION_DESCRIPTION_TYPE { DWORD dwExceptionCode; EXCEPTION_DEFAULT_ACTION_TYPE efd; wchar_t szDescription[60]; } EXCEPTION_DESCRIPTION_TYPE;
+typedef struct _DEBUG_ACCESS_CAPABILITIES_STRUCT {
+    BOOL fWriteCBPWhileRunning; BOOL fReadCBPWhileRunning;
+    BOOL fWriteDBPWhileRunning; BOOL fReadDBPWhileRunning;
+    BOOL fWriteVMWhileRunning; BOOL fReadVMWhileRunning;
+    BOOL fWritePMWhileRunning; BOOL fReadPMWhileRunning;
+    BOOL fWriteRegWhileRunning; BOOL fReadRegWhileRunning;
+} DEBUG_ACCESS_CAPABILITIES_STRUCT;
+typedef struct _GLOBAL_TARGET_INFO_STRUCT {
+    DWORD TargetProcessorFamily;
+    DEBUG_ACCESS_CAPABILITIES_STRUCT dbc;
+    LPOLESTR szTargetName;
+    LPOLESTR szProbeName;
+} GLOBAL_TARGET_INFO_STRUCT;
+typedef struct _BREAKPOINT_SUPPORT_TYPE {
+    BOOL fCodeBpBypassCountSupported; BOOL fDataBpBypassCountSupported;
+    BOOL fDataBpSupported; BOOL fDataBpMaskableAddress; BOOL fDataBpMaskableData;
+    BOOL fDataBpDataWidthSpecifiable; BOOL fDataBpReadWriteSpecifiable; BOOL fDataBpDataMatchSupported;
+} BREAKPOINT_SUPPORT_TYPE;
+const DWORD SIZE_OF_80387_REGISTERS_IN_BYTES = 80;
+typedef struct _CONTEXT_X86 {
+    struct { BOOL fSegmentRegs; BOOL fControlRegs; BOOL fIntegerRegs; BOOL fFloatingPointRegs; BOOL fDebugRegs; } RegGroupSelection;
+    DWORD SegCs; DWORD SegSs; DWORD SegGs; DWORD SegFs; DWORD SegEs; DWORD SegDs;
+    DWORD EFlags; DWORD Ebp; DWORD Eip; DWORD Esp;
+    DWORD Eax; DWORD Ebx; DWORD Ecx; DWORD Edx; DWORD Esi; DWORD Edi;
+    DWORD ControlWord; DWORD StatusWord; DWORD TagWord; DWORD ErrorOffset; DWORD ErrorSelector; DWORD DataOffset; DWORD DataSelector;
+    BYTE RegisterArea[SIZE_OF_80387_REGISTERS_IN_BYTES]; DWORD Cr0NpxState;
+    DWORD Dr0; DWORD Dr1; DWORD Dr2; DWORD Dr3; DWORD Dr6; DWORD Dr7;
+} CONTEXT_X86;
+
+interface IeXdiCodeBreakpoint;
+interface IeXdiDataBreakpoint;
+interface IeXdiEnumCodeBreakpoint;
+interface IeXdiEnumDataBreakpoint;
+interface IeXdiClientNotifyRunChg;
+interface IeXdiClientNotifyMemChg;
+
+[object, uuid(47486F67-6461-6C65-5844-495352435201), pointer_default(ref)]
+interface IeXdiServer : IUnknown {
+    HRESULT GetTargetInfo([out] GLOBAL_TARGET_INFO_STRUCT* pgti);
+    HRESULT SetDebugMode([in] DWORD dwModeBitField);
+    HRESULT GetExceptionDescriptionList([in] DWORD dwNbElementToReturn, [out, size_is(dwNbElementToReturn)] EXCEPTION_DESCRIPTION_TYPE* pedTable, [out] DWORD* pdwNbTotalExceptionInList);
+    HRESULT GetErrorDescription([in] HRESULT ErrorCode, [out] LPOLESTR* pszErrorDesc);
+    HRESULT SetWaitOnConcurentUse([in] BOOL fNewWaitOnConcurentUseFlag);
+    HRESULT GetRunStatus([out] RUN_STATUS_TYPE* persCurrent, [out] HALT_REASON_TYPE* pehrCurrent, [out] ADDRESS_TYPE* pCurrentExecAddress, [out] DWORD* pdwExceptionCode);
+    HRESULT GetLastException([out] EXCEPTION_TYPE* pexLast);
+    HRESULT Run();
+    HRESULT Halt();
+    HRESULT DoSingleStep();
+    HRESULT DoMultipleStep([in] DWORD dwNbInstructions);
+    HRESULT DoRangeStep([in] ADDRESS_TYPE FirstAddress, [in] ADDRESS_TYPE LastAddress);
+    HRESULT Reboot();
+    HRESULT GetBpSupport([out] BREAKPOINT_SUPPORT_TYPE* pbps);
+    HRESULT GetNbCodeBpAvail([out] DWORD* pdwNbHwCodeBpAvail, [out] DWORD* pdwNbSwCodeBpAvail);
+    HRESULT GetNbDataBpAvail([out] DWORD* pdwNbDataBpAvail);
+    HRESULT AddCodeBreakpoint([in] ADDRESS_TYPE Address, [in] CBP_KIND cbpk, [in] MEM_TYPE mt, [in] DWORD dwExecMode, [in] DWORD dwTotalBypassCount, [out] IeXdiCodeBreakpoint** ppieXdiCodeBreakpoint);
+    HRESULT DelCodeBreakpoint([in] IeXdiCodeBreakpoint* pieXdiCodeBreakpoint);
+    HRESULT AddDataBreakpoint([in] ADDRESS_TYPE Address, [in] ADDRESS_TYPE AddressMask, [in] DWORD dwData, [in] DWORD dwDataMask, [in] BYTE bAccessWidth, [in] MEM_TYPE mt, [in] BYTE bAddressSpace, [in] DATA_ACCESS_TYPE da, [in] DWORD dwTotalBypassCount, [out] IeXdiDataBreakpoint** ppieXdiDataBreakpoint);
+    HRESULT DelDataBreakpoint([in] IeXdiDataBreakpoint* pieXdiDataBreakpoint);
+    HRESULT EnumAllCodeBreakpoints([out] IeXdiEnumCodeBreakpoint** ppieXdiEnumCodeBreakpoint);
+    HRESULT EnumAllDataBreakpoints([out] IeXdiEnumDataBreakpoint** ppieXdiEnumDataBreakpoint);
+    HRESULT EnumCodeBreakpointsInAddrRange([in] ADDRESS_TYPE FirstAddress, [in] ADDRESS_TYPE LastAddress, [out] IeXdiEnumCodeBreakpoint** ppieXdiEnumCodeBreakpoint);
+    HRESULT EnumDataBreakpointsInAddrRange([in] ADDRESS_TYPE FirstAddress, [in] ADDRESS_TYPE LastAddress, [out] IeXdiEnumDataBreakpoint** ppieXdiEnumDataBreakpoint);
+    HRESULT StartNotifyingRunChg([in] IeXdiClientNotifyRunChg* pieXdiClientNotifyRunChg, [out] DWORD* pdwConnectionCookie);
+    HRESULT StopNotifyingRunChg([in] DWORD dwConnectionCookie);
+    HRESULT ReadVirtualMemory([in] ADDRESS_TYPE Address, [in] DWORD dwNbElemToRead, [in] BYTE bAccessWidth, [out, size_is(dwNbElemToRead * (((bAccessWidth - 1) >> 3) + 1))] BYTE* pbReadBuffer, [out] DWORD* pdwNbElementEffectRead);
+    HRESULT WriteVirtualMemory([in] ADDRESS_TYPE Address, [in] DWORD dwNbElemToWrite, [in] BYTE bAccessWidth, [in, size_is(dwNbElemToWrite * (((bAccessWidth - 1) >> 3) + 1))] const BYTE* pbWriteBuffer, [out] DWORD* pdwNbElementEffectWritten);
+    HRESULT ReadPhysicalMemoryOrPeriphIO([in] ADDRESS_TYPE Address, [in] BYTE bAddressSpace, [in] DWORD dwNbElemToRead, [in] BYTE bAccessWidth, [out, size_is(dwNbElemToRead * (((bAccessWidth - 1) >> 3) + 1))] BYTE* pbReadBuffer);
+    HRESULT WritePhysicalMemoryOrPeriphIO([in] ADDRESS_TYPE Address, [in] BYTE bAddressSpace, [in] DWORD dwNbElemToWrite, [in] BYTE bAccessWidth, [in, size_is(dwNbElemToWrite * (((bAccessWidth - 1) >> 3) + 1))] const BYTE* pbWriteBuffer);
+    HRESULT StartNotifyingMemChg([in] IeXdiClientNotifyMemChg* pieXdiClientNotifyMemChg, [out] DWORD* pdwConnectionCookie);
+    HRESULT StopNotifyingMemChg([in] DWORD dwConnectionCookie);
+    HRESULT Ioctl([in] DWORD dwBuffInSize, [in, size_is(dwBuffInSize)] const BYTE* pbBufferIn, [in] DWORD dwBuffOutSize, [out] DWORD* pdwEffectBuffOutSize, [out, size_is(dwBuffOutSize), length_is(*pdwEffectBuffOutSize)] BYTE* pbBufferOut);
+};
+
+[object, uuid(47486F67-6461-6C65-5844-495358383643), pointer_default(ref)]
+interface IeXdiX86Context : IUnknown {
+    HRESULT GetContext([in, out] CONTEXT_X86* pContext);
+    HRESULT SetContext([in] CONTEXT_X86 Context);
+};
+
+[object, uuid(47486F67-6461-6C65-5844-49434E525343), pointer_default(ref)]
+interface IeXdiClientNotifyRunChg : IUnknown {
+    HRESULT NotifyRunStateChange([in] RUN_STATUS_TYPE ersCurrent, [in] HALT_REASON_TYPE ehrCurrent, [in] ADDRESS_TYPE CurrentExecAddress, [in] DWORD dwExceptionCode);
+};
+[object, uuid(47486F67-6461-6C65-5844-49434E4D4300), pointer_default(ref)]
+interface IeXdiClientNotifyMemChg : IUnknown {
+    HRESULT NotifyMemoryChange([in] MEM_TYPE mtChanged, [in] ADDRESS_TYPE Address, [in] BYTE bAddressSpace, [in] DWORD dwNbElemChanged, [in] BYTE bAccessWidth);
+};
+
+// Full interface declarations are included for correct COM proxy generation.
+// This server reports zero breakpoint resources and returns E_NOTIMPL for these.
+[object, uuid(47486F67-6461-6C65-5844-495342507401), pointer_default(ref)]
+interface IeXdiCodeBreakpoint : IUnknown {
+    HRESULT GetAttributes([out] PADDRESS_TYPE pAddress, [out] CBP_KIND* pcbpk, [out] MEM_TYPE* pmt, [out] DWORD* pdwExecMode, [out] DWORD* pdwTotalBypassCount, [out] DWORD* pdwBypassedOccurences, [out] BOOL* pfEnabled);
+    HRESULT SetState([in] BOOL fEnabled, [in] BOOL fResetBypassedOccurences);
+};
+[object, uuid(47486F67-6461-6C65-5844-495357507400), pointer_default(ref)]
+interface IeXdiDataBreakpoint : IUnknown {
+    HRESULT GetAttributes([out] PADDRESS_TYPE pAddress, [out] PADDRESS_TYPE pAddressMask, [out] DWORD* pdwData, [out] DWORD* pdwDataMask, [out] BYTE* pbAccessWidth, [out] MEM_TYPE* pmt, [out] BYTE* pbAddressSpace, [out] DATA_ACCESS_TYPE* pda, [out] DWORD* pdwTotalBypassCount, [out] DWORD* pdwBypassedOccurences, [out] BOOL* pfEnabled);
+    HRESULT SetState([in] BOOL fEnabled, [in] BOOL fResetBypassedOccurences);
+};
+[object, uuid(47486F67-6461-6C65-5844-495345425074), pointer_default(ref)]
+interface IeXdiEnumCodeBreakpoint : IUnknown {
+    HRESULT Next([in] DWORD celt, [out, size_is(celt), length_is(*pceltFetched)] IeXdiCodeBreakpoint* apieXdiCodeBreakpoint[], [out] DWORD* pceltFetched);
+    HRESULT Skip([in] DWORD celt); HRESULT Reset(); HRESULT GetCount([out] DWORD* pcelt);
+    HRESULT GetNext([out] IeXdiCodeBreakpoint** ppieXdiCodeBreakpoint); HRESULT DisableAll(); HRESULT EnableAll();
+};
+[object, uuid(47486F67-6461-6C65-5844-495345575074), pointer_default(ref)]
+interface IeXdiEnumDataBreakpoint : IUnknown {
+    HRESULT Next([in] DWORD celt, [out, size_is(celt), length_is(*pceltFetched)] IeXdiDataBreakpoint* apieXdiDataBreakpoint[], [out] DWORD* pceltFetched);
+    HRESULT Skip([in] DWORD celt); HRESULT Reset(); HRESULT GetCount([out] DWORD* pcelt);
+    HRESULT GetNext([out] IeXdiDataBreakpoint** ppieXdiDataBreakpoint); HRESULT DisableAll(); HRESULT EnableAll();
+};

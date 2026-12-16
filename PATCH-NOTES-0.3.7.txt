@@ -1,0 +1,15 @@
+ExdiVBox 0.3.7 — EXDI initialization diagnostics
+
+- Added an experimental success path for legacy IOCTL 0x8665 when the request
+  is exactly one DWORD. The call returns S_OK, reports zero returned bytes,
+  and leaves the 12-byte output buffer zero-filled. This is a controlled
+  compatibility experiment based on a third-party trace that accepted the
+  same request with S_OK; the third-party output payload was not captured.
+  It is not presented as a verified definition of the private IOCTL contract.
+- Expanded GetContext diagnostics to log CS, SS, GS, FS, ES, and DS, in
+  addition to EIP, ESP, and EFLAGS. Register retrieval/mapping is unchanged.
+- No GDB/RSP transport, memory-access, target-description, or register mapping
+  behavior was otherwise changed.
+
+Build/test status: source archive only. A Visual Studio 2019 build and live
+WinDbg test have not been performed in this environment.

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files"><UniqueIdentifier>{3D8CE1E4-BE2C-4C06-AD89-AF4E7354C053}</UniqueIdentifier></Filter>
+    <Filter Include="Header Files"><UniqueIdentifier>{D496BF18-E5B1-4BFF-B834-8700A4D6727F}</UniqueIdentifier></Filter>
+    <Filter Include="Other Files"><UniqueIdentifier>{6FD24BAE-A4C2-48FB-818D-45A59C6FF955}</UniqueIdentifier></Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\GdbProbe.cpp"><Filter>Source Files</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Rsp.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\TcpStream.h"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+</Project>

@@ -1,0 +1,116 @@
+#pragma once
+// Legacy EXDI 1.0 ABI declarations transcribed from Microsoft's XP SP1 exdi.idl.
+// Original: https://github.com/tongzx/nt5src/blob/master/Source/XPSP1/NT/sdktools/debuggers/exdi/exdi.idl
+// Keep method order and native pointer signatures exactly aligned with that IDL.
+#include <windows.h>
+#include <objbase.h>
+#include <unknwn.h>
+#include <cstddef>
+#pragma pack(push, 8)
+using ADDRESS_TYPE = LONGLONG;
+constexpr HRESULT EXDI_E_NOTIMPL = static_cast<HRESULT>(0xE0824001L);
+constexpr HRESULT EXDI_E_NOLASTEXCEPTION = static_cast<HRESULT>(0xE0820002L);
+constexpr HRESULT EXDI_E_ACCESSVIOLATION = static_cast<HRESULT>(0xE0820008L);
+constexpr HRESULT EXDI_E_COMMUNICATION = static_cast<HRESULT>(0xE0820001L);
+
+enum RUN_STATUS_TYPE { rsRunning, rsHalted, rsError, rsUnknown };
+enum HALT_REASON_TYPE { hrNone, hrUser, hrException, hrBp, hrStep, hrUnknown };
+enum CBP_KIND { cbptAlgo, cbptHW, cbptSW };
+enum DATA_ACCESS_TYPE { daWrite = 0, daRead = 1, daBoth = 2 };
+enum MEM_TYPE { mtVirtual, mtPhysicalOrPeriIO, mtContext };
+enum EXCEPTION_DEFAULT_ACTION_TYPE { edaIgnore, edaNotify, edaStop };
+struct EXCEPTION_TYPE { DWORD dwCode; ADDRESS_TYPE Address; };
+struct EXCEPTION_DESCRIPTION_TYPE { DWORD dwExceptionCode; EXCEPTION_DEFAULT_ACTION_TYPE efd; wchar_t szDescription[60]; };
+struct DEBUG_ACCESS_CAPABILITIES_STRUCT {
+    BOOL fWriteCBPWhileRunning, fReadCBPWhileRunning;
+    BOOL fWriteDBPWhileRunning, fReadDBPWhileRunning;
+    BOOL fWriteVMWhileRunning, fReadVMWhileRunning;
+    BOOL fWritePMWhileRunning, fReadPMWhileRunning;
+    BOOL fWriteRegWhileRunning, fReadRegWhileRunning;
+};
+struct GLOBAL_TARGET_INFO_STRUCT {
+    DWORD TargetProcessorFamily;
+    DEBUG_ACCESS_CAPABILITIES_STRUCT dbc;
+    LPOLESTR szTargetName;
+    LPOLESTR szProbeName;
+};
+struct BREAKPOINT_SUPPORT_TYPE {
+    BOOL fCodeBpBypassCountSupported;
+    BOOL fDataBpBypassCountSupported;
+    BOOL fDataBpSupported;
+    BOOL fDataBpMaskableAddress;
+    BOOL fDataBpMaskableData;
+    BOOL fDataBpDataWidthSpecifiable;
+    BOOL fDataBpReadWriteSpecifiable;
+    BOOL fDataBpDataMatchSupported;
+};
+struct IeXdiCodeBreakpoint;
+struct IeXdiDataBreakpoint;
+struct IeXdiEnumCodeBreakpoint;
+struct IeXdiEnumDataBreakpoint;
+struct IeXdiClientNotifyRunChg;
+struct IeXdiClientNotifyMemChg;
+
+struct __declspec(uuid("47486F67-6461-6C65-5844-495352435201")) IeXdiServer : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetTargetInfo(GLOBAL_TARGET_INFO_STRUCT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDebugMode(DWORD) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetExceptionDescriptionList(DWORD, EXCEPTION_DESCRIPTION_TYPE*, DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetErrorDescription(HRESULT, LPOLESTR*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetWaitOnConcurentUse(BOOL) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRunStatus(RUN_STATUS_TYPE*, HALT_REASON_TYPE*, ADDRESS_TYPE*, DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetLastException(EXCEPTION_TYPE*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Run() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Halt() = 0;
+    virtual HRESULT STDMETHODCALLTYPE DoSingleStep() = 0;
+    virtual HRESULT STDMETHODCALLTYPE DoMultipleStep(DWORD) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DoRangeStep(ADDRESS_TYPE, ADDRESS_TYPE) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reboot() = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetBpSupport(BREAKPOINT_SUPPORT_TYPE*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetNbCodeBpAvail(DWORD*, DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetNbDataBpAvail(DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE AddCodeBreakpoint(ADDRESS_TYPE, CBP_KIND, MEM_TYPE, DWORD, DWORD, IeXdiCodeBreakpoint**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DelCodeBreakpoint(IeXdiCodeBreakpoint*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE AddDataBreakpoint(ADDRESS_TYPE, ADDRESS_TYPE, DWORD, DWORD, BYTE, MEM_TYPE, BYTE, DATA_ACCESS_TYPE, DWORD, IeXdiDataBreakpoint**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DelDataBreakpoint(IeXdiDataBreakpoint*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnumAllCodeBreakpoints(IeXdiEnumCodeBreakpoint**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnumAllDataBreakpoints(IeXdiEnumDataBreakpoint**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnumCodeBreakpointsInAddrRange(ADDRESS_TYPE, ADDRESS_TYPE, IeXdiEnumCodeBreakpoint**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnumDataBreakpointsInAddrRange(ADDRESS_TYPE, ADDRESS_TYPE, IeXdiEnumDataBreakpoint**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StartNotifyingRunChg(IeXdiClientNotifyRunChg*, DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StopNotifyingRunChg(DWORD) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReadVirtualMemory(ADDRESS_TYPE, DWORD, BYTE, BYTE*, DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE WriteVirtualMemory(ADDRESS_TYPE, DWORD, BYTE, const BYTE*, DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ReadPhysicalMemoryOrPeriphIO(ADDRESS_TYPE, BYTE, DWORD, BYTE, BYTE*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE WritePhysicalMemoryOrPeriphIO(ADDRESS_TYPE, BYTE, DWORD, BYTE, const BYTE*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StartNotifyingMemChg(IeXdiClientNotifyMemChg*, DWORD*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StopNotifyingMemChg(DWORD) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Ioctl(DWORD, const BYTE*, DWORD, DWORD*, BYTE*) = 0;
+};
+
+// Legacy x86 register context as defined in the XP SP1 IDL. It is not the
+// newer EXDI v3 CONTEXT_X86_EX layout.
+struct CONTEXT_X86 {
+    struct { BOOL fSegmentRegs; BOOL fControlRegs; BOOL fIntegerRegs; BOOL fFloatingPointRegs; BOOL fDebugRegs; } RegGroupSelection;
+    DWORD SegCs, SegSs, SegGs, SegFs, SegEs, SegDs;
+    DWORD EFlags, Ebp, Eip, Esp;
+    DWORD Eax, Ebx, Ecx, Edx, Esi, Edi;
+    DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+    BYTE RegisterArea[80];
+    DWORD Cr0NpxState;
+    DWORD Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+};
+using PCONTEXT_X86 = CONTEXT_X86*;
+static_assert(sizeof(CONTEXT_X86) == 220, "Legacy EXDI x86 context layout mismatch");
+static_assert(offsetof(CONTEXT_X86, SegCs) == 20 && offsetof(CONTEXT_X86, EFlags) == 44 && offsetof(CONTEXT_X86, Eax) == 60, "Legacy EXDI x86 field offsets mismatch");
+
+struct __declspec(uuid("47486F67-6461-6C65-5844-495358383643")) IeXdiX86Context : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetContext(PCONTEXT_X86) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetContext(CONTEXT_X86) = 0;
+};
+struct __declspec(uuid("47486F67-6461-6C65-5844-49434E525343")) IeXdiClientNotifyRunChg : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE NotifyRunStateChange(RUN_STATUS_TYPE, HALT_REASON_TYPE, ADDRESS_TYPE, DWORD) = 0;
+};
+struct __declspec(uuid("47486F67-6461-6C65-5844-49434E4D4300")) IeXdiClientNotifyMemChg : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE NotifyMemoryChange(MEM_TYPE, ADDRESS_TYPE, BYTE, DWORD, BYTE) = 0;
+};
+#pragma pack(pop)

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files"><UniqueIdentifier>{CD13A638-882A-48DD-9600-B99F556AC142}</UniqueIdentifier></Filter>
+    <Filter Include="Header Files"><UniqueIdentifier>{CAB03A8A-E8B4-4719-9B76-B8B44F2D8B1C}</UniqueIdentifier></Filter>
+    <Filter Include="Other Files"><UniqueIdentifier>{200D411A-6C5E-40E2-B8F2-8C8254D33ACC}</UniqueIdentifier></Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="tests\PagingTests.cpp"><Filter>Source Files</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Paging.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\ElfCore.h"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+</Project>

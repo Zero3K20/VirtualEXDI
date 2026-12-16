@@ -1,0 +1,267 @@
+// ExdiVBox 0.3.8: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+#include "GdbBackend.h"
+#include "ExdiLegacyAbi.h"
+#include <new>
+#include <cstring>
+#include <cwchar>
+
+static const CLSID CLSID_ExdiVBox={0xa8dbef92,0x8f0a,0x4a29,{0x87,0xf6,0xff,0xaa,0x88,0xa8,0xc8,0x21}};
+static const wchar_t regPath[]=L"Software\\Classes\\CLSID\\{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}";
+static HMODULE module=nullptr;
+static volatile LONG objects=0,locks=0;
+#define API HRESULT STDMETHODCALLTYPE
+#define GUARDED(...) try { __VA_ARGS__ } catch(const std::bad_alloc&) { return E_OUTOFMEMORY; } catch(...) { trace(L"Unhandled C++ exception",E_FAIL); return E_FAIL; }
+#define REG(field,name) do { uint64_t value=0; HRESULT x=vbox.reg(L##name,value); if(FAILED(x))return x; p->field=static_cast<DWORD>(value); } while(0)
+
+static wchar_t* taskString(const wchar_t* s) {
+    const size_t bytes=(wcslen(s)+1)*sizeof(wchar_t);
+    auto p=static_cast<wchar_t*>(CoTaskMemAlloc(bytes));
+    if(p) memcpy(p,s,bytes);
+    return p;
+}
+static HRESULT exdiReadFailure(HRESULT hr) {
+    return FAILED(hr) ? EXDI_E_ACCESSVIOLATION : hr;
+}
+
+class Server final : public IeXdiServer, public IeXdiX86Context {
+    volatile LONG refs=1;
+    GdbBackend vbox;
+    ComRef<IeXdiClientNotifyRunChg> runListener;
+    ComRef<IeXdiClientNotifyMemChg> memListener;
+    bool x64;
+    HRESULT ready() {
+        if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
+        return vbox.ensure();
+    }
+public:
+    explicit Server(bool a):x64(a){InterlockedIncrement(&objects);}
+    ~Server(){InterlockedDecrement(&objects);}
+    API QueryInterface(REFIID iid,void** out) override {
+        if(!out)return E_POINTER; *out=nullptr;
+        if(iid==IID_IUnknown || iid==__uuidof(IeXdiServer)) *out=static_cast<IeXdiServer*>(this);
+        else if(iid==__uuidof(IeXdiX86Context) && !x64) *out=static_cast<IeXdiX86Context*>(this);
+        HRESULT hr=*out?S_OK:E_NOINTERFACE;
+        wchar_t g[64]={},msg[128]={}; StringFromGUID2(iid,g,_countof(g)); _snwprintf_s(msg,_countof(msg),_TRUNCATE,L"Legacy QueryInterface %s",g); trace(msg,hr);
+        if(*out)AddRef(); return hr;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
+    ULONG STDMETHODCALLTYPE Release() override {LONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
+
+    API GetTargetInfo(GLOBAL_TARGET_INFO_STRUCT* p) override {GUARDED(
+        trace(L"IeXdiServer::GetTargetInfo entered");
+        if(!p)return E_POINTER; ZeroMemory(p,sizeof(*p));
+        HRESULT hr=ready(); if(FAILED(hr))return hr;
+        p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
+        // GDB transport is deliberately frozen/halted. No write-while-running or BP resources advertised.
+        p->szTargetName=taskString(L"VirtualBox x86 guest");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.8 legacy EXDI / GDB-RSP");
+        if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
+        wchar_t info[512];
+        _snwprintf_s(info,_countof(info),_TRUNCATE,
+            L"GetTargetInfo values: ProcessorFamily=%lu dbc={%d,%d,%d,%d,%d,%d,%d,%d,%d,%d} TargetName=VirtualBox x86 guest ProbeName=ExdiVBox legacy GDB-RSP",
+            static_cast<unsigned long>(p->TargetProcessorFamily),
+            p->dbc.fWriteCBPWhileRunning,p->dbc.fReadCBPWhileRunning,
+            p->dbc.fWriteDBPWhileRunning,p->dbc.fReadDBPWhileRunning,
+            p->dbc.fWriteVMWhileRunning,p->dbc.fReadVMWhileRunning,
+            p->dbc.fWritePMWhileRunning,p->dbc.fReadPMWhileRunning,
+            p->dbc.fWriteRegWhileRunning,p->dbc.fReadRegWhileRunning);
+        trace(info);
+        trace(L"IeXdiServer::GetTargetInfo completed");
+        return S_OK;
+    )}
+    API SetDebugMode(DWORD mode) override {wchar_t m[96];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::SetDebugMode mode=%lu",static_cast<unsigned long>(mode));trace(m);return S_OK;}
+    API GetExceptionDescriptionList(DWORD capacity,EXCEPTION_DESCRIPTION_TYPE* table,DWORD* total) override {
+        if(!total)return E_POINTER; *total=0; if(capacity && !table)return E_POINTER; return S_OK;
+    }
+    API GetErrorDescription(HRESULT error,LPOLESTR* out) override {
+        if(!out)return E_POINTER; *out=nullptr; wchar_t text[96]; _snwprintf_s(text,_countof(text),_TRUNCATE,L"ExdiVBox HRESULT 0x%08lX",static_cast<unsigned long>(error));
+        *out=taskString(text); return *out?S_OK:E_OUTOFMEMORY;
+    }
+    API SetWaitOnConcurentUse(BOOL) override {return S_OK;}
+    API GetRunStatus(RUN_STATUS_TYPE* status,HALT_REASON_TYPE* reason,ADDRESS_TYPE* pc,DWORD* exceptionCode) override {GUARDED(
+        trace(L"IeXdiServer::GetRunStatus entered");
+        if(!status||!reason||!pc||!exceptionCode)return E_POINTER;
+        *status=rsUnknown;*reason=hrUnknown;*pc=0;*exceptionCode=0;
+        HRESULT hr=ready();if(FAILED(hr))return hr;uint64_t ip=0;hr=vbox.reg(L"eip",ip);if(FAILED(hr))return hr;
+        *status=rsHalted;*reason=hrUser;*pc=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
+        wchar_t m[160];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::GetRunStatus halted PC=0x%08lX",static_cast<unsigned long>(static_cast<DWORD>(ip)));trace(m);return S_OK;
+    )}
+    API GetLastException(EXCEPTION_TYPE* p) override {if(!p)return E_POINTER;ZeroMemory(p,sizeof(*p));return EXDI_E_NOLASTEXCEPTION;
+    }
+    API Run() override {trace(L"Run unsupported: this release is halted-inspection only",EXDI_E_NOTIMPL);return EXDI_E_NOTIMPL;}
+    API Halt() override {return ready();}
+    API DoSingleStep() override {return EXDI_E_NOTIMPL;}
+    API DoMultipleStep(DWORD) override {return EXDI_E_NOTIMPL;}
+    API DoRangeStep(ADDRESS_TYPE,ADDRESS_TYPE) override {return EXDI_E_NOTIMPL;}
+    API Reboot() override {return EXDI_E_NOTIMPL;}
+    API GetBpSupport(BREAKPOINT_SUPPORT_TYPE* p) override {if(!p)return E_POINTER;ZeroMemory(p,sizeof(*p));return S_OK;}
+    API GetNbCodeBpAvail(DWORD* hw,DWORD* sw) override {if(!hw||!sw)return E_POINTER;*hw=*sw=0;return S_OK;}
+    API GetNbDataBpAvail(DWORD* n) override {if(!n)return E_POINTER;*n=0;return S_OK;}
+    API AddCodeBreakpoint(ADDRESS_TYPE,CBP_KIND,MEM_TYPE,DWORD,DWORD,IeXdiCodeBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API DelCodeBreakpoint(IeXdiCodeBreakpoint*) override {return EXDI_E_NOTIMPL;}
+    API AddDataBreakpoint(ADDRESS_TYPE,ADDRESS_TYPE,DWORD,DWORD,BYTE,MEM_TYPE,BYTE,DATA_ACCESS_TYPE,DWORD,IeXdiDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API DelDataBreakpoint(IeXdiDataBreakpoint*) override {return EXDI_E_NOTIMPL;}
+    API EnumAllCodeBreakpoints(IeXdiEnumCodeBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API EnumAllDataBreakpoints(IeXdiEnumDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API EnumCodeBreakpointsInAddrRange(ADDRESS_TYPE,ADDRESS_TYPE,IeXdiEnumCodeBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API EnumDataBreakpointsInAddrRange(ADDRESS_TYPE,ADDRESS_TYPE,IeXdiEnumDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API StartNotifyingRunChg(IeXdiClientNotifyRunChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(runListener)return E_FAIL;runListener=p;*cookie=1;return S_OK;}
+    API StopNotifyingRunChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;runListener.Release();return S_OK;}
+
+    API ReadVirtualMemory(ADDRESS_TYPE address,DWORD count,BYTE width,BYTE* buffer,DWORD* actual) override {GUARDED(
+        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory address=0x%08lX count=%lu width=%u",static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
+        if(!actual)return E_POINTER;*actual=0;if(count && !buffer)return E_POINTER;
+        if(width!=8 && width!=16 && width!=32 && width!=64)return E_INVALIDARG;
+        const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
+        if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        uint64_t va=static_cast<uint64_t>(address);if((va>>32)==0xffffffffULL)va=static_cast<DWORD>(va);
+        SAFEARRAY* arr=nullptr;hr=vbox.read(false,va,static_cast<DWORD>(bytes),&arr);if(FAILED(hr)){
+            HRESULT mapped=exdiReadFailure(hr);wchar_t failure[224];
+            _snwprintf_s(failure,_countof(failure),_TRUNCATE,L"ReadVirtualMemory failed address=0x%08lX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
+                static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),
+                static_cast<unsigned long long>(bytes),static_cast<unsigned long>(hr),static_cast<unsigned long>(mapped));
+            trace(failure,mapped);return mapped;
+        }
+        void* src=nullptr;hr=SafeArrayAccessData(arr,&src);if(SUCCEEDED(hr)){
+            memcpy(buffer,src,static_cast<size_t>(bytes));
+            wchar_t preview[160]; size_t used=0; const BYTE* raw=static_cast<const BYTE*>(src);
+            const size_t n=static_cast<size_t>(bytes)<16?static_cast<size_t>(bytes):16;
+            used+=_snwprintf_s(preview+used,_countof(preview)-used,_TRUNCATE,L"ReadVirtualMemory data:");
+            for(size_t i=0;i<n && used<_countof(preview)-4;i++) used+=_snwprintf_s(preview+used,_countof(preview)-used,_TRUNCATE,L" %02X",raw[i]);
+            trace(preview); SafeArrayUnaccessData(arr);*actual=count;
+        }
+        SafeArrayDestroy(arr);wchar_t result[128];_snwprintf_s(result,_countof(result),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory completed elements=%lu bytes=%llu",static_cast<unsigned long>(*actual),static_cast<unsigned long long>(bytes));trace(result,hr);return hr;
+    )}
+    API WriteVirtualMemory(ADDRESS_TYPE address,DWORD count,BYTE width,const BYTE* buffer,DWORD* actual) override {GUARDED(
+        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::WriteVirtualMemory address=0x%08lX count=%lu width=%u",static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
+        if(!actual)return E_POINTER;*actual=0;if(count && !buffer)return E_POINTER;
+        if(width!=8 && width!=16 && width!=32 && width!=64)return E_INVALIDARG;
+        const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
+        if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        uint64_t va=static_cast<uint64_t>(address);if((va>>32)==0xffffffffULL)va=static_cast<DWORD>(va);
+        DWORD bytesWritten=0;hr=vbox.write(va,buffer,static_cast<DWORD>(bytes),&bytesWritten);
+        *actual=static_cast<DWORD>(bytesWritten/unit);
+        if(FAILED(hr)){
+            wchar_t failure[224];_snwprintf_s(failure,_countof(failure),_TRUNCATE,L"WriteVirtualMemory failed address=0x%08lX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
+                static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),
+                static_cast<unsigned long long>(bytes),static_cast<unsigned long>(hr),static_cast<unsigned long>(EXDI_E_ACCESSVIOLATION));
+            trace(failure,EXDI_E_ACCESSVIOLATION);return EXDI_E_ACCESSVIOLATION;
+        }
+        *actual=count;wchar_t result[160];_snwprintf_s(result,_countof(result),_TRUNCATE,L"IeXdiServer::WriteVirtualMemory completed elements=%lu bytes=%llu",static_cast<unsigned long>(*actual),static_cast<unsigned long long>(bytes));trace(result,S_OK);return S_OK;
+    )}
+    API ReadPhysicalMemoryOrPeriphIO(ADDRESS_TYPE,BYTE,DWORD,BYTE,BYTE*) override {return EXDI_E_NOTIMPL;}
+    API WritePhysicalMemoryOrPeriphIO(ADDRESS_TYPE,BYTE,DWORD,BYTE,const BYTE*) override {return EXDI_E_NOTIMPL;}
+    API StartNotifyingMemChg(IeXdiClientNotifyMemChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(memListener)return E_FAIL;memListener=p;*cookie=1;return S_OK;}
+    API StopNotifyingMemChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;memListener.Release();return S_OK;}
+    API Ioctl(DWORD inSize,const BYTE* inBuffer,DWORD outCapacity,DWORD* outActual,BYTE* outBuffer) override {
+        // Diagnostic-only in this release: capture the legacy EXDI IOCTL framing
+        // before implementing any operation. The XP-SP1 IDL defines the buffer
+        // contract but not the WdbgExts operation framing. IG_GET_KERNEL_VERSION
+        // is operation 15 in WdbgExts; do not assume its wire offset until logged.
+        if(outActual) *outActual=0;
+        if(inSize && !inBuffer) return E_POINTER;
+        if(outCapacity && !outBuffer) return E_POINTER;
+        if(outCapacity) ZeroMemory(outBuffer,outCapacity);
+        if(!outActual) return E_POINTER;
+        wchar_t line[256];
+        _snwprintf_s(line,_countof(line),_TRUNCATE,L"Legacy Ioctl called: input=%lu outputCapacity=%lu",static_cast<unsigned long>(inSize),static_cast<unsigned long>(outCapacity));
+        trace(line);
+        DWORD request=0;
+        if(inSize>=sizeof(DWORD)){
+            memcpy(&request,inBuffer,sizeof(request));
+            wchar_t decoded[96];
+            _snwprintf_s(decoded,_countof(decoded),_TRUNCATE,L"Ioctl request DWORD=0x%08lX",static_cast<unsigned long>(request));
+            trace(decoded);
+        }
+        // Diagnostic compatibility experiment: WinDbg 6.12 sends 0x8665 with
+        // a 4-byte input and 12-byte output capacity while marking the kernel
+        // version block for EXDI mode. A third-party trace accepted this request
+        // with S_OK, but its output payload was not captured. Do not fabricate
+        // an undocumented payload: return S_OK with zero returned bytes and
+        // retain the zero-filled output buffer. This is an experiment, not a
+        // claim that the complete private IOCTL contract is known.
+        if(inSize==sizeof(DWORD) && request==0x8665){
+            *outActual=0;
+            trace(L"Ioctl 0x8665 accepted experimentally: returnedBytes=0; output remains zero-filled",S_OK);
+            return S_OK;
+        }
+        const DWORD dump=inSize<32?inSize:32;
+        for(DWORD offset=0;offset<dump;offset+=16) {
+            wchar_t hex[160]; size_t used=0;
+            used+=_snwprintf_s(hex+used,_countof(hex)-used,_TRUNCATE,L"Ioctl input +%02lX:",static_cast<unsigned long>(offset));
+            const DWORD end=(offset+16<dump)?offset+16:dump;
+            for(DWORD i=offset;i<end && used<_countof(hex)-4;++i)
+                used+=_snwprintf_s(hex+used,_countof(hex)-used,_TRUNCATE,L" %02X",static_cast<unsigned>(inBuffer[i]));
+            trace(hex,EXDI_E_NOTIMPL);
+        }
+        trace(L"Ioctl completed: returnedBytes=0; no operation implemented",EXDI_E_NOTIMPL);
+        return EXDI_E_NOTIMPL;
+    }
+
+    API GetContext(PCONTEXT_X86 p) override {GUARDED(
+        trace(L"IeXdiX86Context::GetContext entered");
+        if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
+        const BOOL wantSegments=p->RegGroupSelection.fSegmentRegs;
+        const BOOL wantControl=p->RegGroupSelection.fControlRegs;
+        const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
+        ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),sizeof(*p)-sizeof(p->RegGroupSelection));
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        if(wantControl){REG(Eip,"eip");REG(Ebp,"ebp");REG(Esp,"esp");REG(EFlags,"eflags");}
+        if(wantSegments||wantControl){REG(SegCs,"cs");REG(SegSs,"ss");}
+        if(wantSegments){REG(SegGs,"gs");REG(SegFs,"fs");REG(SegEs,"es");REG(SegDs,"ds");}
+        if(wantInteger){REG(Eax,"eax");REG(Ebx,"ebx");REG(Ecx,"ecx");REG(Edx,"edx");REG(Esi,"esi");REG(Edi,"edi");}
+        p->RegGroupSelection.fSegmentRegs=wantSegments;p->RegGroupSelection.fControlRegs=wantControl;p->RegGroupSelection.fIntegerRegs=wantInteger;
+        p->RegGroupSelection.fFloatingPointRegs=FALSE;p->RegGroupSelection.fDebugRegs=FALSE;
+        wchar_t context[256];
+        _snwprintf_s(context,_countof(context),_TRUNCATE,
+            L"GetContext groups: segments=%d control=%d integer=%d EIP=%08lX ESP=%08lX EFLAGS=%08lX CS=%04lX SS=%04lX GS=%04lX FS=%04lX ES=%04lX DS=%04lX",
+            wantSegments,wantControl,wantInteger,static_cast<unsigned long>(p->Eip),
+            static_cast<unsigned long>(p->Esp),static_cast<unsigned long>(p->EFlags),
+            static_cast<unsigned long>(p->SegCs),static_cast<unsigned long>(p->SegSs),
+            static_cast<unsigned long>(p->SegGs),static_cast<unsigned long>(p->SegFs),
+            static_cast<unsigned long>(p->SegEs),static_cast<unsigned long>(p->SegDs));
+        trace(context);trace(L"IeXdiX86Context::GetContext completed");return S_OK;
+    )}
+    API SetContext(CONTEXT_X86) override {return EXDI_E_NOTIMPL;}
+};
+#undef REG
+
+class Factory final : public IClassFactory {
+    volatile LONG refs=1;
+public:
+    Factory(){InterlockedIncrement(&objects);}~Factory(){InterlockedDecrement(&objects);}
+    API QueryInterface(REFIID iid,void** out) override {if(!out)return E_POINTER;*out=nullptr;if(iid!=IID_IUnknown&&iid!=IID_IClassFactory)return E_NOINTERFACE;*out=static_cast<IClassFactory*>(this);AddRef();return S_OK;}
+    ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
+    ULONG STDMETHODCALLTYPE Release() override {LONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
+    API CreateInstance(IUnknown* outer,REFIID iid,void** out) override {GUARDED(
+        if(!out)return E_POINTER;*out=nullptr;if(outer)return CLASS_E_NOAGGREGATION;
+        auto s=new(std::nothrow) Server(env(L"EXDIVBOX_ARCH")==L"x64");if(!s)return E_OUTOFMEMORY;HRESULT hr=s->QueryInterface(iid,out);s->Release();return hr;
+    )}
+    API LockServer(BOOL lock) override {if(lock)InterlockedIncrement(&locks);else InterlockedDecrement(&locks);return S_OK;}
+};
+BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH)module=h;return TRUE;}
+extern "C" API DllGetClassObject(REFCLSID clsid,REFIID iid,void** out){if(!out)return E_POINTER;*out=nullptr;if(clsid!=CLSID_ExdiVBox)return CLASS_E_CLASSNOTAVAILABLE;auto f=new(std::nothrow)Factory;if(!f)return E_OUTOFMEMORY;HRESULT hr=f->QueryInterface(iid,out);f->Release();return hr;}
+extern "C" API DllCanUnloadNow(){return objects==0&&locks==0?S_OK:S_FALSE;}
+static LONG setStr(HKEY key,const wchar_t* name,const wchar_t* value){return RegSetValueExW(key,name,0,REG_SZ,reinterpret_cast<const BYTE*>(value),static_cast<DWORD>((wcslen(value)+1)*sizeof(wchar_t)));}
+extern "C" API DllRegisterServer(){
+    wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
+    HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,regPath,0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.8 Legacy EXDI");
+    // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
+    // this in-proc DLL for COM surrogate activation and marshal its interfaces
+    // with the companion ExdiVBoxProxy.dll.
+    if(!r)r=setStr(key,L"AppID",L"{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}");
+    if(!r)r=RegCreateKeyExW(key,L"InprocServer32",0,nullptr,0,KEY_WRITE,nullptr,&sub,nullptr);
+    if(!r)r=setStr(sub,nullptr,path);if(!r)r=setStr(sub,L"ThreadingModel",L"Apartment");
+    if(sub){RegCloseKey(sub);sub=nullptr;}RegCloseKey(key);key=nullptr;
+    if(!r)r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,L"Software\\Classes\\AppID\\{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}",0,nullptr,0,KEY_WRITE,nullptr,&app,nullptr);
+    if(!r)r=setStr(app,L"DllSurrogate",L"");if(app)RegCloseKey(app);
+    return HRESULT_FROM_WIN32(r);
+}
+extern "C" API DllUnregisterServer(){
+    LONG r=RegDeleteTreeW(HKEY_LOCAL_MACHINE,regPath);
+    LONG a=RegDeleteTreeW(HKEY_LOCAL_MACHINE,L"Software\\Classes\\AppID\\{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}");
+    if(r==ERROR_FILE_NOT_FOUND)r=ERROR_SUCCESS;if(a!=ERROR_SUCCESS&&a!=ERROR_FILE_NOT_FOUND)return HRESULT_FROM_WIN32(a);return HRESULT_FROM_WIN32(r);
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files"><UniqueIdentifier>{EACCC17E-973E-43BB-8645-30384AB771C6}</UniqueIdentifier></Filter>
+    <Filter Include="Header Files"><UniqueIdentifier>{F41DC1D5-F355-4B80-B532-F470EEA5FD22}</UniqueIdentifier></Filter>
+    <Filter Include="Other Files"><UniqueIdentifier>{4592E7FF-DAF3-4E4A-8059-474FA5D2D1E5}</UniqueIdentifier></Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="tests\RspTests.cpp"><Filter>Source Files</Filter></ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\Rsp.h"><Filter>Header Files</Filter></ClInclude>
+  </ItemGroup>
+</Project>

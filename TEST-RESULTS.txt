@@ -1,0 +1,25 @@
+ExdiVBox 0.3.8 portable RSP unit-test result (Linux GCC; not a Windows/MSVC build)
+
+PASS: RSP framing, ACK/NAK retry and checksum validation
+PASS: initial T05 stop notification arriving before the qSupported ACK
+PASS: stop notification arriving between command ACK and command response
+PASS: trailing NUL padding normalization
+PASS: qXfer target.xml retrieval across multiple chunks
+PASS: target.xml parsing and VirtualBox i386 register order
+PASS: truncated bulk g packet decoded through registers actually returned
+PASS: individual p<regnum> register read and little-endian decoding
+PASS: chunked m memory reads, timeout failure and page cache
+PASS: standard M packet writes split to negotiated packet size
+PASS: partial-write byte count is tracked across successful chunks
+PASS: RSP M packet error reply is surfaced as a write failure
+PASS: legacy conventional-register-layout TCP mock fallback
+PASS: PagingTests source unchanged from 0.3.7 (not re-run for this build)
+
+The RSP unit tests use a synthetic in-memory stream. They verify command
+framing, packet chunking and reply handling; they do not establish that
+VirtualBox 6.1.97 r150532 accepts memory writes or that WinDbg's version-block
+marking succeeds. Those remain live tests for the user's environment.
+
+Windows/MSVC build, EXDI DLL activation, VirtualBox live write behavior and
+WinDbg 6.12 interoperability remain to be verified. No compiled DLL or EXE
+is included.
