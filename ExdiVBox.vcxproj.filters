@@ -1,23 +1,38 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <Filter Include="Source Files"><UniqueIdentifier>{FD99F12C-A7C1-4244-B8C0-A73C2AC4357F}</UniqueIdentifier></Filter>
-    <Filter Include="Header Files"><UniqueIdentifier>{6AB72C9B-DB22-4DE9-BB8D-631559AF7E4D}</UniqueIdentifier></Filter>
-    <Filter Include="Other Files"><UniqueIdentifier>{4EB7B30B-966E-462B-BFA3-3969F735DBD9}</UniqueIdentifier></Filter>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{FD99F12C-A7C1-4244-B8C0-A73C2AC4357F}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files">
+      <UniqueIdentifier>{6AB72C9B-DB22-4DE9-BB8D-631559AF7E4D}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Other Files">
+      <UniqueIdentifier>{4EB7B30B-966E-462B-BFA3-3969F735DBD9}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="src\ExdiVBox.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\ExdiVBox.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="src\ExdiLegacyAbi.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="src\GdbBackend.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="src\Rsp.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="src\TcpStream.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\ExdiLegacyAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\GdbBackend.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Rsp.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\TcpStream.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <None Include="src\ExdiVBox.def"><Filter>Other Files</Filter></None>
-    <None Include="ExdiLegacyProxy.idl"><Filter>Other Files</Filter></None>
-    <None Include="ExdiVBoxProxy.def"><Filter>Other Files</Filter></None>
-    <None Include="build-proxy.cmd"><Filter>Other Files</Filter></None>
+    <None Include="src\ExdiVBox.def">
+      <Filter>Other Files</Filter>
+    </None>
   </ItemGroup>
 </Project>

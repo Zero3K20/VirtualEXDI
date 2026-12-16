@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
-    <ProjectConfiguration Include="Debug|Win32"><Configuration>Debug</Configuration><Platform>Win32</Platform></ProjectConfiguration>
-    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
-    <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
-    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{B9B5A52D-6F1C-4A91-9A13-8F6A0B4E2D77}</ProjectGuid>
@@ -13,32 +13,14 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration"><ConfigurationType>Makefile</ConfigurationType><PlatformToolset>v142</PlatformToolset></PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration"><ConfigurationType>Makefile</ConfigurationType><PlatformToolset>v142</PlatformToolset></PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration"><ConfigurationType>Makefile</ConfigurationType><PlatformToolset>v142</PlatformToolset></PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration"><ConfigurationType>Makefile</ConfigurationType><PlatformToolset>v142</PlatformToolset></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType>
+    <PlatformToolset>v142</PlatformToolset>
+  </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
     <OutDir>$(MSBuildThisFileDirectory)out\\$(Platform)\\$(Configuration)\\</OutDir>
     <IntDir>$(MSBuildThisFileDirectory)obj\\ProxyProject\\$(Platform)\\$(Configuration)\\</IntDir>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
-    <NMakeBuildCommandLine>call "$(ProjectDir)build-proxy.cmd" $(Platform) $(Configuration)</NMakeBuildCommandLine>
-    <NMakeReBuildCommandLine>call "$(ProjectDir)build-proxy.cmd" $(Platform) $(Configuration)</NMakeReBuildCommandLine>
-    <NMakeCleanCommandLine>if exist "$(OutDir)ExdiVBoxProxy.dll" del /q "$(OutDir)ExdiVBoxProxy.dll"</NMakeCleanCommandLine>
-    <NMakeOutput>$(OutDir)ExdiVBoxProxy.dll</NMakeOutput>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <NMakeBuildCommandLine>call "$(ProjectDir)build-proxy.cmd" $(Platform) $(Configuration)</NMakeBuildCommandLine>
-    <NMakeReBuildCommandLine>call "$(ProjectDir)build-proxy.cmd" $(Platform) $(Configuration)</NMakeReBuildCommandLine>
-    <NMakeCleanCommandLine>if exist "$(OutDir)ExdiVBoxProxy.dll" del /q "$(OutDir)ExdiVBoxProxy.dll"</NMakeCleanCommandLine>
-    <NMakeOutput>$(OutDir)ExdiVBoxProxy.dll</NMakeOutput>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
-    <NMakeBuildCommandLine>call "$(ProjectDir)build-proxy.cmd" $(Platform) $(Configuration)</NMakeBuildCommandLine>
-    <NMakeReBuildCommandLine>call "$(ProjectDir)build-proxy.cmd" $(Platform) $(Configuration)</NMakeReBuildCommandLine>
-    <NMakeCleanCommandLine>if exist "$(OutDir)ExdiVBoxProxy.dll" del /q "$(OutDir)ExdiVBoxProxy.dll"</NMakeCleanCommandLine>
-    <NMakeOutput>$(OutDir)ExdiVBoxProxy.dll</NMakeOutput>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <NMakeBuildCommandLine>call "$(ProjectDir)build-proxy.cmd" $(Platform) $(Configuration)</NMakeBuildCommandLine>
