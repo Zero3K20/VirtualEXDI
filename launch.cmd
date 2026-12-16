@@ -11,8 +11,10 @@ if not defined PLAT set "PLAT=x64"
 set "EXDIVBOX_PORT=%~4"
 if not defined EXDIVBOX_PORT set "EXDIVBOX_PORT=1234"
 if not defined EXDIVBOX_LOG set "EXDIVBOX_LOG=%~dp0exdivbox.log"
+if /i "%EXDIVBOX_ARCH%"=="x64" (echo Automatic Kd=Ioctl discovery supports x86 guests only.& exit /b 1)
 set "DLL=%~dp0out\%PLAT%\Release\ExdiVBox.dll"
 if not exist "%DLL%" (echo Build the Release DLL first.& exit /b 1)
-rem Legacy EXDI syntax. The COM class must have been registered using register.cmd.
-"%~1" -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}"
+rem Kd=Ioctl is the legacy dbgeng mode that asks EXDI for DBGKD_GET_VERSION64.
+rem The server discovers the block via the x86 boot-processor KPCR.
+"%~1" -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
 exit /b %ERRORLEVEL%

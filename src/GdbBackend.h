@@ -128,6 +128,19 @@ public:
         *bytesWritten=static_cast<DWORD>(completed);
         return S_OK;
     }
+    HRESULT readRaw(uint64_t address,size_t length,std::vector<uint8_t>& data){
+        data.clear();
+        if(!length||length>16*1024*1024||address>UINT64_MAX-(length-1))
+            return E_INVALIDARG;
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        if(!client.read(address,length,data)){
+            traceAscii("RSP raw memory read failed at 0x"+rsp::hex(address)+
+                       " length="+std::to_string(length)+": "+client.lastError(),
+                       HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
+            data.clear();return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        }
+        return S_OK;
+    }
     void traceRegisterDescription(){
         if(targetRegisters.empty())return;
         // The legacy x86 CONTEXT structure carries FS as a selector, not its

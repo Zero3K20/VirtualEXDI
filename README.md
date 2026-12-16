@@ -5,7 +5,8 @@
 > traffic only. WinDbg 6.12 activation and live VirtualBox 6.1.97 interoperability
 > have not been verified here. In particular, the `0x8665` IOCTL response is
 > experimental, and run control, stepping, breakpoints, physical-memory access,
-> kernel-version metadata, and native x64 guest context are not implemented.
+> and native x64 guest context are not implemented. Legacy `Kd=Ioctl` provides
+> x86 kernel-version metadata through a validated boot-processor KPCR lookup.
 > Do not assume kernel-symbol or `!process` support.
 
 This release replaces the EXDI v3 COM surface from 0.2.3 with the original legacy `IeXdiServer` interface from Microsoft's Windows XP SP1 source tree. It retains the 0.2.3 GDB Remote Serial Protocol transport, including its target.xml register mapping and VirtualBox 6.1.97 r150532 compatibility fixes.
@@ -19,7 +20,7 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
 - Implemented inspection: target information, halted run status, x86 core registers, and virtual-memory reads.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are halted-only, chunked to the negotiated packet size, and capped at 16 MiB per EXDI request.
-- Deliberately not implemented: Run, single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue execution or register-write commands in WinDbg.
+- Deliberately not implemented: Run, single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue execution or register-write commands in WinDbg.
 - The GDB backend connects to the VM's GDB stub and expects the target to be halted by the stub. This prototype does not synthesize a halt or send Ctrl-C. Virtual-memory writes are sent to the halted guest using RSP `M` packets.
 
 This is a compatibility/bring-up release, not a complete Windows kernel debugger. The COM ABI declarations are based on the cited IDL. This release also includes a reduced MIDL contract and proxy/stub build for COM surrogate activation. Neither the Visual Studio 2019 build nor WinDbg 6.12 activation can be executed in this environment; the user must build and test on Windows.
@@ -70,7 +71,7 @@ Then launch WinDbg using the legacy EXDI syntax:
 launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 ```
 
-`register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` uses `-kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}"` and intentionally omits the modern `InProc=` parameter that WinDbg 6.12 rejected with error 87. Historical EXDI integrations used this command-line form, but WinDbg 6.12 compatibility still needs live validation.
+`register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
 After connection, initially restrict testing to register display, disassembly, and memory reads (for example `r`, `u @eip`, `db @eip L10`). Do not use `g`, `p`, `t`, `bp`, memory writes, or register writes in this release.
 
@@ -169,5 +170,6 @@ the write address/count/width, completion status, or backend failure. It also
 logs the `target.xml` register names/widths and values returned in the initial
 `g` packet to help investigate FS/PCR selector resolution.
 
-The `0x8665` IOCTL experiment remains separate and unchanged. A successful
-IOCTL does not itself implement target-memory writes.
+The experimental `0x8665` IOCTL remains separate from the `VDKG` request used
+by `Kd=Ioctl`; its undocumented response is unchanged. The `VDKG` handler
+returns the validated x86 version block to legacy dbgeng.
