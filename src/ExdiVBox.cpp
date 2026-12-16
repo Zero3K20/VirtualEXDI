@@ -1,6 +1,7 @@
 // ExdiVBox 0.3.8: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "ExdiLegacyAbi.h"
+#include "KdVersion.h"
 #include <new>
 #include <cstring>
 #include <cwchar>
@@ -174,6 +175,41 @@ public:
             wchar_t decoded[96];
             _snwprintf_s(decoded,_countof(decoded),_TRUNCATE,L"Ioctl request DWORD=0x%08lX",static_cast<unsigned long>(request));
             trace(decoded);
+        }
+        // XP-era dbgeng's Kd=Ioctl mode sends 'VDKG' and expects the complete
+        // DBGKD_GET_VERSION64 payload. Discover it through the x86 boot KPCR.
+        if(inSize==sizeof(DWORD) && request==kd::EXDI_IOCTL_GET_KD_VERSION){
+            if(x64)return EXDI_E_NOTIMPL;
+            if(outCapacity<kd::KD_VERSION_BLOCK_SIZE)
+                return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+            HRESULT readHr=S_OK;
+            auto reader=[this,&readHr](uint64_t address,size_t length,
+                                       std::vector<uint8_t>& bytes){
+                readHr=vbox.readRaw(address,length,bytes);
+                return SUCCEEDED(readHr);
+            };
+            kd::VersionBlock version;
+            std::vector<uint8_t> versionBytes;
+            if(!kd::discoverX86VersionBlock(reader,version,versionBytes)){
+                HRESULT failure=FAILED(readHr)?readHr:HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                wchar_t message[160];
+                _snwprintf_s(message,_countof(message),_TRUNCATE,
+                    L"Ioctl VDKG could not discover a valid x86 KdVersionBlock (readHr=0x%08lX)",
+                    static_cast<unsigned long>(readHr));
+                trace(message,failure);
+                return failure;
+            }
+            memcpy(outBuffer,versionBytes.data(),kd::KD_VERSION_BLOCK_SIZE);
+            *outActual=static_cast<DWORD>(kd::KD_VERSION_BLOCK_SIZE);
+            wchar_t message[192];
+            _snwprintf_s(message,_countof(message),_TRUNCATE,
+                L"Ioctl VDKG returned KdVersionBlock=0x%08lX KernBase=0x%08lX PsLoadedModuleList=0x%08lX DebuggerDataList=0x%08lX",
+                static_cast<unsigned long>(version.address),
+                static_cast<unsigned long>(version.kernelBase),
+                static_cast<unsigned long>(version.loadedModuleList),
+                static_cast<unsigned long>(version.debuggerDataList));
+            trace(message);
+            return S_OK;
         }
         // Diagnostic compatibility experiment: WinDbg 6.12 sends 0x8665 with
         // a 4-byte input and 12-byte output capacity while marking the kernel

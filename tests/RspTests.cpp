@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/KdVersion.h"
 #include <iostream>
 #include <deque>
 #include <stdexcept>
@@ -45,6 +46,46 @@ int main() {
         uint64_t v = 0;
         CHECK(rsp::little("78563412", 0, 4, v) && v == 0x12345678);
         CHECK(!rsp::little("xxxxxxxx", 0, 4, v));
+
+        std::vector<uint8_t> versionBlock(kd::KD_VERSION_BLOCK_SIZE, 0);
+        auto put16 = [&](size_t offset, uint16_t value) {
+            versionBlock[offset] = static_cast<uint8_t>(value);
+            versionBlock[offset + 1] = static_cast<uint8_t>(value >> 8);
+        };
+        auto put64 = [&](size_t offset, uint64_t value) {
+            for (size_t i = 0; i < 8; ++i)
+                versionBlock[offset + i] = static_cast<uint8_t>(value >> (i * 8));
+        };
+        put16(0, 0x0f); put16(2, 3790); put16(6, 2); put16(8, 0x014c);
+        put64(0x10, 0xffffffff80800000ULL);
+        put64(0x18, 0xffffffff808a8e48ULL);
+        put64(0x20, 0xffffffff80a00004ULL);
+        kd::VersionBlock version;
+        CHECK(kd::parseVersionBlock(versionBlock, 0x808973b8, version));
+        CHECK(version.address == 0x808973b8 && version.majorVersion == 0x0f &&
+              version.minorVersion == 3790 && version.kernelBase == 0x80800000 &&
+              version.loadedModuleList == 0x808a8e48 &&
+              version.debuggerDataList == 0x80a00004);
+        CHECK(!kd::parseVersionBlock(versionBlock, 0x808973b9, version));
+        auto invalidVersion = versionBlock;
+        invalidVersion[8] = 0x64;
+        CHECK(!kd::parseVersionBlock(invalidVersion, 0x808973b8, version));
+
+        const std::vector<uint8_t> pcrPointer = {0xb8, 0x73, 0x89, 0x80};
+        std::vector<uint8_t> discoveredBytes;
+        CHECK(kd::discoverX86VersionBlock(
+            [&](uint64_t address, size_t count, std::vector<uint8_t>& bytes) {
+                if (address == 0xffdff034 && count == 4) {
+                    bytes = pcrPointer;
+                    return true;
+                }
+                if (address == 0x808973b8 && count == versionBlock.size()) {
+                    bytes = versionBlock;
+                    return true;
+                }
+                return false;
+            }, version, discoveredBytes));
+        CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
 
         auto makeRegs = [](bool x64) {
             std::string s;

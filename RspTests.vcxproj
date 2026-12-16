@@ -49,6 +49,7 @@
     <ClCompile Include="tests\RspTests.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\KdVersion.h" />
     <ClInclude Include="src\Rsp.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

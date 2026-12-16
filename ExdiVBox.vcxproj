@@ -53,6 +53,7 @@
   <ItemGroup>
     <ClInclude Include="src\ExdiLegacyAbi.h" />
     <ClInclude Include="src\GdbBackend.h" />
+    <ClInclude Include="src\KdVersion.h" />
     <ClInclude Include="src\Rsp.h" />
     <ClInclude Include="src\TcpStream.h" />
   </ItemGroup>
