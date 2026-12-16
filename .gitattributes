@@ -1,0 +1,3 @@
+*.cmd whitespace=cr-at-eol
+*.sln whitespace=cr-at-eol
+*.vcxproj whitespace=cr-at-eol
