@@ -1,0 +1,9 @@
+ExdiVBox 0.3.2 diagnostic update
+
+- Added diagnostic logging to the legacy IeXdiServer::Ioctl method.
+- Logs input size, output capacity, and up to the first 32 input bytes.
+- Ioctl operations still return EXDI_E_NOTIMPL; no undocumented buffer framing or
+  IOCTL payload layout is guessed in this build.
+- Preserves the 0.3.1 legacy COM/proxy activation and verified GDB/RSP backend.
+- Intended to establish whether WinDbg 6.12 asks the legacy server for kernel
+  version/debugger-data information, and to capture the exact request framing.

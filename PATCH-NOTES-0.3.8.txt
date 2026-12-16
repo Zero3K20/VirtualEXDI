@@ -1,0 +1,25 @@
+ExdiVBox 0.3.8 — virtual-memory write support and PCR diagnostics
+
+- Implemented legacy IeXdiServer::WriteVirtualMemory using the standard GDB
+  Remote Serial Protocol M (hex memory write) packet. Writes are bounded and
+  packetized according to the negotiated PacketSize. A failed/partial RSP
+  write is surfaced as EXDI_E_ACCESSVIOLATION; successful writes report the
+  completed element count and failed multi-packet writes report completed
+  elements where possible.
+- Kept the adapter halted-only; this adds no Run/step or live-target behavior.
+- Invalidate the optional page-read cache before each write attempt so a
+  partial multi-packet write cannot leave stale cached data.
+- Added request/completion/failure logging to WriteVirtualMemory so the next
+  run will prove whether WinDbg's EXDI-mode version-block marking uses this
+  method and identify its target address/length.
+- Added the GDB target.xml register names, widths, and initial values to the
+  diagnostic log. This helps determine whether VirtualBox exposes FS-base or
+  descriptor-table registers needed to resolve the PCR selector.
+- Added unit tests for chunked RSP M writes, an error reply and partial-write
+  byte accounting.
+- The experimental 0x8665 IOCTL success path remains unchanged. Its full
+  private payload contract is still unknown.
+
+Build/test status: source changes and portable RSP unit tests only. This
+archive has not been built with Visual Studio 2019 or tested against the
+VirtualBox 6.1.97 live GDB stub in this environment.

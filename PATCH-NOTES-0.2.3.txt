@@ -1,0 +1,10 @@
+ExdiVBox 0.2.3 - GDB negotiation and diagnostics
+
+- qSupported now sends the feature list observed in the working GDB 6.12 session: multiprocess, software/hardware breakpoints, relocation instructions, process events, vCont, thread events/options, no-resumed, memory-tagging, xmlRegisters, and error-message.
+- The architecture token is i386 for x86 and amd64 for x64.
+- GdbProbe records transmitted commands, received ACK/NAK bytes, decoded RSP packets, asynchronous stop notifications, and error/timeout stages. The trace is printed on failure.
+- Synthetic TCP mocks accept feature-bearing qSupported packets.
+- Replaced the implicit wchar_t-to-char register-name copy with explicit UTF-8 conversion, addressing MSVC warning C4244 at GdbBackend.h.
+- Retains 0.2.2 handling of early T05 notifications, target.xml register order, NUL padding, individual p-register reads, chunked memory reads, and page cache.
+
+This is a diagnostic and compatibility update. A live VirtualBox test and a Windows/MSVC build are still required; portable GCC tests do not establish live interoperability.

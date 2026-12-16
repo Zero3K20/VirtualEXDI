@@ -1,0 +1,233 @@
+#include "Rsp.h"
+#include <iostream>
+#include <deque>
+#include <stdexcept>
+#include <sstream>
+
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
+
+struct Fake : rsp::Stream {
+    std::string input, output;
+    size_t offset = 0;
+    bool closed = false;
+    bool sendAll(const std::string& s) override { output += s; return !closed; }
+    bool receive(char& c) override {
+        if (closed || offset >= input.size()) return false;
+        c = input[offset++];
+        return true;
+    }
+    void close() override { closed = true; }
+};
+
+static std::string littleHex(uint64_t value, size_t bytes) {
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (size_t i = 0; i < bytes; ++i) {
+        unsigned b = static_cast<unsigned>((value >> (i * 8)) & 0xff);
+        out.push_back(digits[b >> 4]);
+        out.push_back(digits[b & 15]);
+    }
+    return out;
+}
+
+int main() {
+    try {
+        CHECK(rsp::frame("g") == "$g#67");
+        std::vector<uint8_t> data;
+        CHECK(rsp::decodeHex("00Ff80", data) && data == std::vector<uint8_t>({0, 255, 128}));
+        CHECK(!rsp::decodeHex("xyz", data));
+
+        std::string decoded;
+        CHECK(rsp::decodePayload("a* ", decoded) && decoded == "aaaa");
+        CHECK(rsp::decodePayload("}", decoded) == false);
+        CHECK(rsp::decodePayload("}]", decoded) && decoded == "}");
+
+        uint64_t v = 0;
+        CHECK(rsp::little("78563412", 0, 4, v) && v == 0x12345678);
+        CHECK(!rsp::little("xxxxxxxx", 0, 4, v));
+
+        auto makeRegs = [](bool x64) {
+            std::string s;
+            for (unsigned i = 0; i < (x64 ? 24u : 16u); ++i) {
+                s += rsp::hex(i / 16) + rsp::hex(i % 16);
+                s += std::string(x64 && i < 17 ? 14 : 6, '0');
+            }
+            return s;
+        };
+        rsp::Registers regs;
+        CHECK(rsp::coreRegisters(makeRegs(false), false, false, regs) && regs.at("eip") == 8 && regs.at("ecx") == 1);
+        CHECK(rsp::coreRegisters(makeRegs(true), true, true, regs) && regs.at("rip") == 16 && regs.at("rsp") == 7);
+        CHECK(rsp::coreRegisters(makeRegs(true), true, false, regs) && regs.at("eip") == 16);
+        CHECK(!rsp::coreRegisters("0", false, false, regs));
+
+        // Standard ACK/response sequence, including chunked virtual-memory reads.
+        Fake f;
+        f.input = "+" + rsp::frame("PacketSize=40") + "+" + rsp::frame("T05thread:1;") +
+            "+" + rsp::frame(std::string(64, 'a')) + "+" + rsp::frame(std::string(16, 'b'));
+        rsp::Client c(f);
+        std::string features, stop;
+        CHECK(c.initialize(features, stop));
+        CHECK(f.output.find(rsp::frame("qSupported:multiprocess+;swbreak+;hwbreak+;qRelocInsn+;fork-events+;vfork-events+;exec-events+;vContSupported+;QThreadEvents+;QThreadOptions+;no-resumed+;memory-tagging+;xmlRegisters=i386;error-message+")) != std::string::npos);
+        CHECK(c.maxPacket() == 64);
+        CHECK(c.read(0x1000, 40, data));
+        CHECK(data.size() == 40 && data[0] == 0xaa && data[39] == 0xbb);
+        CHECK(f.output.find(rsp::frame("m1000,20")) != std::string::npos);
+        CHECK(f.output.find(rsp::frame("m1020,8")) != std::string::npos);
+
+        // Memory writes use the standard RSP M packet and split to the negotiated
+        // packet budget. PacketSize=40 is raised to the client's 64-byte minimum.
+        Fake writeFake;
+        writeFake.input = "+" + rsp::frame("PacketSize=40") +
+            "+" + rsp::frame("T05thread:1;") +
+            "+" + rsp::frame("OK") + "+" + rsp::frame("OK");
+        rsp::Client writeClient(writeFake);
+        CHECK(writeClient.initialize(features, stop));
+        std::vector<uint8_t> writeBytes(30);
+        for (size_t i = 0; i < writeBytes.size(); ++i) writeBytes[i] = static_cast<uint8_t>(i);
+        size_t bytesWritten = 0;
+        CHECK(writeClient.write(0x2000, writeBytes.data(), writeBytes.size(), &bytesWritten));
+        CHECK(bytesWritten == writeBytes.size());
+        std::string firstWrite = "M2000,10:";
+        std::string secondWrite = "M2010,e:";
+        static const char hexDigits[] = "0123456789abcdef";
+        for (size_t i = 0; i < writeBytes.size(); ++i) {
+            std::string& packet = i < 16 ? firstWrite : secondWrite;
+            packet.push_back(hexDigits[writeBytes[i] >> 4]);
+            packet.push_back(hexDigits[writeBytes[i] & 0x0f]);
+        }
+        CHECK(writeFake.output.find(rsp::frame(firstWrite)) != std::string::npos);
+        CHECK(writeFake.output.find(rsp::frame(secondWrite)) != std::string::npos);
+
+        Fake writeError;
+        writeError.input = "+" + rsp::frame("PacketSize=4000") +
+            "+" + rsp::frame("T05thread:1;") + "+" + rsp::frame("E0e");
+        rsp::Client writeErrorClient(writeError);
+        CHECK(writeErrorClient.initialize(features, stop));
+        bytesWritten = 99;
+        CHECK(!writeErrorClient.write(0x3000, writeBytes.data(), 4, &bytesWritten));
+        CHECK(bytesWritten == 0);
+        CHECK(writeErrorClient.lastError().find("RSP memory write rejected") != std::string::npos);
+
+        Fake partialWrite;
+        partialWrite.input = "+" + rsp::frame("PacketSize=40") +
+            "+" + rsp::frame("T05thread:1;") +
+            "+" + rsp::frame("OK") + "+" + rsp::frame("E0e");
+        rsp::Client partialWriteClient(partialWrite);
+        CHECK(partialWriteClient.initialize(features, stop));
+        bytesWritten = 0;
+        CHECK(!partialWriteClient.write(0x4000, writeBytes.data(), writeBytes.size(), &bytesWritten));
+        CHECK(bytesWritten == 16);
+
+        // VirtualBox can send the initial stop packet before ACKing qSupported.
+        Fake early;
+        early.input = rsp::frame("T05thread:01;") + "+" +
+            rsp::frame("qXfer:features:read+;PacketSize=4000") + "+" +
+            rsp::frame("T05thread:01;");
+        rsp::Client ec(early);
+        CHECK(ec.initialize(features, stop));
+        CHECK(features.find("qXfer:features:read+") != std::string::npos);
+        CHECK(rsp::stopReply(stop));
+        CHECK(early.output.find("+") != std::string::npos);
+
+        // A stop notification can also race between the command ACK and its reply.
+        Fake racing;
+        racing.input = "+" + rsp::frame("T05thread:01;") +
+            rsp::frame("PacketSize=4000");
+        rsp::Client raceClient(racing);
+        CHECK(raceClient.request("qSupported", features));
+        CHECK(features == "PacketSize=4000");
+        CHECK(raceClient.lastStopNotification() == "T05thread:01;");
+
+        // qXfer target.xml is fetched in bounded chunks and reassembled.
+        std::string largeXml = "<target>";
+        for (unsigned i = 0; i < 80; ++i) {
+            largeXml += "<reg name=\"r" + std::to_string(i) +
+                "\" bitsize=\"32\" regnum=\"" + std::to_string(i) + "\"/>";
+        }
+        largeXml += "</target>";
+        CHECK(largeXml.size() > 512);
+        Fake xfer;
+        xfer.input = "+" + rsp::frame("qXfer:features:read+;PacketSize=4000") +
+            "+" + rsp::frame("T05thread:01;") +
+            "+" + rsp::frame("m" + largeXml.substr(0, 512)) +
+            "+" + rsp::frame("l" + largeXml.substr(512));
+        rsp::Client xc(xfer);
+        CHECK(xc.initialize(features, stop));
+        std::string reassembled;
+        CHECK(xc.readTargetXml(reassembled) && reassembled == largeXml);
+        CHECK(xfer.output.find(rsp::frame("qXfer:features:read:target.xml:0,200")) != std::string::npos);
+        CHECK(xfer.output.find(rsp::frame("qXfer:features:read:target.xml:200,200")) != std::string::npos);
+
+        // A trailing NUL seen in VirtualBox r150532's ASCII replies is padding.
+        Fake nul;
+        nul.input = "+" + rsp::frame(std::string("OK\0", 3));
+        rsp::Client nc(nul);
+        CHECK(nc.request("q", decoded) && decoded == "OK");
+
+        // qXfer target.xml defines the register order; VBox's i386 order differs
+        // from the conventional GDB order used by the fallback decoder.
+        const char* names[] = {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+                               "eip", "eflags", "cs", "ss", "ds", "es", "fs", "gs"};
+        std::string xml = "<target><architecture>i386</architecture><feature>";
+        std::vector<rsp::RegisterInfo> description;
+        std::string g;
+        for (unsigned i = 0; i < 16; ++i) {
+            xml += "<reg name=\"" + std::string(names[i]) + "\" bitsize=\"32\" regnum=\"" +
+                std::to_string(i) + "\"/>";
+            if (i < 12) g += littleHex(0x100 + i, 4);
+        }
+        xml += "</feature></target>";
+        CHECK(rsp::parseTargetXml(xml, description));
+        CHECK(description.size() == 16 && description[1].name == "ebx");
+        CHECK(rsp::decodeRegisterPacket(g, description, regs));
+        CHECK(regs.at("eax") == 0x100 && regs.at("ebx") == 0x101 &&
+              regs.at("ecx") == 0x102 && regs.at("eip") == 0x108 &&
+              regs.at("eflags") == 0x109 && regs.at("ss") == 0x10b);
+        CHECK(regs.find("ds") == regs.end()); // VBox's bulk g reply ends after SS.
+
+        // Individual p<regnum> reads can recover a register omitted from g.
+        Fake single;
+        single.input = "+" + rsp::frame("44332211");
+        rsp::Client sc(single);
+        CHECK(sc.readRegister(12, 32, v) && v == 0x11223344);
+        CHECK(single.output.find(rsp::frame("pc")) != std::string::npos);
+
+        Fake retry;
+        retry.input = "-+" + std::string("$xx#00") + rsp::frame("OK");
+        rsp::Client rc(retry);
+        CHECK(rc.request("q", decoded) && decoded == "OK");
+        CHECK(retry.output == rsp::frame("q") + rsp::frame("q") + "-+");
+
+        Fake dead;
+        dead.input = "+";
+        rsp::Client dc(dead);
+        CHECK(!dc.request("g", decoded) && dead.closed && !dc.ok());
+
+        rsp::PageCache cache;
+        unsigned count = 0;
+        auto reader = [&](uint64_t a, size_t n, std::vector<uint8_t>& b) {
+            ++count; b.resize(n);
+            for (size_t i = 0; i < n; ++i) b[i] = uint8_t(a + i);
+            return true;
+        };
+        CHECK(cache.read(0x1ff8, 16, data, reader) && data.size() == 16 && data[0] == 248 && data[8] == 0 && count == 2);
+        CHECK(cache.read(0x2002, 8, data, reader) && count == 2);
+        cache.clear();
+        CHECK(cache.read(0x2002, 8, data, reader) && count == 3);
+
+        unsigned fallback = 0;
+        cache.clear();
+        CHECK(cache.read(0x4001, 8, data, [&](uint64_t, size_t n, std::vector<uint8_t>& b) {
+            ++fallback;
+            if (n == 4096) return false;
+            b.assign(n, 7);
+            return true;
+        }) && fallback == 2 && data[0] == 7);
+
+        std::cout << "PASS: RSP framing, async stop notifications, NUL padding, target.xml/register decoding, p-register fallback, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << "\n";
+        return 1;
+    }
+}

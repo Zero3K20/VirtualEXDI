@@ -1,0 +1,29 @@
+@echo off
+setlocal
+rem Run elevated once for the COM surrogate. Usage: configure.cmd x86 1234 [logfile]
+set "ARCH=%~1"
+if not defined ARCH set "ARCH=x86"
+if /i not "%ARCH%"=="x86" if /i not "%ARCH%"=="x64" (echo Guest architecture must be x86 or x64.& exit /b 2)
+if /i "%ARCH%"=="x86" set "ARCH=x86"
+if /i "%ARCH%"=="x64" set "ARCH=x64"
+set "PORT=%~2"
+if not defined PORT set "PORT=1234"
+set "LOG=%~3"
+if not defined LOG set "LOG=%~dp0exdivbox.log"
+set "KEY=HKLM\SOFTWARE\ExdiVBox"
+call :setSetting EXDIVBOX_ARCH "%ARCH%" || exit /b 1
+call :setSetting EXDIVBOX_PORT "%PORT%" || exit /b 1
+call :setSetting EXDIVBOX_CACHE "0" || exit /b 1
+call :setSetting EXDIVBOX_RSP_TRACE "0" || exit /b 1
+call :setSetting EXDIVBOX_LOG "%LOG%" || exit /b 1
+echo ExdiVBox configured: guest=%ARCH%, GDB port=%PORT%, log=%LOG%
+exit /b 0
+
+:setSetting
+if defined ProgramFiles(x86) (
+    reg add "%KEY%" /v "%~1" /t REG_SZ /d "%~2" /f /reg:64 >nul || exit /b 1
+    reg add "%KEY%" /v "%~1" /t REG_SZ /d "%~2" /f /reg:32 >nul || exit /b 1
+) else (
+    reg add "%KEY%" /v "%~1" /t REG_SZ /d "%~2" /f >nul || exit /b 1
+)
+exit /b 0

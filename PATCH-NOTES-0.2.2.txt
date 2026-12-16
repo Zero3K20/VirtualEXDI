@@ -1,0 +1,28 @@
+ExdiVBox 0.2.2 - VirtualBox r150532 RSP compatibility update
+
+Findings from the supplied GDB remote trace:
+- VirtualBox can send an initial T05 stop reply before acknowledging qSupported.
+- qSupported advertises qXfer:features:read; the target XML describes the actual i386 register order.
+- The advertised i386 order begins eax, ebx, ecx, edx, esi, edi, ebp, esp, eip, not the conventional GDB order previously hard-coded by GdbProbe.
+- The observed bulk g reply contains 12 32-bit values through SS and ends with a NUL byte. The target XML also advertises DS, ES, FS and GS.
+
+Changes:
+1. RSP request handling now consumes and ACKs asynchronous stop packets while waiting for the command ACK. It can also skip a stop notification racing with a non-'?' command response.
+2. Trailing NUL padding is removed from decoded RSP replies. This is for the ASCII register/memory replies observed from r150532.
+3. Added qXfer target.xml retrieval and a minimal register-description parser using regnum, name and bitsize.
+4. GdbProbe and GdbBackend decode the bulk g packet in target.xml register order.
+5. Missing DS/ES/FS/GS values are attempted using individual p<regnum> requests. A failed p read remains unavailable; support has not yet been confirmed on the user's VirtualBox build.
+6. Retained the conventional x86/x64 register decoder as a fallback for stubs without target XML.
+7. Added portable tests for early stop notifications, NUL padding, target XML order and individual p register reads.
+
+Validation performed:
+- RspTests compiled with GCC -std=c++17 -Wall -Wextra -Werror and passed.
+- PagingTests compiled with GCC -std=c++17 -Wall -Wextra -Werror and passed.
+- GdbProbe compiled with GCC and passed a TCP loopback mock reproducing the early T05 packet, qXfer target XML, truncated bulk g reply, p-register reads and NUL-terminated memory reply.
+- Existing legacy-order TCP mock passed through GdbProbe's target-XML fallback.
+
+Not performed:
+- No Visual Studio/MSVC build was run.
+- No live connection to VirtualBox 6.1.97 r150532 was made from this build.
+- No WinDbg 6.12 EXDI session was tested.
+- Individual DS/ES/FS/GS p reads must be verified against the user's live stub.

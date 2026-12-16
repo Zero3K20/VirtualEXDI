@@ -1,0 +1,11 @@
+ExdiVBox 0.3.5
+
+Diagnostic-only update; the RSP transport and EXDI behavior are unchanged.
+
+- Log the exact GLOBAL_TARGET_INFO_STRUCT processor family and all ten debug-access capability flags.
+- Log the requested register groups and key x86 context values returned to WinDbg.
+- Log the first 16 bytes of each successful virtual-memory read, plus the exact byte count.
+- Keep legacy Ioctl request 0x8665 unimplemented; its payload semantics remain unidentified.
+
+The legacy IDL defines PROCESSOR_FAMILY_X86 as zero and bAccessWidth as a bit width;
+therefore width=8 means one byte per element. The current conversion is count * ((width+7)/8).

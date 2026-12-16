@@ -1,0 +1,23 @@
+ExdiVBox 0.2.1 - MSVC preprocessing fix
+
+Problem:
+The REG macro was defined between the opening GUARDED(...) and closing )} of
+both GetContext methods in src/ExdiVBox.cpp. Because that directive appeared
+inside the argument to another function-like macro, MSVC did not process it as
+an ordinary file-scope macro definition. Register expressions were then parsed
+as C++ identifiers, producing errors for REG, Ecx, Rax, and related names.
+
+Fix:
+- Define EXDIVBOX_REG at file scope before class Server.
+- Replace all REG(...) invocations with EXDIVBOX_REG(...).
+- Undefine EXDIVBOX_REG after class Server.
+- Apply the same cleanup to legacy/src/ExdiVBox.cpp.
+- Update the displayed/registered version string to 0.2.1.
+
+The macro expands to a do/while statement and uses token pasting to turn the
+register-name string argument (for example, "eax") into a wide string literal
+(L"eax"). A standalone C++ preprocessing/syntax check passed.
+
+No other EXDI behavior was intentionally changed. The Windows DLL has not been
+built with MSVC in this environment. Build with VS 2019 and report any further
+compiler diagnostics.

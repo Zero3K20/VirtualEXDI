@@ -1,1 +1,173 @@
-# VirtualEXDI
+# ExdiVBox 0.3.8 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+
+> **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
+> kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
+> traffic only. WinDbg 6.12 activation and live VirtualBox 6.1.97 interoperability
+> have not been verified here. In particular, the `0x8665` IOCTL response is
+> experimental, and run control, stepping, breakpoints, physical-memory access,
+> kernel-version metadata, and native x64 guest context are not implemented.
+> Do not assume kernel-symbol or `!process` support.
+
+This release replaces the EXDI v3 COM surface from 0.2.3 with the original legacy `IeXdiServer` interface from Microsoft's Windows XP SP1 source tree. It retains the 0.2.3 GDB Remote Serial Protocol transport, including its target.xml register mapping and VirtualBox 6.1.97 r150532 compatibility fixes.
+
+**Legacy ABI source:** [Microsoft XP SP1 `exdi.idl`](https://github.com/tongzx/nt5src/blob/master/Source/XPSP1/NT/sdktools/debuggers/exdi/exdi.idl). `src/ExdiLegacyAbi.h` contains the C++ ABI declarations used by this implementation. The IID for `IeXdiServer` is `47486F67-6461-6C65-5844-495352435201`; the x86 context IID is `47486F67-6461-6C65-5844-495358383643`.
+
+## Scope of this release
+
+- Legacy `IeXdiServer` and `IeXdiX86Context` are the only EXDI interfaces exposed.
+- Intended first target: x86 Windows guests (Windows XP / Server 2003) using AMD64 WinDbg 6.12 or a later debugger that still accepts this legacy contract.
+- The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
+- Implemented inspection: target information, halted run status, x86 core registers, and virtual-memory reads.
+- Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are halted-only, chunked to the negotiated packet size, and capped at 16 MiB per EXDI request.
+- Deliberately not implemented: Run, single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue execution or register-write commands in WinDbg.
+- The GDB backend connects to the VM's GDB stub and expects the target to be halted by the stub. This prototype does not synthesize a halt or send Ctrl-C. Virtual-memory writes are sent to the halted guest using RSP `M` packets.
+
+This is a compatibility/bring-up release, not a complete Windows kernel debugger. The COM ABI declarations are based on the cited IDL. This release also includes a reduced MIDL contract and proxy/stub build for COM surrogate activation. Neither the Visual Studio 2019 build nor WinDbg 6.12 activation can be executed in this environment; the user must build and test on Windows.
+
+## Build (Visual Studio 2019)
+
+The solution contains a dedicated `ExdiVBoxProxy` project. It owns the MIDL/proxy build and is built as a dependency of `ExdiVBox`; there is no post-build event attached to the DLL project.
+
+Open a VS 2019 Developer Command Prompt in this directory:
+
+```bat
+build.cmd x64 Release
+```
+
+For an AMD64 WinDbg process, build `x64`. The solution also retains Win32 configurations for a 32-bit debugger process. The DLL is written to `out\\x64\\Release\\ExdiVBox.dll`.
+
+## VirtualBox GDB stub
+
+With the VM powered off, configure the development-build GDB stub (replace the VM name):
+
+```bat
+VBoxManage setextradata "Windows Server 2003" VBoxInternal/DBGC/gdb/Provider TCP
+VBoxManage setextradata "Windows Server 2003" VBoxInternal/DBGC/gdb/StubType Gdb
+VBoxManage setextradata "Windows Server 2003" VBoxInternal/DBGC/gdb/Port 1234
+```
+
+Start the VM and confirm the listener on TCP port 1234. Keep the port firewalled/loopback-only. The supplied release reports prior testing of the RSP transport against VirtualBox 6.1.97 r150532; this does not verify the full EXDI server or WinDbg integration.
+
+## Register and test
+
+Run an elevated command prompt:
+
+```bat
+configure.cmd x86 1234
+register.cmd x64 Release
+set EXDIVBOX_ARCH=x86
+set EXDIVBOX_PORT=1234
+set EXDIVBOX_CACHE=0
+set "EXDIVBOX_LOG=%CD%\\exdivbox.log"
+out\\x64\\Release\\ComProbe.exe out\\x64\\Release\\ExdiVBox.dll
+```
+
+Expected probe output includes successful direct `DllGetClassObject`, `CreateInstance(IeXdiServer)`, and `QueryInterface(IeXdiX86Context)`, followed by `CoCreateInstance(CLSCTX_LOCAL_SERVER)` and a successful context-interface query through the COM surrogate. This last test exercises the proxy/stub registration used for out-of-process activation. `GetTargetInfo` initializes the GDB connection, so the configured VM and stub must be running and halted.
+
+Then launch WinDbg using the legacy EXDI syntax:
+
+```bat
+launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
+```
+
+`register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` uses `-kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}"` and intentionally omits the modern `InProc=` parameter that WinDbg 6.12 rejected with error 87. Historical EXDI integrations used this command-line form, but WinDbg 6.12 compatibility still needs live validation.
+
+After connection, initially restrict testing to register display, disassembly, and memory reads (for example `r`, `u @eip`, `db @eip L10`). Do not use `g`, `p`, `t`, `bp`, memory writes, or register writes in this release.
+
+Unregister with:
+
+```bat
+unregister.cmd x64 Release
+```
+
+## Configuration and diagnostics
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `EXDIVBOX_ARCH` | required | `x86` for supported legacy guest context; `x64` causes legacy context requests to return `EXDI_E_NOTIMPL` |
+| `EXDIVBOX_PORT` | `1234` | VirtualBox GDB TCP port |
+| `EXDIVBOX_REG_LAYOUT` | guest architecture | Optional RSP register layout override |
+| `EXDIVBOX_CACHE` | `0` | Optional halted-memory page cache; leave disabled for initial tests |
+| `EXDIVBOX_LOG` | unset | UTF-8 diagnostic log path |
+| `EXDIVBOX_RSP_TRACE` | `0` | Enable detailed RSP trace |
+
+When running under `dllhost.exe`, set these values with elevated `configure.cmd` because the surrogate does not inherit the launching process environment. Environment variables override the registry values when the server is loaded in-process.
+
+If WinDbg fails, send the exact startup dialog and `exdivbox.log`. If it connects but reports an interface or target error, send the log from process startup through the first failed request. `ComProbe` separates class-factory/IID issues from debugger-specific activation behavior.
+
+## Transport baseline
+
+The retained GDB/RSP layer was previously tested against the VirtualBox 6.1.97 r150532 GDB stub. Synthetic tests cover initial asynchronous stop notification, qSupported negotiation, NUL padding, target XML, register ordering, individual segment-register reads, checksum retry, chunked memory reads, and paging helpers. Those transport tests do not validate this new legacy COM ABI or WinDbg integration.
+
+
+## 0.3.2 legacy IOCTL diagnostics
+
+This build logs every call to the legacy `IeXdiServer::Ioctl` method. The log
+contains the input size, output capacity, and up to 32 bytes of input. The
+method still returns `EXDI_E_NOTIMPL`: the legacy XP SP1 IDL specifies the
+method signature but does not define the WdbgExts IOCTL buffer framing. Do not
+assume the operation number is at byte offset zero until the captured bytes
+confirm it. Configure `EXDIVBOX_LOG` using `configure.cmd`, launch WinDbg using
+the same command that successfully connected in 0.3.1, then inspect
+`exdivbox.log` for `Legacy Ioctl called`.
+
+## 0.3.3 failed-memory-read diagnostics
+
+Failed GDB/RSP memory reads now log the exact guest virtual address and byte
+length requested, the reply length, and the raw stub reply (for example,
+`E1F`). The first 256 failures per server process are recorded in detail;
+subsequent failures are suppressed after one notice to keep the log manageable.
+The `E..` value remains an opaque, stub-specific RSP error response: this build
+does not assign it an undocumented meaning or change how reads are handled.
+Use this build to identify whether WinDbg's failed probes overlap the known
+Server 2003 kernel debugger-data and loaded-module-list addresses.
+
+
+## 0.3.4 diagnostic note
+
+This build logs entry/completion of the legacy target-info, run-status, x86
+context, and virtual-memory methods. It is intended to determine whether WinDbg
+6.12 is invoking `ReadVirtualMemory` during startup, whether it is reading the
+known Windows kernel metadata addresses, and whether the `0x8665` IOCTL is the
+only bootstrap operation. The IOCTL remains deliberately unimplemented.
+
+
+## 0.3.6 diagnostic corrections
+
+RSP read-failure log entries now carry the actual partial-copy HRESULT rather
+than the default success HRESULT used for ordinary informational messages.
+The legacy `ReadVirtualMemory` failure path additionally logs both the backend
+HRESULT and the HRESULT returned to WinDbg. The IOCTL method clears its output
+buffer and reports zero returned bytes; it still returns
+`EXDI_E_NOTIMPL`. This is intentional: the captured `0x8665` request does not
+establish a documented response structure, and this build does not fabricate
+one.
+
+
+## 0.3.7 EXDI initialization diagnostic experiment
+
+This diagnostic build accepts the legacy `0x8665` IOCTL with `S_OK`, reports
+zero returned bytes, and leaves the already-zero-initialized output buffer
+untouched. This is an experiment prompted by WinDbg 6.12 reporting that it
+cannot mark the version block for EXDI mode, and by a third-party trace that
+showed the same request shape accepted with `S_OK`. The third-party output
+payload was not captured, so this change does not claim to implement the
+undocumented IOCTL payload contract.
+
+The x86 `GetContext` log now includes all six segment selectors (CS, SS, GS,
+FS, ES, DS). This allows the FS selector used for the PCR to be inspected even
+when WinDbg has not established a current processor/thread context.
+
+
+## 0.3.8 WriteVirtualMemory and PCR diagnostics
+
+This version implements the legacy `WriteVirtualMemory` method over the GDB
+Remote Serial Protocol `M` packet. Writes are chunked according to the target's
+negotiated packet size, limited to 16 MiB per EXDI request, and invalidate the
+optional page cache. The adapter remains halted-only. The new log entries show
+the write address/count/width, completion status, or backend failure. It also
+logs the `target.xml` register names/widths and values returned in the initial
+`g` packet to help investigate FS/PCR selector resolution.
+
+The `0x8665` IOCTL experiment remains separate and unchanged. A successful
+IOCTL does not itself implement target-memory writes.

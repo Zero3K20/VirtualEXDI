@@ -1,0 +1,11 @@
+ExdiVBox 0.3.4 diagnostic update
+
+- Adds entry/completion logging for GetTargetInfo, GetRunStatus, SetDebugMode,
+  ReadVirtualMemory, and x86 GetContext.
+- ReadVirtualMemory logs the EXDI guest virtual address, element count, access
+  width, and completed element count. This makes successful and failed EXDI
+  memory requests visible, not just RSP failures.
+- Ioctl logging now also prints the first DWORD as a decoded hexadecimal value.
+- No undocumented Ioctl operation is implemented; request 0x00008665 continues
+  to return EXDI_E_NOTIMPL pending identification of its legacy contract.
+- Preserves the 0.3.3 RSP failure address/length diagnostics and transport.

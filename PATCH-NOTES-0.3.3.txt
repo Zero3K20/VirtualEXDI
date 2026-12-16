@@ -1,0 +1,11 @@
+ExdiVBox 0.3.3 diagnostic update
+
+- Adds the exact failing guest virtual address, requested byte length, RSP reply
+  length, and raw RSP error reply to failed-memory-read diagnostics.
+- Distinguishes the EXDI read request from the individual RSP memory-read chunk.
+- Limits detailed memory-read failure logging to the first 256 failures per
+  server process, then emits one suppression notice to prevent log flooding.
+- Does not reinterpret stub-specific RSP E.. replies as Windows/VirtualBox
+  status codes and does not change memory-read behavior.
+- Preserves the 0.3.2 legacy COM/proxy activation, IOCTL diagnostics, and
+  verified GDB/RSP transport behavior.

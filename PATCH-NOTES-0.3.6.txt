@@ -1,0 +1,14 @@
+ExdiVBox 0.3.6
+
+Diagnostic and source-compatibility update; no undocumented IOCTL operation is implemented.
+
+- Log RSP virtual-memory read failures with HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY),
+  instead of the default S_OK used by the generic ASCII trace helper.
+- Log the actual backend HRESULT and the HRESULT returned by the legacy
+  ReadVirtualMemory method when a read fails.
+- Zero the caller-provided Ioctl output buffer before returning. Set the
+  returned-byte count to zero and log that no IOCTL operation was handled.
+- Use the XP SP1 IDL's numeric PROCESSOR_FAMILY_X86 value (0) directly so the
+  source does not depend on a symbol absent from some SDK/header combinations.
+- Preserve the verified GDB/RSP implementation and all existing halted-only
+  behavior. Request 0x8665 remains unimplemented pending authoritative semantics.
