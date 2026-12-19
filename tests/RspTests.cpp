@@ -1,5 +1,6 @@
 #include "Rsp.h"
 #include "../src/KdVersion.h"
+#include "../src/X86Descriptor.h"
 #include <iostream>
 #include <deque>
 #include <stdexcept>
@@ -42,6 +43,26 @@ int main() {
         CHECK(rsp::decodePayload("a* ", decoded) && decoded == "aaaa");
         CHECK(rsp::decodePayload("}", decoded) == false);
         CHECK(rsp::decodePayload("}]", decoded) && decoded == "}");
+
+        x86::TableRegister gdtr;
+        const std::string registerOutput =
+            "eax = 0x12345678\r\nGDTR = 0x000000008003f000:03ff\r\n"
+            "idtr = 0x0000000080100000:07ff\r\nldtr = 0x0000\r\n";
+        CHECK(x86::parseTableRegister(registerOutput, "gdtr", gdtr));
+        CHECK(gdtr.base == 0x8003f000 && gdtr.limit == 0x03ff);
+        x86::TableRegister idtr;
+        CHECK(x86::parseTableRegister(registerOutput, "idtr", idtr));
+        CHECK(idtr.base == 0x80100000 && idtr.limit == 0x07ff);
+        uint32_t selector = 0;
+        CHECK(x86::parseRegisterValue(registerOutput, "ldtr", selector) && selector == 0);
+        CHECK(!x86::parseTableRegister("gdtr = malformed", "gdtr", gdtr));
+        CHECK(!x86::parseTableRegister("gdtr = 0x100000000:ffff", "gdtr", gdtr));
+        const uint8_t pcrDescriptor[] = {0x01, 0x00, 0x00, 0xf0, 0xdf, 0x93, 0xc0, 0xff};
+        x86::SegmentDescriptor descriptor;
+        CHECK(x86::decodeSegmentDescriptor(pcrDescriptor, sizeof(pcrDescriptor), descriptor));
+        CHECK(descriptor.base == 0xffdff000 && descriptor.limit == 0x1fff &&
+              descriptor.flags == 0xc83);
+        CHECK(!x86::decodeSegmentDescriptor(pcrDescriptor, sizeof(pcrDescriptor) - 1, descriptor));
 
         uint64_t v = 0;
         CHECK(rsp::little("78563412", 0, 4, v) && v == 0x12345678);
@@ -297,6 +318,15 @@ int main() {
         rsp::Client dc(dead);
         CHECK(!dc.request("g", decoded) && dead.closed && !dc.ok());
 
+        std::string monitorText = "gdtr = 0x000000008003f000:03ff\r\n";
+        std::string monitorWire = "O";
+        for (unsigned char c : monitorText) monitorWire += littleHex(c, 1);
+        Fake monitorFake;
+        monitorFake.input = "+" + rsp::frame(monitorWire) + "+" + rsp::frame("OK");
+        rsp::Client monitorClient(monitorFake);
+        CHECK(monitorClient.monitor("rg", decoded) && decoded == monitorText);
+        CHECK(monitorFake.output.find(rsp::frame("qRcmd,7267")) != std::string::npos);
+
         rsp::PageCache cache;
         unsigned count = 0;
         auto reader = [&](uint64_t a, size_t n, std::vector<uint8_t>& b) {
@@ -318,7 +348,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, monitor output, GDT parsing, descriptor decoding, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

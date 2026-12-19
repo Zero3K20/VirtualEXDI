@@ -296,8 +296,9 @@ public:
         return events;
     }
 
-    bool request(const std::string& cmd, std::string& response) {
+    bool request(const std::string& cmd, std::string& response, std::string* consoleOutput = nullptr) {
         response.clear();
+        if (consoleOutput) consoleOutput->clear();
         if (!healthy) return false;
         error.clear();
         char ack = 0;
@@ -329,7 +330,13 @@ public:
                 if (response.size() > 1 && response[0] == 'O' && response != "OK") {
                     std::vector<uint8_t> console;
                     if (decodeHex(response.substr(1), console)) {
-                        record("Deferred console output packet");
+                        if (consoleOutput) {
+                            if (console.size() > 65536 ||
+                                consoleOutput->size() > 65536 - console.size())
+                                return fail("RSP console output exceeds the size limit");
+                            consoleOutput->append(console.begin(), console.end());
+                        }
+                        record("Received console output packet");
                         if (!stream.receive(first)) return fail("No response after console output");
                         continue;
                     }
@@ -337,6 +344,29 @@ public:
                 return true;
             }
             return fail("Too many asynchronous RSP packets");
+        }
+        return true;
+    }
+
+    bool monitor(const std::string& command, std::string& output) {
+        output.clear();
+        if (command.empty() || command.size() > 4096) {
+            error = "Invalid RSP monitor command length";
+            return false;
+        }
+        static const char digits[] = "0123456789abcdef";
+        std::string encoded;
+        encoded.reserve(command.size() * 2);
+        for (unsigned char c : command) {
+            encoded.push_back(digits[c >> 4]);
+            encoded.push_back(digits[c & 0x0f]);
+        }
+        std::string reply;
+        if (!request("qRcmd," + encoded, reply, &output)) return false;
+        if (reply != "OK") {
+            error = "RSP monitor command was rejected";
+            output.clear();
+            return false;
         }
         return true;
     }
