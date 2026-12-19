@@ -45,15 +45,16 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
                                   const x86::TableRegister& ldtrTable,
                                   DWORD selector,X86_SEG_DESC_INFO& result) {
         ZeroMemory(&result,sizeof(result));
-        if((selector&0xfff8)==0)return S_OK;
-        const x86::TableRegister& table=(selector&4)?ldtrTable:gdtr;
-        const uint32_t offset=selector&0xfff8;
-        if(offset>table.limit || table.limit-offset<7 ||
-           table.base>UINT32_MAX-offset-7)
+        if((selector&0xfffc)==0)return S_OK;
+        uint32_t address=0;
+        if(!x86::descriptorAddress(gdtr,ldtrTable,selector,address))
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         std::vector<uint8_t> bytes;
-        HRESULT hr=vbox.readRaw(static_cast<uint64_t>(table.base)+offset,8,bytes);
-        if(FAILED(hr))return exdiReadFailure(hr);
+        HRESULT hr=vbox.readRaw(address,8,bytes);
+        if(FAILED(hr)){
+            if(hr==HRESULT_FROM_WIN32(ERROR_BUSY)||!vbox.isHealthy())return hr;
+            return exdiReadFailure(hr);
+        }
         x86::SegmentDescriptor descriptor;
         if(!x86::decodeSegmentDescriptor(bytes.data(),bytes.size(),descriptor))
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -376,6 +377,9 @@ public:
                                                  const x86::TableRegister& ldt){
                 HRESULT descriptorHr=readSegmentDescriptor(gdt,ldt,selector,descriptor);
                 if(FAILED(descriptorHr)){
+                    if(descriptorHr!=HRESULT_FROM_WIN32(ERROR_INVALID_DATA) &&
+                       descriptorHr!=EXDI_E_ACCESSVIOLATION)
+                        return descriptorHr;
                     ZeroMemory(&descriptor,sizeof(descriptor));
                     wchar_t message[128];
                     _snwprintf_s(message,_countof(message),_TRUNCATE,
@@ -383,22 +387,25 @@ public:
                         static_cast<unsigned long>(selector));
                     trace(message,descriptorHr);
                 }
+                return S_OK;
             };
             for(const auto& segment:segments){
                 if(segment.selector&4)ZeroMemory(segment.descriptor,sizeof(*segment.descriptor));
-                else captureDescriptor(segment.selector,*segment.descriptor,gdtr,gdtr);
+                else {hr=captureDescriptor(segment.selector,*segment.descriptor,gdtr,gdtr);if(FAILED(hr))return hr;}
             }
-            captureDescriptor(ldtr,p->DescriptorLdtr,gdtr,gdtr);
+            hr=captureDescriptor(ldtr,p->DescriptorLdtr,gdtr,gdtr);if(FAILED(hr))return hr;
             if((ldtr&0xfff8)!=0){
-                if((p->DescriptorLdtr.Flags&0x10) ||
+                if(!(p->DescriptorLdtr.Flags&0x80) ||
+                   (p->DescriptorLdtr.Flags&0x10) ||
                    (p->DescriptorLdtr.Flags&0x1f)!=2)
                     ZeroMemory(&p->DescriptorLdtr,sizeof(p->DescriptorLdtr));
             }
-            captureDescriptor(tr,p->DescriptorTr,gdtr,gdtr);
+            hr=captureDescriptor(tr,p->DescriptorTr,gdtr,gdtr);if(FAILED(hr))return hr;
             const x86::TableRegister ldtTable{p->DescriptorLdtr.Base,p->DescriptorLdtr.Limit};
             for(const auto& segment:segments){
                 if(segment.selector&4){
-                    captureDescriptor(segment.selector,*segment.descriptor,gdtr,ldtTable);
+                    hr=captureDescriptor(segment.selector,*segment.descriptor,gdtr,ldtTable);
+                    if(FAILED(hr))return hr;
                 }
             }
             wchar_t m[192];

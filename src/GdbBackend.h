@@ -76,6 +76,7 @@ public:
         if(runThread.joinable())runThread.join();
     }
     bool is64()const{return x64;}
+    bool isHealthy()const{return client.ok();}
     HRESULT ensure(){
         if(attached)return S_OK;
         if(attempted)return E_ABORT;attempted=true;
@@ -197,9 +198,15 @@ public:
                   HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
-        x86::parseTableRegister(output,"idtr",idtr);
-        x86::parseRegisterValue(output,"ldtr",ldtr);
-        x86::parseRegisterValue(output,"tr",tr);
+        if(!x86::parseTableRegister(output,"idtr",idtr))
+            trace(L"RSP monitor omitted IDTR; returning zero for its context fields",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        if(!x86::parseRegisterValue(output,"ldtr",ldtr))
+            trace(L"RSP monitor omitted LDTR; LDT selectors will be left invalid",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        if(!x86::parseRegisterValue(output,"tr",tr))
+            trace(L"RSP monitor omitted TR; returning zero for its context fields",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
         return S_OK;
     }
     void traceRegisterDescription(){

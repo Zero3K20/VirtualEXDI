@@ -50,6 +50,19 @@ int main() {
             "idtr = 0x0000000080100000:07ff\r\nldtr = 0x0000\r\n";
         CHECK(x86::parseTableRegister(registerOutput, "gdtr", gdtr));
         CHECK(gdtr.base == 0x8003f000 && gdtr.limit == 0x03ff);
+        uint32_t descriptorAddress = 0;
+        CHECK(x86::descriptorAddress(gdtr, {}, 0x30, descriptorAddress) &&
+              descriptorAddress == 0x8003f030);
+        CHECK(x86::descriptorAddress(gdtr, {}, 3, descriptorAddress) &&
+              descriptorAddress == 0);
+        CHECK(!x86::descriptorAddress(gdtr, {}, 0x400, descriptorAddress));
+        CHECK(!x86::descriptorAddress({0xfffffff8, 0xffff}, {}, 8, descriptorAddress));
+        const x86::TableRegister ldt{0x1000, 0x3f};
+        CHECK(x86::descriptorAddress(gdtr, ldt, 0x34, descriptorAddress) &&
+              descriptorAddress == 0x1030);
+        CHECK(x86::descriptorAddress(gdtr, ldt, 0x04, descriptorAddress) &&
+              descriptorAddress == 0x1000);
+        CHECK(!x86::descriptorAddress(gdtr, {0x1000, 0x2f}, 0x34, descriptorAddress));
         x86::TableRegister idtr;
         CHECK(x86::parseTableRegister(registerOutput, "idtr", idtr));
         CHECK(idtr.base == 0x80100000 && idtr.limit == 0x07ff);

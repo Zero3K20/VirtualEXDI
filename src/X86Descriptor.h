@@ -19,6 +19,18 @@ struct SegmentDescriptor {
     uint32_t flags = 0;
 };
 
+inline bool descriptorAddress(const TableRegister& gdtr,const TableRegister& ldtr,
+                              uint32_t selector,uint32_t& address) {
+    address=0;
+    if((selector&0xfffc)==0)return true;
+    const TableRegister& table=(selector&4)?ldtr:gdtr;
+    const uint32_t offset=selector&0xfff8;
+    if(offset>table.limit || table.limit-offset<7 ||
+       table.base>UINT32_MAX-offset-7)return false;
+    address=table.base+offset;
+    return true;
+}
+
 inline std::string trim(const std::string& value) {
     const size_t first = value.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return {};

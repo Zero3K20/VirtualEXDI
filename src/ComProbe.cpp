@@ -63,7 +63,7 @@ static bool probeExtendedContext(IUnknown* server,const char* scope){
         static_cast<unsigned long>(state.GdtLimit),
         static_cast<unsigned long>(state.SegFs),
         static_cast<unsigned long>(state.DescriptorFs.Base));
-    const bool ok=SUCCEEDED(hr)&&state.RegGroupSelection.fSegmentDescriptors;
+    const bool ok=SUCCEEDED(hr)&&state.RegGroupSelection.fSegmentDescriptors&&state.GdtBase!=0;
     context->Release();
     return ok;
 }
