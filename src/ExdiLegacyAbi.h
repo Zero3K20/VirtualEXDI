@@ -121,6 +121,7 @@ struct X86_SSE_REG {
     DWORD Reg2;
     DWORD Reg3;
 };
+constexpr DWORD SIZE_OF_80387_REGISTERS_IN_BYTES = 80;
 constexpr DWORD X86_NUM_SSE_REGS = 8;
 struct CONTEXT_X86_EX {
     struct {
