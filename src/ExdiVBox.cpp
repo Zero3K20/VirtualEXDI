@@ -12,13 +12,19 @@ static HMODULE module=nullptr;
 static volatile LONG objects=0,locks=0;
 #define API HRESULT STDMETHODCALLTYPE
 #define GUARDED(...) try { __VA_ARGS__ } catch(const std::bad_alloc&) { return E_OUTOFMEMORY; } catch(...) { trace(L"Unhandled C++ exception",E_FAIL); return E_FAIL; }
-#define REG(field,name) do { uint64_t value=0; HRESULT x=vbox.reg(L##name,value); if(FAILED(x))return x; p->field=static_cast<DWORD>(value); } while(0)
+#define REG(field,name) do { uint64_t value=0; HRESULT x=vbox.reg(L##name,value); traceContextRegister(L##name,x); if(FAILED(x))return x; p->field=static_cast<DWORD>(value); } while(0)
 
 static wchar_t* taskString(const wchar_t* s) {
     const size_t bytes=(wcslen(s)+1)*sizeof(wchar_t);
     auto p=static_cast<wchar_t*>(CoTaskMemAlloc(bytes));
     if(p) memcpy(p,s,bytes);
     return p;
+}
+static void traceContextRegister(const wchar_t* name,HRESULT hr) {
+    wchar_t message[128];
+    _snwprintf_s(message,_countof(message),_TRUNCATE,
+        L"GetContext register %s result=0x%08lX",name,static_cast<unsigned long>(hr));
+    trace(message,hr);
 }
 static HRESULT exdiReadFailure(HRESULT hr) {
     return FAILED(hr) ? EXDI_E_ACCESSVIOLATION : hr;
@@ -181,21 +187,25 @@ public:
     )}
     API ReadPhysicalMemoryOrPeriphIO(ADDRESS_TYPE address,BYTE addressSpace,DWORD count,BYTE width,BYTE*) override {
         wchar_t message[192];
+        const HRESULT result=EXDI_E_NOTIMPL;
         _snwprintf_s(message,_countof(message),_TRUNCATE,
-            L"IeXdiServer::ReadPhysicalMemoryOrPeriphIO address=0x%08lX addressSpace=%u count=%lu width=%u",
+            L"IeXdiServer::ReadPhysicalMemoryOrPeriphIO address=0x%08lX addressSpace=%u count=%lu width=%u result=0x%08lX",
             static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned>(addressSpace),
-            static_cast<unsigned long>(count),static_cast<unsigned>(width));
-        trace(message,EXDI_E_NOTIMPL);
-        return EXDI_E_NOTIMPL;
+            static_cast<unsigned long>(count),static_cast<unsigned>(width),
+            static_cast<unsigned long>(result));
+        trace(message,result);
+        return result;
     }
     API WritePhysicalMemoryOrPeriphIO(ADDRESS_TYPE address,BYTE addressSpace,DWORD count,BYTE width,const BYTE*) override {
         wchar_t message[192];
+        const HRESULT result=EXDI_E_NOTIMPL;
         _snwprintf_s(message,_countof(message),_TRUNCATE,
-            L"IeXdiServer::WritePhysicalMemoryOrPeriphIO address=0x%08lX addressSpace=%u count=%lu width=%u",
+            L"IeXdiServer::WritePhysicalMemoryOrPeriphIO address=0x%08lX addressSpace=%u count=%lu width=%u result=0x%08lX",
             static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned>(addressSpace),
-            static_cast<unsigned long>(count),static_cast<unsigned>(width));
-        trace(message,EXDI_E_NOTIMPL);
-        return EXDI_E_NOTIMPL;
+            static_cast<unsigned long>(count),static_cast<unsigned>(width),
+            static_cast<unsigned long>(result));
+        trace(message,result);
+        return result;
     }
     API StartNotifyingMemChg(IeXdiClientNotifyMemChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(memListener)return E_FAIL;memListener=p;*cookie=1;return S_OK;}
     API StopNotifyingMemChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;memListener.Release();return S_OK;}
@@ -285,6 +295,13 @@ public:
         const BOOL wantSegments=p->RegGroupSelection.fSegmentRegs;
         const BOOL wantControl=p->RegGroupSelection.fControlRegs;
         const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
+        const BOOL wantFloatingPoint=p->RegGroupSelection.fFloatingPointRegs;
+        const BOOL wantDebug=p->RegGroupSelection.fDebugRegs;
+        wchar_t groups[160];
+        _snwprintf_s(groups,_countof(groups),_TRUNCATE,
+            L"GetContext requested groups: segments=%d control=%d integer=%d floatingPoint=%d debug=%d",
+            wantSegments,wantControl,wantInteger,wantFloatingPoint,wantDebug);
+        trace(groups);
         ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),sizeof(*p)-sizeof(p->RegGroupSelection));
         HRESULT hr=ready();if(FAILED(hr))return hr;
         if(wantControl){REG(Eip,"eip");REG(Ebp,"ebp");REG(Esp,"esp");REG(EFlags,"eflags");}
