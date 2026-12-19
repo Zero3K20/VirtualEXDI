@@ -6,6 +6,10 @@
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <chrono>
 
 inline std::wstring env(const wchar_t* key){
     DWORD n=GetEnvironmentVariableW(key,nullptr,0);
@@ -41,8 +45,8 @@ public:
     ComRef& operator=(T* q){if(q)q->AddRef();auto old=p;p=q;if(old)old->Release();return *this;}
     void Release(){*this=nullptr;}
 };
-// This release is deliberately halted-only. Run, step, write and physical memory
-// are not simulated using unsupported GDB packets. Reconnect after any VM change.
+// Run control is limited to resume and interrupt. Step, breakpoints and physical
+// memory are not simulated using unsupported GDB packets.
 class GdbBackend {
     rsp::TcpStream stream;
     rsp::Client client{stream};
@@ -50,14 +54,28 @@ class GdbBackend {
     rsp::Registers regs;
     std::vector<rsp::RegisterInfo> targetRegisters;
     bool attached=false,attempted=false,x64=false,wire64=false,cacheEnabled=false;
+    mutable std::mutex stateMutex;
+    std::condition_variable stateChanged;
+    std::thread runThread;
+    bool running=false,runError=false,userStopRequested=true;
+    uint64_t lastPc=0;
+    HRESULT runResult=S_OK;
     void traceRspLog(){
         for(const auto& event:client.takeTraceLog())
             traceAscii("RSP: "+event);
     }
 public:
+    ~GdbBackend(){
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if(running)client.interrupt();
+        }
+        client.cancel();
+        if(runThread.joinable())runThread.join();
+    }
     bool is64()const{return x64;}
     HRESULT ensure(){
-        if(attached)return client.ok()?S_OK:E_ABORT;
+        if(attached)return S_OK;
         if(attempted)return E_ABORT;attempted=true;
         auto arch=env(L"EXDIVBOX_ARCH"),layout=env(L"EXDIVBOX_REG_LAYOUT"),port=env(L"EXDIVBOX_PORT");
         if(arch!=L"x86"&&arch!=L"x64"){trace(L"Set EXDIVBOX_ARCH=x86 or x64",E_INVALIDARG);return E_INVALIDARG;}
@@ -97,10 +115,14 @@ public:
         traceAscii("g packet hex digits="+std::to_string(g.size()));
         traceRegisterDescription();
         traceRspLog();
-        attached=true;trace(L"GDB attached; halted inspection only");return S_OK;
+        auto ip=regs.find(x64?"rip":"eip");
+        if(ip!=regs.end())lastPc=ip->second;
+        attached=true;trace(L"GDB attached; halted inspection and run control enabled");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
         std::wstring w(key);std::string s;if(!wideToUtf8(w,s))return E_INVALIDARG;
         auto it=regs.find(s);
         if(it==regs.end()){
@@ -122,6 +144,8 @@ public:
         if(bytesWritten)*bytesWritten=0;
         if(!bytesWritten||!data||!n||n>16*1024*1024||a>UINT64_MAX-(n-1))return E_INVALIDARG;
         HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
         // Invalidate before attempting the write because an RSP error can follow
         // one or more successful chunks (a partial write).
         cache.clear();
@@ -141,6 +165,8 @@ public:
         if(!length||length>16*1024*1024||address>UINT64_MAX-(length-1))
             return E_INVALIDARG;
         HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
         bool read=client.read(address,length,data);
         traceRspLog();
         if(!read){
@@ -187,6 +213,8 @@ public:
     HRESULT read(bool phys,uint64_t a,DWORD n,SAFEARRAY** out){
         if(!out)return E_POINTER;*out=nullptr;if(phys)return E_NOTIMPL;if(!n||n>16*1024*1024||a>UINT64_MAX-(n-1))return E_INVALIDARG;
         HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
         std::vector<uint8_t> b;auto exact=[this](uint64_t p,size_t len,std::vector<uint8_t>& data){return client.read(p,len,data);};
         bool ok=cacheEnabled?cache.read(a,n,b,exact):exact(a,n,b);
         traceRspLog();
@@ -202,5 +230,109 @@ public:
             return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
         }
         *out=SafeArrayCreateVector(VT_UI1,0,n);if(!*out)return E_OUTOFMEMORY;void* dest=nullptr;hr=SafeArrayAccessData(*out,&dest);if(FAILED(hr)){SafeArrayDestroy(*out);*out=nullptr;return hr;}memcpy(dest,b.data(),n);SafeArrayUnaccessData(*out);return S_OK;
+    }
+    HRESULT run(){
+        {
+            std::lock_guard<std::mutex> stateLock(stateMutex);
+            if(running)return S_FALSE;
+        }
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::unique_lock<std::mutex> lock(stateMutex);
+        if(running)return S_FALSE;
+        lock.unlock();
+        if(runThread.joinable())runThread.join();
+        lock.lock();
+        if(running)return S_FALSE;
+        cache.clear();
+        regs.clear();
+        userStopRequested=false;
+        if(!client.resume("c")){
+            traceAscii(client.lastError());traceRspLog();
+            runError=true;
+            runResult=HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+            return runResult;
+        }
+        runError=false;
+        runResult=S_OK;
+        traceRspLog();
+        running=true;
+        try {
+            runThread=std::thread([this]{
+                std::string stop;
+                bool stopped=client.waitStop(stop);
+                bool userStop=false;
+                HRESULT result=S_OK;
+                rsp::Registers freshRegisters;
+                if(stopped){
+                    std::string packet;
+                    if(!client.request("g",packet)){
+                        stopped=false;
+                        result=HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+                    }else{
+                        client.clearStopNotification();
+                        bool decoded=!targetRegisters.empty()
+                            ?rsp::decodeRegisterPacket(packet,targetRegisters,freshRegisters)
+                            :rsp::coreRegisters(packet,wire64,x64,freshRegisters);
+                        if(!decoded){
+                            stopped=false;
+                            result=HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                        }else if(freshRegisters.find("eflags")!=freshRegisters.end()){
+                            freshRegisters["rflags"]=freshRegisters["eflags"];
+                        }
+                        if(stopped&&freshRegisters.find(x64?"rip":"eip")==freshRegisters.end()){
+                            stopped=false;
+                            result=HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                        }
+                    }
+                }else{
+                    result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
+                }
+                traceRspLog();
+                {
+                    std::lock_guard<std::mutex> stateLock(stateMutex);
+                    userStop=userStopRequested;
+                    if(stopped){
+                        regs.swap(freshRegisters);
+                        auto ip=regs.find(x64?"rip":"eip");
+                        if(ip!=regs.end())lastPc=ip->second;
+                        cache.clear();
+                        runError=false;
+                    }else{
+                        runError=true;
+                    }
+                    runResult=result;
+                    running=false;
+                }
+                stateChanged.notify_all();
+                if(!stopped)trace(L"GDB run-control connection failed",result);
+            });
+        }catch(...){
+            client.interrupt();
+            client.cancel();
+            running=false;
+            runError=true;
+            runResult=E_OUTOFMEMORY;
+            stateChanged.notify_all();
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+    HRESULT halt(){
+        std::unique_lock<std::mutex> lock(stateMutex);
+        if(!running)return runError?runResult:S_OK;
+        userStopRequested=true;
+        if(!client.interrupt())return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        if(!stateChanged.wait_for(lock,std::chrono::seconds(10),[this]{return !running;}))
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        return runError?runResult:S_OK;
+    }
+    HRESULT runStatus(bool& isRunning,bool& failed,bool& userStop,uint64_t& pc){
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        isRunning=running;
+        failed=runError;
+        userStop=userStopRequested;
+        pc=lastPc;
+        return S_OK;
     }
 };

@@ -53,7 +53,7 @@ public:
         if(!p)return E_POINTER; ZeroMemory(p,sizeof(*p));
         HRESULT hr=ready(); if(FAILED(hr))return hr;
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
-        // GDB transport is deliberately frozen/halted. No write-while-running or BP resources advertised.
+        // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
         p->szProbeName=taskString(L"ExdiVBox 0.3.8 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
@@ -83,14 +83,19 @@ public:
         trace(L"IeXdiServer::GetRunStatus entered");
         if(!status||!reason||!pc||!exceptionCode)return E_POINTER;
         *status=rsUnknown;*reason=hrUnknown;*pc=0;*exceptionCode=0;
-        HRESULT hr=ready();if(FAILED(hr))return hr;uint64_t ip=0;hr=vbox.reg(L"eip",ip);if(FAILED(hr))return hr;
-        *status=rsHalted;*reason=hrUser;*pc=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
-        wchar_t m[160];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::GetRunStatus halted PC=0x%08lX",static_cast<unsigned long>(static_cast<DWORD>(ip)));trace(m);return S_OK;
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        bool running=false,failed=false,userStop=false;uint64_t ip=0;
+        hr=vbox.runStatus(running,failed,userStop,ip);if(FAILED(hr))return hr;
+        if(failed){*status=rsError;*reason=hrUnknown;return S_OK;}
+        *status=running?rsRunning:rsHalted;
+        *reason=running?hrNone:(userStop?hrUser:hrException);
+        *pc=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
+        wchar_t m[160];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::GetRunStatus %s PC=0x%08lX",running?L"running":L"halted",static_cast<unsigned long>(static_cast<DWORD>(ip)));trace(m);return S_OK;
     )}
     API GetLastException(EXCEPTION_TYPE* p) override {if(!p)return E_POINTER;ZeroMemory(p,sizeof(*p));return EXDI_E_NOLASTEXCEPTION;
     }
-    API Run() override {trace(L"Run unsupported: this release is halted-inspection only",EXDI_E_NOTIMPL);return EXDI_E_NOTIMPL;}
-    API Halt() override {return ready();}
+    API Run() override {HRESULT hr=ready();if(FAILED(hr))return hr;hr=vbox.run();trace(L"IeXdiServer::Run",hr);return hr;}
+    API Halt() override {HRESULT hr=ready();if(FAILED(hr))return hr;hr=vbox.halt();trace(L"IeXdiServer::Halt",hr);return hr;}
     API DoSingleStep() override {return EXDI_E_NOTIMPL;}
     API DoMultipleStep(DWORD) override {return EXDI_E_NOTIMPL;}
     API DoRangeStep(ADDRESS_TYPE,ADDRESS_TYPE) override {return EXDI_E_NOTIMPL;}

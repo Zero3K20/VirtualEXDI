@@ -4,7 +4,7 @@
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
 > traffic only. WinDbg 6.12 activation and live VirtualBox 6.1.97 interoperability
 > have not been verified here. In particular, the `0x8665` IOCTL response is
-> experimental, and run control, stepping, breakpoints, physical-memory access,
+> experimental, and stepping, breakpoints, physical-memory access,
 > and native x64 guest context are not implemented. Legacy `Kd=Ioctl` provides
 > x86 kernel-version metadata through a validated boot-processor KPCR lookup.
 > Do not assume kernel-symbol or `!process` support.
@@ -18,10 +18,11 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 - Legacy `IeXdiServer` and `IeXdiX86Context` are the only EXDI interfaces exposed.
 - Intended first target: x86 Windows guests (Windows XP / Server 2003) using AMD64 WinDbg 6.12 or a later debugger that still accepts this legacy contract.
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
-- Implemented inspection: target information, halted run status, x86 core registers, and virtual-memory reads.
-- Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are halted-only, chunked to the negotiated packet size, and capped at 16 MiB per EXDI request.
-- Deliberately not implemented: Run, single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue execution or register-write commands in WinDbg.
-- The GDB backend connects to the VM's GDB stub and expects the target to be halted by the stub. This prototype does not synthesize a halt or send Ctrl-C. Virtual-memory writes are sent to the halted guest using RSP `M` packets.
+- Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads.
+- Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
+- Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
+- Deliberately not implemented: single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step, breakpoint, or register-write commands in WinDbg.
+- The GDB backend connects to the VM's GDB stub and expects the target to be halted when it first attaches. Run and Halt resume execution and interrupt it through RSP; stepping and breakpoint management are not implemented. Virtual-memory writes are sent only while the guest is halted.
 
 This is a compatibility/bring-up release, not a complete Windows kernel debugger. The COM ABI declarations are based on the cited IDL. This release also includes a reduced MIDL contract and proxy/stub build for COM surrogate activation. Neither the Visual Studio 2019 build nor WinDbg 6.12 activation can be executed in this environment; the user must build and test on Windows.
 
@@ -63,7 +64,7 @@ set "EXDIVBOX_LOG=%CD%\\exdivbox.log"
 out\\x64\\Release\\ComProbe.exe out\\x64\\Release\\ExdiVBox.dll
 ```
 
-Expected probe output includes successful direct `DllGetClassObject`, `CreateInstance(IeXdiServer)`, and `QueryInterface(IeXdiX86Context)`, followed by `CoCreateInstance(CLSCTX_LOCAL_SERVER)` and a successful context-interface query through the COM surrogate. This last test exercises the proxy/stub registration used for out-of-process activation. `GetTargetInfo` initializes the GDB connection, so the configured VM and stub must be running and halted.
+Expected probe output includes successful direct `DllGetClassObject`, `CreateInstance(IeXdiServer)`, and `QueryInterface(IeXdiX86Context)`, followed by `CoCreateInstance(CLSCTX_LOCAL_SERVER)` and a successful context-interface query through the COM surrogate. This last test exercises the proxy/stub registration used for out-of-process activation. `GetTargetInfo` initializes the GDB connection, so the configured VM and stub must be running and the guest initially halted.
 
 Then launch WinDbg using the legacy EXDI syntax:
 
@@ -73,7 +74,7 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 `register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
-After connection, initially restrict testing to register display, disassembly, and memory reads (for example `r`, `u @eip`, `db @eip L10`). Do not use `g`, `p`, `t`, `bp`, memory writes, or register writes in this release.
+After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Do not use `p`, `t`, `bp`, memory writes, or register writes; those operations remain unsupported or halted-only.
 
 Unregister with:
 
@@ -174,7 +175,8 @@ when WinDbg has not established a current processor/thread context.
 This version implements the legacy `WriteVirtualMemory` method over the GDB
 Remote Serial Protocol `M` packet. Writes are chunked according to the target's
 negotiated packet size, limited to 16 MiB per EXDI request, and invalidate the
-optional page cache. The adapter remains halted-only. The new log entries show
+optional page cache. The adapter supports resume/interrupt but still restricts
+register and memory access to halted state. The new log entries show
 the write address/count/width, completion status, or backend failure. It also
 logs the `target.xml` register names/widths and values returned in the initial
 `g` packet to help investigate FS/PCR selector resolution.

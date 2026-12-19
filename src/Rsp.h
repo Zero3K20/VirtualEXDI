@@ -184,6 +184,7 @@ public:
     virtual ~Stream() = default;
     virtual bool sendAll(const std::string&) = 0;
     virtual bool receive(char&) = 0;
+    virtual bool receiveRun(char& c) { return receive(c); }
     virtual void close() = 0;
 };
 class Client {
@@ -224,24 +225,27 @@ class Client {
         stream.close();
         return false;
     }
-    bool packet(char first, std::string& out) {
+    bool packet(char first, std::string& out, bool waitForRun = false) {
+        auto receive = [this, waitForRun](char& c) {
+            return waitForRun ? stream.receiveRun(c) : stream.receive(c);
+        };
         char c = first;
         for (unsigned tries = 0; tries < 3; ++tries) {
             unsigned count = 0;
-            while (c != '$') {
-                if (++count > 65536 || !stream.receive(c)) return fail("No RSP response packet");
+            while (c != '$' && c != '%') {
+                if (++count > 65536 || !receive(c)) return fail("No RSP response packet");
             }
             std::string wire;
             unsigned char sum = 0;
             while (true) {
-                if (!stream.receive(c)) return fail("Truncated RSP packet");
+                if (!receive(c)) return fail("Truncated RSP packet");
                 if (c == '#') break;
                 if (wire.size() >= 1024 * 1024) return fail("Oversized RSP packet");
                 wire.push_back(c);
                 sum += static_cast<unsigned char>(c);
             }
             char a, b;
-            if (!stream.receive(a) || !stream.receive(b)) return fail("Missing RSP checksum");
+            if (!receive(a) || !receive(b)) return fail("Missing RSP checksum");
             if (nibble(a) < 0 || nibble(b) < 0 || sum != nibble(a) * 16 + nibble(b)) {
                 record("RX packet checksum mismatch; TX NAK -");
                 if (!stream.sendAll("-") || !stream.receive(c)) return fail("Checksum retry failed");
@@ -282,6 +286,7 @@ public:
     bool ok() const { return healthy; }
     const std::string& lastError() const { return error; }
     const std::string& lastStopNotification() const { return stopNotification; }
+    void clearStopNotification() { stopNotification.clear(); }
     size_t maxPacket() const { return packetSize; }
     void enableTrace(bool enabled = true) { tracing = enabled; }
     const std::vector<std::string>& traceLog() const { return traceEvents; }
@@ -336,6 +341,53 @@ public:
         return true;
     }
 
+    bool resume(const std::string& cmd) {
+        if (!healthy) return false;
+        error.clear();
+        for (unsigned retry = 0; retry < 3; ++retry) {
+            record("TX command: " + printable(cmd));
+            if (!stream.sendAll(frame(cmd))) return fail("Cannot send RSP resume request");
+            char ack = 0;
+            bool nak = false;
+            if (!waitForAck(ack, nak)) return false;
+            if (!nak) return true;
+        }
+        return fail("Repeated resume request NAK");
+    }
+
+    bool waitStop(std::string& stop) {
+        stop.clear();
+        if (!healthy) return false;
+        if (stopReply(stopNotification)) {
+            stop.swap(stopNotification);
+            return true;
+        }
+        stopNotification.clear();
+        for (;;) {
+            char first = 0;
+            if (!stream.receiveRun(first)) return fail("GDB connection closed while target was running");
+            if (first != '$' && first != '%') continue;
+            std::string packetData;
+            if (!packet(first, packetData, true)) return false;
+            if (stopReply(packetData)) {
+                stop.swap(packetData);
+                stopNotification.clear();
+                return true;
+            }
+            if (packetData.size() > 1 && packetData[0] == 'O') {
+                std::vector<uint8_t> console;
+                if (decodeHex(packetData.substr(1), console)) continue;
+            }
+            record("Ignoring RSP packet while waiting for stop: " + printable(packetData));
+        }
+    }
+
+    bool interrupt() {
+        return stream.sendAll(std::string(1, '\x03'));
+    }
+
+    void cancel() { stream.close(); }
+
     bool initialize(std::string& features, std::string& stop, const std::string& registerXml = "i386") {
         // Match the feature negotiation used by the working GDB session. Some
         // development VirtualBox GDB stubs behave differently for bare qSupported.
@@ -358,6 +410,7 @@ public:
             error = "Expected stopped target (Sxx/Txx); got: " + stop;
             return false;
         }
+        stopNotification.clear();
         return true;
     }
     bool readTargetXml(std::string& xml) {

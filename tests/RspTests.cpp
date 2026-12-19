@@ -101,6 +101,37 @@ int main() {
         CHECK(rsp::coreRegisters(makeRegs(true), true, false, regs) && regs.at("eip") == 16);
         CHECK(!rsp::coreRegisters("0", false, false, regs));
 
+        // Continue returns after the packet ACK; the stop reply arrives asynchronously.
+        Fake running;
+        running.input = "+" + rsp::frame("T05thread:01;") +
+            "+" + rsp::frame(makeRegs(false));
+        rsp::Client runClient(running);
+        std::string runStop;
+        CHECK(runClient.resume("c"));
+        CHECK(runClient.waitStop(runStop));
+        CHECK(runStop == "T05thread:01;");
+        CHECK(runClient.request("g", decoded) && decoded == makeRegs(false));
+        CHECK(running.output.find(rsp::frame("c")) != std::string::npos);
+
+        // A very fast target can stop before the continue packet ACK arrives.
+        Fake fastStop;
+        fastStop.input = rsp::frame("T05thread:01;") + "+" +
+            "+" + rsp::frame(makeRegs(false));
+        rsp::Client fastStopClient(fastStop);
+        CHECK(fastStopClient.resume("c"));
+        CHECK(fastStopClient.waitStop(runStop) && runStop == "T05thread:01;");
+        CHECK(fastStopClient.request("g", decoded) && decoded == makeRegs(false));
+
+        // GDB interrupt is a raw ETX byte, followed by the normal stop packet.
+        Fake interrupted;
+        interrupted.input = rsp::frame("T02thread:01;") +
+            "+" + rsp::frame(makeRegs(false));
+        rsp::Client interruptClient(interrupted);
+        CHECK(interruptClient.interrupt());
+        CHECK(interruptClient.waitStop(runStop) && runStop == "T02thread:01;");
+        CHECK(interrupted.output.size() >= 1 && interrupted.output[0] == '\x03');
+        CHECK(interruptClient.request("g", decoded) && decoded == makeRegs(false));
+
         // Standard ACK/response sequence, including chunked virtual-memory reads.
         Fake f;
         f.input = "+" + rsp::frame("PacketSize=40") + "+" + rsp::frame("T05thread:1;") +
@@ -189,6 +220,7 @@ int main() {
         CHECK(ec.initialize(features, stop));
         CHECK(features.find("qXfer:features:read+") != std::string::npos);
         CHECK(rsp::stopReply(stop));
+        CHECK(ec.lastStopNotification().empty());
         CHECK(early.output.find("+") != std::string::npos);
 
         // A stop notification can also race between the command ACK and its reply.
@@ -286,7 +318,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: RSP framing, async stop notifications, NUL padding, target.xml/register decoding, p-register fallback, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
