@@ -152,8 +152,24 @@ public:
         }
         *actual=count;wchar_t result[160];_snwprintf_s(result,_countof(result),_TRUNCATE,L"IeXdiServer::WriteVirtualMemory completed elements=%lu bytes=%llu",static_cast<unsigned long>(*actual),static_cast<unsigned long long>(bytes));trace(result,S_OK);return S_OK;
     )}
-    API ReadPhysicalMemoryOrPeriphIO(ADDRESS_TYPE,BYTE,DWORD,BYTE,BYTE*) override {return EXDI_E_NOTIMPL;}
-    API WritePhysicalMemoryOrPeriphIO(ADDRESS_TYPE,BYTE,DWORD,BYTE,const BYTE*) override {return EXDI_E_NOTIMPL;}
+    API ReadPhysicalMemoryOrPeriphIO(ADDRESS_TYPE address,BYTE addressSpace,DWORD count,BYTE width,BYTE*) override {
+        wchar_t message[192];
+        _snwprintf_s(message,_countof(message),_TRUNCATE,
+            L"IeXdiServer::ReadPhysicalMemoryOrPeriphIO address=0x%08lX addressSpace=%u count=%lu width=%u",
+            static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned>(addressSpace),
+            static_cast<unsigned long>(count),static_cast<unsigned>(width));
+        trace(message,EXDI_E_NOTIMPL);
+        return EXDI_E_NOTIMPL;
+    }
+    API WritePhysicalMemoryOrPeriphIO(ADDRESS_TYPE address,BYTE addressSpace,DWORD count,BYTE width,const BYTE*) override {
+        wchar_t message[192];
+        _snwprintf_s(message,_countof(message),_TRUNCATE,
+            L"IeXdiServer::WritePhysicalMemoryOrPeriphIO address=0x%08lX addressSpace=%u count=%lu width=%u",
+            static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned>(addressSpace),
+            static_cast<unsigned long>(count),static_cast<unsigned>(width));
+        trace(message,EXDI_E_NOTIMPL);
+        return EXDI_E_NOTIMPL;
+    }
     API StartNotifyingMemChg(IeXdiClientNotifyMemChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(memListener)return E_FAIL;memListener=p;*cookie=1;return S_OK;}
     API StopNotifyingMemChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;memListener.Release();return S_OK;}
     API Ioctl(DWORD inSize,const BYTE* inBuffer,DWORD outCapacity,DWORD* outActual,BYTE* outBuffer) override {

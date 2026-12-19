@@ -101,7 +101,7 @@ reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:64
 reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:32
 ```
 
-The log will include RSP commands and replies alongside EXDI memory-read addresses and byte previews. This can reveal guest register and memory contents; enable it only while diagnosing and treat the resulting log as sensitive. Disable tracing by setting `EXDIVBOX_RSP_TRACE` back to `0` in both views.
+The log will include RSP commands and replies alongside EXDI virtual-memory read addresses and byte previews. Physical/peripheral-memory callbacks are also logged, but remain unsupported and return `EXDI_E_NOTIMPL`. The adapter logs EXDI requests, not WinDbg command names, so an extension command may produce output without generating a new adapter log entry when it uses cached data. These traces can reveal guest register and memory contents; enable them only while diagnosing and treat the resulting log as sensitive. Disable tracing by setting `EXDIVBOX_RSP_TRACE` back to `0` in both views.
 
 If WinDbg fails, send the exact startup dialog and `exdivbox.log`. If it connects but reports an interface or target error, send the log from process startup through the first failed request. `ComProbe` separates class-factory/IID issues from debugger-specific activation behavior.
 
