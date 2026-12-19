@@ -110,7 +110,9 @@ struct __declspec(uuid("47486F67-6461-6C65-5844-495358383643")) IeXdiX86Context 
 
 struct X86_SEG_DESC_INFO {
     DWORD Base;
+    // Effective byte-granular limit (expanded when the descriptor G bit is set).
     DWORD Limit;
+    // Access byte in bits 0-7; descriptor AVL/L/DB/G attributes in bits 8-11.
     DWORD Flags;
 };
 struct X86_SSE_REG {
@@ -151,12 +153,12 @@ struct CONTEXT_X86_EX {
 };
 using PCONTEXT_X86_EX = CONTEXT_X86_EX*;
 static_assert(sizeof(X86_SEG_DESC_INFO) == 12, "Extended EXDI segment descriptor layout mismatch");
-static_assert(sizeof(CONTEXT_X86_EX) == 524, "Extended EXDI x86 context layout mismatch");
-static_assert(offsetof(CONTEXT_X86_EX, DescriptorCs) == 256 &&
-              offsetof(CONTEXT_X86_EX, GdtBase) == 336 &&
-              offsetof(CONTEXT_X86_EX, Ldtr) == 344 &&
-              offsetof(CONTEXT_X86_EX, Cr0) == 376 &&
-              offsetof(CONTEXT_X86_EX, Mxcsr) == 392,
+static_assert(sizeof(CONTEXT_X86_EX) == 500, "Extended EXDI x86 context layout mismatch");
+static_assert(offsetof(CONTEXT_X86_EX, DescriptorCs) == 232 &&
+              offsetof(CONTEXT_X86_EX, GdtBase) == 312 &&
+              offsetof(CONTEXT_X86_EX, Ldtr) == 320 &&
+              offsetof(CONTEXT_X86_EX, Cr0) == 352 &&
+              offsetof(CONTEXT_X86_EX, Mxcsr) == 368,
               "Extended EXDI x86 context field offsets mismatch");
 struct __declspec(uuid("353BA159-FF30-4AF9-86AE-393809FEF440")) IeXdiX86ExContext : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetContext(PCONTEXT_X86_EX) = 0;

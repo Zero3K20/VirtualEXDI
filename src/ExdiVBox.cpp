@@ -350,6 +350,7 @@ public:
         const BOOL wantControl=p->RegGroupSelection.fControlRegs;
         const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
         const BOOL wantDescriptors=p->RegGroupSelection.fSegmentDescriptors;
+        ZeroMemory(&p->RegGroupSelection,sizeof(p->RegGroupSelection));
         ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),
                    sizeof(*p)-sizeof(p->RegGroupSelection));
         HRESULT hr=ready();if(FAILED(hr))return hr;
@@ -370,26 +371,36 @@ public:
                 {p->SegGs,&p->DescriptorGs,L"GS"},{p->SegFs,&p->DescriptorFs,L"FS"},
                 {p->SegEs,&p->DescriptorEs,L"ES"},{p->SegDs,&p->DescriptorDs,L"DS"}
             };
+            const auto captureDescriptor=[this](DWORD selector,X86_SEG_DESC_INFO& descriptor,
+                                                 const x86::TableRegister& gdt,
+                                                 const x86::TableRegister& ldt){
+                HRESULT descriptorHr=readSegmentDescriptor(gdt,ldt,selector,descriptor);
+                if(FAILED(descriptorHr)){
+                    ZeroMemory(&descriptor,sizeof(descriptor));
+                    wchar_t message[128];
+                    _snwprintf_s(message,_countof(message),_TRUNCATE,
+                        L"Could not resolve selector 0x%04lX; descriptor left invalid",
+                        static_cast<unsigned long>(selector));
+                    trace(message,descriptorHr);
+                }
+            };
             for(const auto& segment:segments){
                 if(segment.selector&4)ZeroMemory(segment.descriptor,sizeof(*segment.descriptor));
-                else hr=readSegmentDescriptor(gdtr,gdtr,segment.selector,*segment.descriptor);
-                if(FAILED(hr))return hr;
+                else captureDescriptor(segment.selector,*segment.descriptor,gdtr,gdtr);
             }
-            hr=readSegmentDescriptor(gdtr,gdtr,ldtr,p->DescriptorLdtr);if(FAILED(hr))return hr;
+            captureDescriptor(ldtr,p->DescriptorLdtr,gdtr,gdtr);
             if((ldtr&0xfff8)!=0){
                 if((p->DescriptorLdtr.Flags&0x10) ||
                    (p->DescriptorLdtr.Flags&0x1f)!=2)
-                    return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                    ZeroMemory(&p->DescriptorLdtr,sizeof(p->DescriptorLdtr));
             }
-            hr=readSegmentDescriptor(gdtr,gdtr,tr,p->DescriptorTr);if(FAILED(hr))return hr;
+            captureDescriptor(tr,p->DescriptorTr,gdtr,gdtr);
             const x86::TableRegister ldtTable{p->DescriptorLdtr.Base,p->DescriptorLdtr.Limit};
             for(const auto& segment:segments){
                 if(segment.selector&4){
-                    hr=readSegmentDescriptor(gdtr,ldtTable,segment.selector,*segment.descriptor);
-                    if(FAILED(hr))return hr;
+                    captureDescriptor(segment.selector,*segment.descriptor,gdtr,ldtTable);
                 }
             }
-            p->RegGroupSelection.fSegmentDescriptors=TRUE;
             wchar_t m[192];
             _snwprintf_s(m,_countof(m),_TRUNCATE,
                 L"EX context GDT=0x%08lX:%04lX IDT=0x%08lX:%04lX selectors CS=%04lX SS=%04lX FS=%04lX",
@@ -404,9 +415,9 @@ public:
         p->RegGroupSelection.fIntegerRegs=wantInteger;
         p->RegGroupSelection.fFloatingPointRegs=FALSE;
         p->RegGroupSelection.fDebugRegs=FALSE;
+        p->RegGroupSelection.fSegmentDescriptors=wantDescriptors;
         p->RegGroupSelection.fSSERegisters=FALSE;
         p->RegGroupSelection.fSystemRegisters=FALSE;
-        if(!wantDescriptors)p->RegGroupSelection.fSegmentDescriptors=FALSE;
         trace(L"IeXdiX86ExContext::GetContext completed");
         return S_OK;
     )}

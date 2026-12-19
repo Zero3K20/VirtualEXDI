@@ -319,10 +319,15 @@ int main() {
         CHECK(!dc.request("g", decoded) && dead.closed && !dc.ok());
 
         std::string monitorText = "gdtr = 0x000000008003f000:03ff\r\n";
-        std::string monitorWire = "O";
-        for (unsigned char c : monitorText) monitorWire += littleHex(c, 1);
+        auto outputPacket = [](const std::string& text) {
+            std::string packet = "O";
+            for (unsigned char c : text) packet += littleHex(c, 1);
+            return packet;
+        };
+        const size_t split = monitorText.size() / 2;
         Fake monitorFake;
-        monitorFake.input = "+" + rsp::frame(monitorWire) + "+" + rsp::frame("OK");
+        monitorFake.input = "+" + rsp::frame(outputPacket(monitorText.substr(0, split))) +
+            "+" + rsp::frame(outputPacket(monitorText.substr(split))) + "+" + rsp::frame("OK");
         rsp::Client monitorClient(monitorFake);
         CHECK(monitorClient.monitor("rg", decoded) && decoded == monitorText);
         CHECK(monitorFake.output.find(rsp::frame("qRcmd,7267")) != std::string::npos);

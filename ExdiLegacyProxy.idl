@@ -44,7 +44,9 @@ typedef struct _CONTEXT_X86 {
 
 typedef struct _X86_SEG_DESC_INFO {
     DWORD Base;
+    // Effective byte-granular limit (expanded when the descriptor G bit is set).
     DWORD Limit;
+    // Access byte in bits 0-7; descriptor AVL/L/DB/G attributes in bits 8-11.
     DWORD Flags;
 } X86_SEG_DESC_INFO;
 typedef struct _X86_SSE_REG {

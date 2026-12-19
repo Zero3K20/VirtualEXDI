@@ -192,14 +192,14 @@ public:
             return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         }
         traceRspLog();
-        if(!x86::parseTableRegister(output,"gdtr",gdtr) ||
-           !x86::parseTableRegister(output,"idtr",idtr) ||
-           !x86::parseRegisterValue(output,"ldtr",ldtr) ||
-           !x86::parseRegisterValue(output,"tr",tr)){
-            trace(L"RSP monitor output did not contain valid GDTR/IDTR/LDTR/TR registers",
+        if(!x86::parseTableRegister(output,"gdtr",gdtr)){
+            trace(L"RSP monitor output did not contain a valid GDTR",
                   HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
+        x86::parseTableRegister(output,"idtr",idtr);
+        x86::parseRegisterValue(output,"ldtr",ldtr);
+        x86::parseRegisterValue(output,"tr",tr);
         return S_OK;
     }
     void traceRegisterDescription(){

@@ -66,7 +66,7 @@ set "EXDIVBOX_LOG=%CD%\\exdivbox.log"
 out\\x64\\Release\\ComProbe.exe out\\x64\\Release\\ExdiVBox.dll
 ```
 
-Expected probe output includes successful direct `DllGetClassObject`, `CreateInstance(IeXdiServer)`, and queries for both x86 context interfaces, followed by `CoCreateInstance(CLSCTX_LOCAL_SERVER)` and successful context-interface queries through the COM surrogate. This exercises the proxy/stub registration used for out-of-process activation. `GetTargetInfo` initializes the GDB connection, so the configured VM and stub must be running and the guest initially halted.
+Expected probe output includes successful direct `DllGetClassObject`, `CreateInstance(IeXdiServer)`, and `IeXdiX86ExContext::GetContext` with a nonzero GDT base, followed by `CoCreateInstance(CLSCTX_LOCAL_SERVER)` and the same extended-context check through the COM surrogate. This exercises both the monitor/descriptor path and proxy/stub registration used for out-of-process activation. The configured VM and stub must be running and the guest initially halted.
 
 Then launch WinDbg using the legacy EXDI syntax:
 
