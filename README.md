@@ -73,6 +73,12 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 `register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
+The launcher also runs `.reload /f` at startup to refresh the kernel module list
+and eagerly load available symbols. This requires accessible kernel metadata and
+a configured symbol path; it does not guarantee that symbols are available. If
+launching WinDbg directly, add `-c ".reload /f"` to obtain the same behavior.
+This is a one-time startup reload, not tracking of subsequent module changes.
+
 After connection, initially restrict testing to register display, disassembly, and memory reads (for example `r`, `u @eip`, `db @eip L10`). Do not use `g`, `p`, `t`, `bp`, memory writes, or register writes in this release.
 
 Unregister with:
