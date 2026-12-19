@@ -7,18 +7,20 @@
 > experimental, and stepping, breakpoints, physical-memory access,
 > and native x64 guest context are not implemented. Legacy `Kd=Ioctl` provides
 > x86 kernel-version metadata through a validated boot-processor KPCR lookup.
-> Do not assume kernel-symbol or `!process` support.
+> The extended x86 context obtains descriptor-table state using the VirtualBox
+> debugger monitor over RSP; this path still needs live validation. Do not assume
+> kernel-symbol or `!process` support.
 
 This release replaces the EXDI v3 COM surface from 0.2.3 with the original legacy `IeXdiServer` interface from Microsoft's Windows XP SP1 source tree. It retains the 0.2.3 GDB Remote Serial Protocol transport, including its target.xml register mapping and VirtualBox 6.1.97 r150532 compatibility fixes.
 
-**Legacy ABI source:** [Microsoft XP SP1 `exdi.idl`](https://github.com/tongzx/nt5src/blob/master/Source/XPSP1/NT/sdktools/debuggers/exdi/exdi.idl). `src/ExdiLegacyAbi.h` contains the C++ ABI declarations used by this implementation. The IID for `IeXdiServer` is `47486F67-6461-6C65-5844-495352435201`; the x86 context IID is `47486F67-6461-6C65-5844-495358383643`.
+**Legacy ABI source:** [Microsoft XP SP1 `exdi.idl`](https://github.com/tongzx/nt5src/blob/master/Source/XPSP1/NT/sdktools/debuggers/exdi/exdi.idl) and the XP/Server 2003-era extended x86 interface definition. `src/ExdiLegacyAbi.h` contains the C++ ABI declarations used by this implementation. The IIDs are `47486F67-6461-6C65-5844-495352435201` (`IeXdiServer`), `47486F67-6461-6C65-5844-495358383643` (`IeXdiX86Context`), and `353BA159-FF30-4AF9-86AE-393809FEF440` (`IeXdiX86ExContext`).
 
 ## Scope of this release
 
-- Legacy `IeXdiServer` and `IeXdiX86Context` are the only EXDI interfaces exposed.
+- Legacy `IeXdiServer`, `IeXdiX86Context`, and `IeXdiX86ExContext` are exposed for x86 guests.
 - Intended first target: x86 Windows guests (Windows XP / Server 2003) using AMD64 WinDbg 6.12 or a later debugger that still accepts this legacy contract.
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
-- Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads.
+- Implemented inspection: target information, run status, x86 core registers, virtual-memory reads, and x86 descriptor information (read from `rg` monitor output and the guest's GDT).
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
 - Deliberately not implemented: single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step, breakpoint, or register-write commands in WinDbg.
@@ -64,7 +66,7 @@ set "EXDIVBOX_LOG=%CD%\\exdivbox.log"
 out\\x64\\Release\\ComProbe.exe out\\x64\\Release\\ExdiVBox.dll
 ```
 
-Expected probe output includes successful direct `DllGetClassObject`, `CreateInstance(IeXdiServer)`, and `QueryInterface(IeXdiX86Context)`, followed by `CoCreateInstance(CLSCTX_LOCAL_SERVER)` and a successful context-interface query through the COM surrogate. This last test exercises the proxy/stub registration used for out-of-process activation. `GetTargetInfo` initializes the GDB connection, so the configured VM and stub must be running and the guest initially halted.
+Expected probe output includes successful direct `DllGetClassObject`, `CreateInstance(IeXdiServer)`, and `IeXdiX86ExContext::GetContext` with a nonzero GDT base, followed by `CoCreateInstance(CLSCTX_LOCAL_SERVER)` and the same extended-context check through the COM surrogate. This exercises both the monitor/descriptor path and proxy/stub registration used for out-of-process activation. The configured VM and stub must be running and the guest initially halted.
 
 Then launch WinDbg using the legacy EXDI syntax:
 

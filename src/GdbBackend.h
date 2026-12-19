@@ -1,5 +1,6 @@
 #pragma once
 #include "TcpStream.h"  // Winsock2 before windows.h
+#include "X86Descriptor.h"
 #include <windows.h>
 #include <oleauto.h>
 #include <cwchar>
@@ -75,6 +76,7 @@ public:
         if(runThread.joinable())runThread.join();
     }
     bool is64()const{return x64;}
+    bool isHealthy()const{return client.ok();}
     HRESULT ensure(){
         if(attached)return S_OK;
         if(attempted)return E_ABORT;attempted=true;
@@ -176,6 +178,35 @@ public:
                        HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
             data.clear();return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
         }
+        return S_OK;
+    }
+    HRESULT readDescriptorTables(x86::TableRegister& gdtr,x86::TableRegister& idtr,
+                                 uint32_t& ldtr,uint32_t& tr){
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        std::string output;
+        if(!client.monitor("rg",output)){
+            traceAscii("RSP monitor register query failed: "+client.lastError(),
+                       HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+            traceRspLog();
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+        traceRspLog();
+        if(!x86::parseTableRegister(output,"gdtr",gdtr)){
+            trace(L"RSP monitor output did not contain a valid GDTR",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        if(!x86::parseTableRegister(output,"idtr",idtr))
+            trace(L"RSP monitor omitted IDTR; returning zero for its context fields",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        if(!x86::parseRegisterValue(output,"ldtr",ldtr))
+            trace(L"RSP monitor omitted LDTR; LDT selectors will be left invalid",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        if(!x86::parseRegisterValue(output,"tr",tr))
+            trace(L"RSP monitor omitted TR; returning zero for its context fields",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
         return S_OK;
     }
     void traceRegisterDescription(){
