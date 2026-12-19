@@ -31,6 +31,8 @@ class Server final : public IeXdiServer, public IeXdiX86Context {
     ComRef<IeXdiClientNotifyMemChg> memListener;
     bool x64;
     bool haltNotificationPending=false;
+    bool startupRunSeen=false;
+    bool startupRunPending=false;
     HRESULT ready() {
         if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
@@ -97,13 +99,24 @@ public:
     }
     API Run() override {GUARDED(
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        hr=vbox.run();if(hr==S_OK)haltNotificationPending=true;
+        hr=vbox.run();if(hr==S_OK){
+            haltNotificationPending=true;
+            if(!startupRunSeen){startupRunPending=!runListener;startupRunSeen=true;}
+        }
         trace(L"IeXdiServer::Run",hr);return hr;
     )}
     API Halt() override {GUARDED(
         HRESULT hr=ready();if(FAILED(hr))return hr;
         hr=vbox.halt();trace(L"IeXdiServer::Halt",hr);
-        if(FAILED(hr)||!haltNotificationPending)return hr;
+        if(FAILED(hr))return hr;
+        if(startupRunPending){
+            startupRunPending=false;
+            haltNotificationPending=false;
+            trace(L"IeXdiServer::Halt suppressing initial connection break");
+            hr=vbox.run();trace(L"IeXdiServer::Run after initial connection break",hr);
+            return hr;
+        }
+        if(!haltNotificationPending)return hr;
         bool running=false,failed=false,userStop=false;uint64_t ip=0;
         hr=vbox.runStatus(running,failed,userStop,ip);if(FAILED(hr))return hr;
         if(running||failed)return E_FAIL;
