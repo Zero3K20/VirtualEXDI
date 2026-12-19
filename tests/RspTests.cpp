@@ -115,6 +115,27 @@ int main() {
         CHECK(f.output.find(rsp::frame("m1000,20")) != std::string::npos);
         CHECK(f.output.find(rsp::frame("m1020,8")) != std::string::npos);
 
+        // Draining trace events allows later requests to be traced after more
+        // than the client's per-batch event limit has been logged.
+        Fake traceFake;
+        traceFake.input = "+" + rsp::frame("PacketSize=4000") +
+            "+" + rsp::frame("T05thread:1;");
+        for (unsigned i = 0; i < 200; ++i)
+            traceFake.input += "+" + rsp::frame("OK");
+        rsp::Client traceClient(traceFake);
+        traceClient.enableTrace();
+        CHECK(traceClient.initialize(features, stop));
+        CHECK(!traceClient.takeTraceLog().empty());
+        for (unsigned i = 0; i < 200; ++i) {
+            std::string reply;
+            CHECK(traceClient.request("m1000,1", reply) && reply == "OK");
+            auto events = traceClient.takeTraceLog();
+            CHECK(events.size() >= 4);
+            CHECK(events.front().find("TX command: m1000,1") != std::string::npos);
+            CHECK(events[1] == "RX ACK +");
+            CHECK(events[2] == "RX packet: OK");
+        }
+
         // Memory writes use the standard RSP M packet and split to the negotiated
         // packet budget. PacketSize=40 is raised to the client's 64-byte minimum.
         Fake writeFake;

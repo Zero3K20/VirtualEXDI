@@ -50,7 +50,10 @@ class GdbBackend {
     rsp::Registers regs;
     std::vector<rsp::RegisterInfo> targetRegisters;
     bool attached=false,attempted=false,x64=false,wire64=false,cacheEnabled=false;
-    void traceRspLog(){for(const auto& event:client.traceLog())traceAscii("RSP: "+event);}
+    void traceRspLog(){
+        for(const auto& event:client.takeTraceLog())
+            traceAscii("RSP: "+event);
+    }
 public:
     bool is64()const{return x64;}
     HRESULT ensure(){
@@ -93,6 +96,7 @@ public:
         }
         traceAscii("g packet hex digits="+std::to_string(g.size()));
         traceRegisterDescription();
+        traceRspLog();
         attached=true;trace(L"GDB attached; halted inspection only");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
@@ -104,7 +108,9 @@ public:
                 [&s](const rsp::RegisterInfo& r){return r.name==s;});
             if(info!=targetRegisters.end() && info->bitsize<=64){
                 uint64_t value=0;
-                if(client.readRegister(info->regnum,info->bitsize,value)){
+                bool read=client.readRegister(info->regnum,info->bitsize,value);
+                traceRspLog();
+                if(read){
                     it=regs.emplace(s,value).first;
                 }
             }
@@ -120,7 +126,9 @@ public:
         // one or more successful chunks (a partial write).
         cache.clear();
         size_t completed=0;
-        if(!client.write(a,data,n,&completed)){
+        bool written=client.write(a,data,n,&completed);
+        traceRspLog();
+        if(!written){
             *bytesWritten=static_cast<DWORD>(completed);
             traceAscii("RSP virtual-memory write failed: "+client.lastError(),HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
             return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
@@ -133,7 +141,9 @@ public:
         if(!length||length>16*1024*1024||address>UINT64_MAX-(length-1))
             return E_INVALIDARG;
         HRESULT hr=ensure();if(FAILED(hr))return hr;
-        if(!client.read(address,length,data)){
+        bool read=client.read(address,length,data);
+        traceRspLog();
+        if(!read){
             traceAscii("RSP raw memory read failed at 0x"+rsp::hex(address)+
                        " length="+std::to_string(length)+": "+client.lastError(),
                        HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
@@ -178,7 +188,9 @@ public:
         if(!out)return E_POINTER;*out=nullptr;if(phys)return E_NOTIMPL;if(!n||n>16*1024*1024||a>UINT64_MAX-(n-1))return E_INVALIDARG;
         HRESULT hr=ensure();if(FAILED(hr))return hr;
         std::vector<uint8_t> b;auto exact=[this](uint64_t p,size_t len,std::vector<uint8_t>& data){return client.read(p,len,data);};
-        bool ok=cacheEnabled?cache.read(a,n,b,exact):exact(a,n,b);if(!ok||b.size()!=n){
+        bool ok=cacheEnabled?cache.read(a,n,b,exact):exact(a,n,b);
+        traceRspLog();
+        if(!ok||b.size()!=n){
             static volatile LONG failures=0;
             LONG sequence=InterlockedIncrement(&failures);
             if(sequence<=256){
