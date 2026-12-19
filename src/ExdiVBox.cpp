@@ -27,7 +27,7 @@ static void traceContextRegister(const wchar_t* name,HRESULT hr) {
     trace(message,hr);
 }
 static void traceIoctlBytes(const wchar_t* label,const BYTE* bytes,DWORD count) {
-    for(DWORD offset=0;offset<count;offset+=16){
+    for(DWORD offset=0;offset<count;){
         wchar_t message[160];
         size_t used=static_cast<size_t>(_snwprintf_s(message,_countof(message),_TRUNCATE,
             L"Ioctl %s +%08lX:",label,static_cast<unsigned long>(offset)));
@@ -36,6 +36,7 @@ static void traceIoctlBytes(const wchar_t* label,const BYTE* bytes,DWORD count) 
             used+=static_cast<size_t>(_snwprintf_s(message+used,_countof(message)-used,_TRUNCATE,
                 L" %02X",static_cast<unsigned>(bytes[i])));
         trace(message);
+        offset=end;
     }
 }
 static HRESULT exdiReadFailure(HRESULT hr) {
