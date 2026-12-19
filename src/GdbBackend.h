@@ -50,11 +50,9 @@ class GdbBackend {
     rsp::Registers regs;
     std::vector<rsp::RegisterInfo> targetRegisters;
     bool attached=false,attempted=false,x64=false,wire64=false,cacheEnabled=false;
-    size_t tracedRspEvents=0;
     void traceRspLog(){
-        const auto& events=client.traceLog();
-        while(tracedRspEvents<events.size())
-            traceAscii("RSP: "+events[tracedRspEvents++]);
+        for(const auto& event:client.takeTraceLog())
+            traceAscii("RSP: "+event);
     }
 public:
     bool is64()const{return x64;}

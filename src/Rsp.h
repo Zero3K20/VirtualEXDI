@@ -285,6 +285,11 @@ public:
     size_t maxPacket() const { return packetSize; }
     void enableTrace(bool enabled = true) { tracing = enabled; }
     const std::vector<std::string>& traceLog() const { return traceEvents; }
+    std::vector<std::string> takeTraceLog() {
+        std::vector<std::string> events;
+        events.swap(traceEvents);
+        return events;
+    }
 
     bool request(const std::string& cmd, std::string& response) {
         response.clear();
