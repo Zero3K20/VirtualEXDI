@@ -56,24 +56,76 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
     }
     HRESULT readSegmentDescriptor(const x86::TableRegister& gdtr,
                                   const x86::TableRegister& ldtrTable,
-                                  DWORD selector,X86_SEG_DESC_INFO& result) {
+                                  DWORD selector,const wchar_t* name,
+                                  X86_SEG_DESC_INFO& result) {
         ZeroMemory(&result,sizeof(result));
-        if((selector&0xfffc)==0)return S_OK;
+        if((selector&0xfffc)==0){
+            wchar_t message[96];
+            _snwprintf_s(message,_countof(message),_TRUNCATE,
+                L"Descriptor %s selector=0x%04lX is null",name,
+                static_cast<unsigned long>(selector));
+            trace(message);
+            return S_OK;
+        }
+        const x86::TableRegister& table=(selector&4)?ldtrTable:gdtr;
         uint32_t address=0;
-        if(!x86::descriptorAddress(gdtr,ldtrTable,selector,address))
+        if(!x86::descriptorAddress(gdtr,ldtrTable,selector,address)){
+            wchar_t message[192];
+            _snwprintf_s(message,_countof(message),_TRUNCATE,
+                L"Descriptor %s selector=0x%04lX table=%s base=0x%08lX limit=0x%04lX address invalid",
+                name,static_cast<unsigned long>(selector),(selector&4)?L"LDT":L"GDT",
+                static_cast<unsigned long>(table.base),static_cast<unsigned long>(table.limit));
+            trace(message,HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        wchar_t request[192];
+        _snwprintf_s(request,_countof(request),_TRUNCATE,
+            L"Descriptor %s selector=0x%04lX table=%s base=0x%08lX limit=0x%04lX address=0x%08lX",
+            name,static_cast<unsigned long>(selector),(selector&4)?L"LDT":L"GDT",
+            static_cast<unsigned long>(table.base),static_cast<unsigned long>(table.limit),
+            static_cast<unsigned long>(address));
+        trace(request);
         std::vector<uint8_t> bytes;
         HRESULT hr=vbox.readRaw(address,8,bytes);
         if(FAILED(hr)){
+            wchar_t message[128];
+            _snwprintf_s(message,_countof(message),_TRUNCATE,
+                L"Descriptor %s memory read failed at 0x%08lX",
+                name,static_cast<unsigned long>(address));
+            trace(message,hr);
             if(hr==HRESULT_FROM_WIN32(ERROR_BUSY)||!vbox.isHealthy())return hr;
             return exdiReadFailure(hr);
         }
+        if(bytes.size()!=8){
+            wchar_t message[128];
+            _snwprintf_s(message,_countof(message),_TRUNCATE,
+                L"Descriptor %s read returned %llu bytes; expected 8",
+                name,static_cast<unsigned long long>(bytes.size()));
+            trace(message,HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
+            return EXDI_E_ACCESSVIOLATION;
+        }
+        wchar_t raw[96];
+        _snwprintf_s(raw,_countof(raw),_TRUNCATE,
+            L"Descriptor %s bytes: %02X %02X %02X %02X %02X %02X %02X %02X",
+            name,bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7]);
+        trace(raw);
         x86::SegmentDescriptor descriptor;
-        if(!x86::decodeSegmentDescriptor(bytes.data(),bytes.size(),descriptor))
+        if(!x86::decodeSegmentDescriptor(bytes.data(),bytes.size(),descriptor)){
+            wchar_t message[96];
+            _snwprintf_s(message,_countof(message),_TRUNCATE,
+                L"Descriptor %s bytes could not be decoded",name);
+            trace(message,HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
         result.Base=descriptor.base;
         result.Limit=descriptor.limit;
         result.Flags=descriptor.flags;
+        wchar_t decoded[160];
+        _snwprintf_s(decoded,_countof(decoded),_TRUNCATE,
+            L"Descriptor %s decoded base=0x%08lX limit=0x%08lX flags=0x%08lX",
+            name,static_cast<unsigned long>(result.Base),static_cast<unsigned long>(result.Limit),
+            static_cast<unsigned long>(result.Flags));
+        trace(decoded);
         return S_OK;
     }
 public:
@@ -81,11 +133,18 @@ public:
     ~Server(){InterlockedDecrement(&objects);}
     API QueryInterface(REFIID iid,void** out) override {
         if(!out)return E_POINTER; *out=nullptr;
+        const wchar_t* interfaceName=L"unknown interface";
+        if(iid==IID_IUnknown)interfaceName=L"IUnknown";
+        else if(iid==__uuidof(IeXdiServer))interfaceName=L"IeXdiServer";
+        else if(iid==__uuidof(IeXdiX86Context))interfaceName=L"IeXdiX86Context";
+        else if(iid==__uuidof(IeXdiX86ExContext))interfaceName=L"IeXdiX86ExContext";
         if(iid==IID_IUnknown || iid==__uuidof(IeXdiServer)) *out=static_cast<IeXdiServer*>(this);
         else if(iid==__uuidof(IeXdiX86Context) && !x64) *out=static_cast<IeXdiX86Context*>(this);
         else if(iid==__uuidof(IeXdiX86ExContext) && !x64) *out=static_cast<IeXdiX86ExContext*>(this);
         HRESULT hr=*out?S_OK:E_NOINTERFACE;
-        wchar_t g[64]={},msg[128]={}; StringFromGUID2(iid,g,_countof(g)); _snwprintf_s(msg,_countof(msg),_TRUNCATE,L"Legacy QueryInterface %s",g); trace(msg,hr);
+        wchar_t g[64]={},msg[160]={}; StringFromGUID2(iid,g,_countof(g));
+        _snwprintf_s(msg,_countof(msg),_TRUNCATE,L"Legacy QueryInterface %s IID=%s",interfaceName,g);
+        trace(msg,hr);
         if(*out)AddRef(); return hr;
     }
     ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
@@ -318,13 +377,13 @@ public:
         const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
         const BOOL wantFloatingPoint=p->RegGroupSelection.fFloatingPointRegs;
         const BOOL wantDebug=p->RegGroupSelection.fDebugRegs;
-        wchar_t groups[160];
+        wchar_t groups[192];
         _snwprintf_s(groups,_countof(groups),_TRUNCATE,
-            L"GetContext requested groups: segments=%d control=%d integer=%d floatingPoint=%d debug=%d",
+            L"GetContext requested groups: segments=%d control=%d integer=%d floatingPoint=%d debug=%d (basic context has no descriptor fields)",
             wantSegments,wantControl,wantInteger,wantFloatingPoint,wantDebug);
         trace(groups);
         ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),sizeof(*p)-sizeof(p->RegGroupSelection));
-        HRESULT hr=ready();if(FAILED(hr))return hr;
+        HRESULT hr=ready();if(FAILED(hr)){trace(L"Basic x86 GetContext backend unavailable",hr);return hr;}
         if(wantControl){REG(Eip,"eip");REG(Ebp,"ebp");REG(Esp,"esp");REG(EFlags,"eflags");}
         if(wantSegments||wantControl){REG(SegCs,"cs");REG(SegSs,"ss");}
         if(wantSegments){REG(SegGs,"gs");REG(SegFs,"fs");REG(SegEs,"es");REG(SegDs,"ds");}
@@ -349,10 +408,15 @@ public:
         const BOOL wantControl=p->RegGroupSelection.fControlRegs;
         const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
         const BOOL wantDescriptors=p->RegGroupSelection.fSegmentDescriptors;
+        wchar_t requested[192];
+        _snwprintf_s(requested,_countof(requested),_TRUNCATE,
+            L"Extended x86 GetContext requested groups: segments=%d control=%d integer=%d descriptors=%d",
+            wantSegments,wantControl,wantInteger,wantDescriptors);
+        trace(requested);
         ZeroMemory(&p->RegGroupSelection,sizeof(p->RegGroupSelection));
         ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),
                    sizeof(*p)-sizeof(p->RegGroupSelection));
-        HRESULT hr=ready();if(FAILED(hr))return hr;
+        HRESULT hr=ready();if(FAILED(hr)){trace(L"Extended x86 GetContext backend unavailable",hr);return hr;}
         if(wantControl){REG(Eip,"eip");REG(Ebp,"ebp");REG(Esp,"esp");REG(EFlags,"eflags");}
         if(wantSegments||wantControl||wantDescriptors){REG(SegCs,"cs");REG(SegSs,"ss");}
         if(wantSegments||wantDescriptors){REG(SegGs,"gs");REG(SegFs,"fs");REG(SegEs,"es");REG(SegDs,"ds");}
@@ -360,7 +424,8 @@ public:
         if(wantDescriptors){
             x86::TableRegister gdtr,idtr;
             uint32_t ldtr=0,tr=0;
-            hr=vbox.readDescriptorTables(gdtr,idtr,ldtr,tr);if(FAILED(hr))return hr;
+            hr=vbox.readDescriptorTables(gdtr,idtr,ldtr,tr);
+            if(FAILED(hr)){trace(L"Extended x86 GetContext descriptor-table query failed",hr);return hr;}
             p->GdtBase=gdtr.base;p->GdtLimit=gdtr.limit;
             p->IdtBase=idtr.base;p->IdtLimit=idtr.limit;
             p->Ldtr=ldtr;p->Tr=tr;
@@ -370,10 +435,11 @@ public:
                 {p->SegGs,&p->DescriptorGs,L"GS"},{p->SegFs,&p->DescriptorFs,L"FS"},
                 {p->SegEs,&p->DescriptorEs,L"ES"},{p->SegDs,&p->DescriptorDs,L"DS"}
             };
-            const auto captureDescriptor=[this](DWORD selector,X86_SEG_DESC_INFO& descriptor,
+            const auto captureDescriptor=[this](DWORD selector,const wchar_t* name,
+                                                 X86_SEG_DESC_INFO& descriptor,
                                                  const x86::TableRegister& gdt,
                                                  const x86::TableRegister& ldt){
-                HRESULT descriptorHr=readSegmentDescriptor(gdt,ldt,selector,descriptor);
+                HRESULT descriptorHr=readSegmentDescriptor(gdt,ldt,selector,name,descriptor);
                 if(FAILED(descriptorHr)){
                     if(descriptorHr!=HRESULT_FROM_WIN32(ERROR_INVALID_DATA) &&
                        descriptorHr!=EXDI_E_ACCESSVIOLATION)
@@ -389,30 +455,35 @@ public:
             };
             for(const auto& segment:segments){
                 if(segment.selector&4)ZeroMemory(segment.descriptor,sizeof(*segment.descriptor));
-                else {hr=captureDescriptor(segment.selector,*segment.descriptor,gdtr,gdtr);if(FAILED(hr))return hr;}
+                else {hr=captureDescriptor(segment.selector,segment.name,*segment.descriptor,gdtr,gdtr);if(FAILED(hr))return hr;}
             }
-            hr=captureDescriptor(ldtr,p->DescriptorLdtr,gdtr,gdtr);if(FAILED(hr))return hr;
+            hr=captureDescriptor(ldtr,L"LDTR",p->DescriptorLdtr,gdtr,gdtr);if(FAILED(hr))return hr;
             if((ldtr&0xfff8)!=0){
                 if(!(p->DescriptorLdtr.Flags&0x80) ||
                    (p->DescriptorLdtr.Flags&0x10) ||
                    (p->DescriptorLdtr.Flags&0x1f)!=2)
                     ZeroMemory(&p->DescriptorLdtr,sizeof(p->DescriptorLdtr));
             }
-            hr=captureDescriptor(tr,p->DescriptorTr,gdtr,gdtr);if(FAILED(hr))return hr;
+            hr=captureDescriptor(tr,L"TR",p->DescriptorTr,gdtr,gdtr);if(FAILED(hr))return hr;
             const x86::TableRegister ldtTable{p->DescriptorLdtr.Base,p->DescriptorLdtr.Limit};
             for(const auto& segment:segments){
                 if(segment.selector&4){
-                    hr=captureDescriptor(segment.selector,*segment.descriptor,gdtr,ldtTable);
+                    hr=captureDescriptor(segment.selector,segment.name,*segment.descriptor,gdtr,ldtTable);
                     if(FAILED(hr))return hr;
                 }
             }
-            wchar_t m[192];
+            wchar_t m[384];
             _snwprintf_s(m,_countof(m),_TRUNCATE,
-                L"EX context GDT=0x%08lX:%04lX IDT=0x%08lX:%04lX selectors CS=%04lX SS=%04lX FS=%04lX",
+                L"EX context GDT=0x%08lX:%04lX IDT=0x%08lX:%04lX LDTR=%04lX TR=%04lX selectors CS=%04lX SS=%04lX GS=%04lX FS=%04lX ES=%04lX DS=%04lX FSdesc=%08lX:%08lX:%08lX",
                 static_cast<unsigned long>(p->GdtBase),static_cast<unsigned long>(p->GdtLimit),
                 static_cast<unsigned long>(p->IdtBase),static_cast<unsigned long>(p->IdtLimit),
+                static_cast<unsigned long>(p->Ldtr),static_cast<unsigned long>(p->Tr),
                 static_cast<unsigned long>(p->SegCs),static_cast<unsigned long>(p->SegSs),
-                static_cast<unsigned long>(p->SegFs));
+                static_cast<unsigned long>(p->SegGs),static_cast<unsigned long>(p->SegFs),
+                static_cast<unsigned long>(p->SegEs),static_cast<unsigned long>(p->SegDs),
+                static_cast<unsigned long>(p->DescriptorFs.Base),
+                static_cast<unsigned long>(p->DescriptorFs.Limit),
+                static_cast<unsigned long>(p->DescriptorFs.Flags));
             trace(m);
         }
         p->RegGroupSelection.fSegmentRegs=wantSegments;

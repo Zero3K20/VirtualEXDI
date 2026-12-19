@@ -178,6 +178,13 @@ The x86 `GetContext` log now includes all six segment selectors (CS, SS, GS,
 FS, ES, DS). This allows the FS selector used for the PCR to be inspected even
 when WinDbg has not established a current processor/thread context.
 
+For PCR/descriptor failures, the log distinguishes `IeXdiX86Context` from
+`IeXdiX86ExContext` queries and records requested register groups. Extended
+context diagnostics include the `rg` monitor output, GDTR/IDTR/LDTR/TR values,
+each selector's descriptor-table address, raw descriptor bytes, and decoded
+FS base/limit/flags. If the extended context is never requested, the interface
+query entries show which interfaces WinDbg negotiated.
+
 
 ## 0.3.8 WriteVirtualMemory and PCR diagnostics
 

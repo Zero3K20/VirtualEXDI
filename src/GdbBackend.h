@@ -193,6 +193,7 @@ public:
             return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         }
         traceRspLog();
+        traceAscii("RSP monitor rg output: "+output);
         if(!x86::parseTableRegister(output,"gdtr",gdtr)){
             trace(L"RSP monitor output did not contain a valid GDTR",
                   HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
@@ -207,6 +208,11 @@ public:
         if(!x86::parseRegisterValue(output,"tr",tr))
             trace(L"RSP monitor omitted TR; returning zero for its context fields",
                   HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        std::ostringstream tables;
+        tables << "Descriptor tables GDTR=0x" << std::hex << gdtr.base << ":0x"
+               << gdtr.limit << " IDTR=0x" << idtr.base << ":0x" << idtr.limit
+               << " LDTR=0x" << ldtr << " TR=0x" << tr;
+        traceAscii(tables.str());
         return S_OK;
     }
     void traceRegisterDescription(){
