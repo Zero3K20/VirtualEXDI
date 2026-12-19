@@ -26,6 +26,18 @@ static void traceContextRegister(const wchar_t* name,HRESULT hr) {
         L"GetContext register %s result=0x%08lX",name,static_cast<unsigned long>(hr));
     trace(message,hr);
 }
+static void traceIoctlBytes(const wchar_t* label,const BYTE* bytes,DWORD count) {
+    for(DWORD offset=0;offset<count;offset+=16){
+        wchar_t message[160];
+        size_t used=static_cast<size_t>(_snwprintf_s(message,_countof(message),_TRUNCATE,
+            L"Ioctl %s +%08lX:",label,static_cast<unsigned long>(offset)));
+        const DWORD end=(count-offset<16)?count:offset+16;
+        for(DWORD i=offset;i<end && used<_countof(message)-4;++i)
+            used+=static_cast<size_t>(_snwprintf_s(message+used,_countof(message)-used,_TRUNCATE,
+                L" %02X",static_cast<unsigned>(bytes[i])));
+        trace(message);
+    }
+}
 static HRESULT exdiReadFailure(HRESULT hr) {
     return FAILED(hr) ? EXDI_E_ACCESSVIOLATION : hr;
 }
@@ -233,18 +245,15 @@ public:
     API StartNotifyingMemChg(IeXdiClientNotifyMemChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(memListener)return E_FAIL;memListener=p;*cookie=1;return S_OK;}
     API StopNotifyingMemChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;memListener.Release();return S_OK;}
     API Ioctl(DWORD inSize,const BYTE* inBuffer,DWORD outCapacity,DWORD* outActual,BYTE* outBuffer) override {
-        // Diagnostic-only in this release: capture the legacy EXDI IOCTL framing
-        // before implementing any operation. The XP-SP1 IDL defines the buffer
-        // contract but not the WdbgExts operation framing. IG_GET_KERNEL_VERSION
-        // is operation 15 in WdbgExts; do not assume its wire offset until logged.
         if(outActual) *outActual=0;
-        if(inSize && !inBuffer) return E_POINTER;
-        if(outCapacity && !outBuffer) return E_POINTER;
+        if(inSize && !inBuffer){trace(L"Legacy Ioctl rejected: null input buffer",E_POINTER);return E_POINTER;}
+        if(outCapacity && !outBuffer){trace(L"Legacy Ioctl rejected: null output buffer",E_POINTER);return E_POINTER;}
+        if(!outActual){trace(L"Legacy Ioctl rejected: null returned-byte count",E_POINTER);return E_POINTER;}
         if(outCapacity) ZeroMemory(outBuffer,outCapacity);
-        if(!outActual) return E_POINTER;
         wchar_t line[256];
         _snwprintf_s(line,_countof(line),_TRUNCATE,L"Legacy Ioctl called: input=%lu outputCapacity=%lu",static_cast<unsigned long>(inSize),static_cast<unsigned long>(outCapacity));
         trace(line);
+        traceIoctlBytes(L"input",inBuffer,inSize);
         DWORD request=0;
         if(inSize>=sizeof(DWORD)){
             memcpy(&request,inBuffer,sizeof(request));
@@ -252,6 +261,7 @@ public:
             _snwprintf_s(decoded,_countof(decoded),_TRUNCATE,L"Ioctl request DWORD=0x%08lX",static_cast<unsigned long>(request));
             trace(decoded);
         }
+        const HRESULT result=[&]() -> HRESULT {
         // XP-era dbgeng's Kd=Ioctl mode sends 'VDKG' and expects the complete
         // DBGKD_GET_VERSION64 payload. Discover it through the x86 boot KPCR.
         if(inSize==sizeof(DWORD) && request==kd::EXDI_IOCTL_GET_KD_VERSION){
@@ -296,20 +306,19 @@ public:
         // claim that the complete private IOCTL contract is known.
         if(inSize==sizeof(DWORD) && request==0x8665){
             *outActual=0;
-            trace(L"Ioctl 0x8665 accepted experimentally: returnedBytes=0; output remains zero-filled",S_OK);
+            trace(L"Ioctl 0x8665 accepted experimentally; response contract remains unknown");
             return S_OK;
         }
-        const DWORD dump=inSize<32?inSize:32;
-        for(DWORD offset=0;offset<dump;offset+=16) {
-            wchar_t hex[160]; size_t used=0;
-            used+=_snwprintf_s(hex+used,_countof(hex)-used,_TRUNCATE,L"Ioctl input +%02lX:",static_cast<unsigned long>(offset));
-            const DWORD end=(offset+16<dump)?offset+16:dump;
-            for(DWORD i=offset;i<end && used<_countof(hex)-4;++i)
-                used+=_snwprintf_s(hex+used,_countof(hex)-used,_TRUNCATE,L" %02X",static_cast<unsigned>(inBuffer[i]));
-            trace(hex,EXDI_E_NOTIMPL);
-        }
-        trace(L"Ioctl completed: returnedBytes=0; no operation implemented",EXDI_E_NOTIMPL);
+        trace(L"Ioctl request is not implemented",EXDI_E_NOTIMPL);
         return EXDI_E_NOTIMPL;
+        }();
+        _snwprintf_s(line,_countof(line),_TRUNCATE,
+            L"Legacy Ioctl completed: result=0x%08lX returnedBytes=%lu outputCapacity=%lu",
+            static_cast<unsigned long>(result),static_cast<unsigned long>(*outActual),
+            static_cast<unsigned long>(outCapacity));
+        trace(line,result);
+        traceIoctlBytes(L"output",outBuffer,outCapacity);
+        return result;
     }
 
     API GetContext(PCONTEXT_X86 p) override {GUARDED(

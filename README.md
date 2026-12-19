@@ -193,3 +193,8 @@ logs the `target.xml` register names/widths and values returned in the initial
 The experimental `0x8665` IOCTL remains separate from the `VDKG` request used
 by `Kd=Ioctl`; its undocumented response is unchanged. The `VDKG` handler
 returns the validated x86 version block to legacy dbgeng.
+
+IOCTL diagnostics record the complete input and output buffers in 16-byte
+hexadecimal chunks, along with the actual HRESULT, returned-byte count, and
+output capacity. The output buffer is zero-initialized before dispatch, so
+zero-filled response bytes are included in the log as well.
