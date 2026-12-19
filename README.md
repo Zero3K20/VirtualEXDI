@@ -20,7 +20,6 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
 - Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads.
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
-- WinDbg's initial run/halt handshake, which occurs before it registers for run-state notifications, is resumed automatically instead of being reported as the first debugger break. Later explicit halts are reported normally.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
 - Deliberately not implemented: single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step, breakpoint, or register-write commands in WinDbg.
 - The GDB backend connects to the VM's GDB stub and expects the target to be halted when it first attaches. Run and Halt resume execution and interrupt it through RSP; stepping and breakpoint management are not implemented. Virtual-memory writes are sent only while the guest is halted.
@@ -83,10 +82,6 @@ This resumes the guest for one second, interrupts it, and checks that the
 surrogate delivers exactly one halted notification matching `GetRunStatus`.
 The guest must initially be halted. A spontaneous stop is not yet reported
 asynchronously; notification is currently sent after an explicit `Halt`.
-
-To check that the startup run/halt handshake is suppressed while later user
-halts still generate notifications, run
-`out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --startup-run-control`.
 
 Unregister with:
 

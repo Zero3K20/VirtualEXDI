@@ -49,32 +49,6 @@ static bool probeRunControl(IeXdiServer* server){
     std::printf("Run-control notification probe: %s\n",ok?"PASS":"FAIL");
     return ok;
 }
-static bool probeStartupRunControl(IeXdiServer* server){
-    HRESULT run=server->Run();
-    auto listener=new RunListener;
-    DWORD cookie=0;
-    HRESULT subscribed=run==S_OK?server->StartNotifyingRunChg(listener,&cookie):E_FAIL;
-    HRESULT startupHalt=subscribed==S_OK?server->Halt():E_FAIL;
-    RUN_STATUS_TYPE status=rsUnknown;HALT_REASON_TYPE reason=hrUnknown;ADDRESS_TYPE pc=0;DWORD code=0;
-    HRESULT current=startupHalt==S_OK?server->GetRunStatus(&status,&reason,&pc,&code):E_FAIL;
-    bool ok=run==S_OK && subscribed==S_OK && startupHalt==S_OK &&
-        current==S_OK && status==rsRunning && listener->notifications==0;
-    std::printf("Startup Run/Halt: run=0x%08lX halt=0x%08lX status=%lu notifications=%u\n",
-        run,startupHalt,static_cast<unsigned long>(status),listener->notifications);
-    if(ok){
-        Sleep(1000);
-        HRESULT halt=server->Halt();
-        ok=halt==S_OK && listener->notifications==1 &&
-            listener->status==rsHalted && listener->reason==hrUser;
-        std::printf("User Halt after startup: 0x%08lX; notifications=%u status=%lu reason=%lu\n",
-            halt,listener->notifications,static_cast<unsigned long>(listener->status),
-            static_cast<unsigned long>(listener->reason));
-    }
-    if(subscribed==S_OK)server->StopNotifyingRunChg(cookie);
-    listener->Release();
-    std::printf("Startup run-control probe: %s\n",ok?"PASS":"FAIL");
-    return ok;
-}
 int wmain(int argc,wchar_t** argv){
     HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);if(FAILED(hr))return 1;
     HMODULE dll=LoadLibraryW(argc>1?argv[1]:L".\\ExdiVBox.dll");if(!dll){std::printf("LoadLibrary failed: %lu\n",GetLastError());CoUninitialize();return 2;}
@@ -94,7 +68,6 @@ int wmain(int argc,wchar_t** argv){
         GLOBAL_TARGET_INFO_STRUCT remoteInfo{};HRESULT rt=remote->GetTargetInfo(&remoteInfo);std::printf("Surrogate GetTargetInfo: 0x%08lX\n",rt);if(remoteInfo.szTargetName)CoTaskMemFree(remoteInfo.szTargetName);if(remoteInfo.szProbeName)CoTaskMemFree(remoteInfo.szProbeName);
         RUN_STATUS_TYPE status=rsUnknown;HALT_REASON_TYPE reason=hrUnknown;ADDRESS_TYPE pc=0;DWORD exceptionCode=0;HRESULT rs=remote->GetRunStatus(&status,&reason,&pc,&exceptionCode);std::printf("Surrogate GetRunStatus: 0x%08lX, status=%lu, pc=%llX\n",rs,static_cast<unsigned long>(status),static_cast<unsigned long long>(pc));
         if(argc>2 && wcscmp(argv[2],L"--run-control")==0)runControlOk=probeRunControl(remote);
-        else if(argc>2 && wcscmp(argv[2],L"--startup-run-control")==0)runControlOk=probeStartupRunControl(remote);
         remote->Release();}
     CoUninitialize();return FAILED(hr)||FAILED(activation)||!runControlOk?3:0;
 }
