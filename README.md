@@ -3,8 +3,8 @@
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
 > traffic only. WinDbg 6.12 activation and live VirtualBox 6.1.97 interoperability
-> have not been verified here. In particular, the `0x8665` IOCTL response is
-> experimental, and stepping, breakpoints, physical-memory access,
+> have not been verified here. In particular, the `0x8665` IOCTL is
+> unimplemented, as are stepping, breakpoints, physical-memory access,
 > and native x64 guest context are not implemented. Legacy `Kd=Ioctl` provides
 > x86 kernel-version metadata through a validated boot-processor KPCR lookup.
 > The extended x86 context obtains descriptor-table state using the VirtualBox
@@ -166,9 +166,9 @@ one.
 
 ## 0.3.7 EXDI initialization diagnostic experiment
 
-This diagnostic build accepts the legacy `0x8665` IOCTL with `S_OK`, reports
-zero returned bytes, and leaves the already-zero-initialized output buffer
-untouched. This is an experiment prompted by WinDbg 6.12 reporting that it
+Version 0.3.7 accepted the legacy `0x8665` IOCTL with `S_OK`, reported
+zero returned bytes, and left the already-zero-initialized output buffer
+untouched. This was an experiment prompted by WinDbg 6.12 reporting that it
 cannot mark the version block for EXDI mode, and by a third-party trace that
 showed the same request shape accepted with `S_OK`. The third-party output
 payload was not captured, so this change does not claim to implement the
@@ -190,9 +190,10 @@ the write address/count/width, completion status, or backend failure. It also
 logs the `target.xml` register names/widths and values returned in the initial
 `g` packet to help investigate FS/PCR selector resolution.
 
-The experimental `0x8665` IOCTL remains separate from the `VDKG` request used
-by `Kd=Ioctl`; its undocumented response is unchanged. The `VDKG` handler
-returns the validated x86 version block to legacy dbgeng.
+The experimental success response for `0x8665` has been removed. The request
+now returns `EXDI_E_NOTIMPL` with zero returned bytes, like other unsupported
+IOCTLs. It remains separate from the `VDKG` request used by `Kd=Ioctl`; the
+`VDKG` handler returns the validated x86 version block to legacy dbgeng.
 
 IOCTL diagnostics record the complete input and output buffers in 16-byte
 hexadecimal chunks, along with the actual HRESULT, returned-byte count, and

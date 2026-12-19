@@ -67,6 +67,15 @@ static bool probeExtendedContext(IUnknown* server,const char* scope){
     context->Release();
     return ok;
 }
+static bool probeUnsupportedIoctl(IeXdiServer* server,const char* scope){
+    DWORD request=0x8665,actual=1;
+    BYTE output[12]={};
+    HRESULT hr=server->Ioctl(sizeof(request),reinterpret_cast<const BYTE*>(&request),
+                             sizeof(output),&actual,output);
+    std::printf("%s Ioctl(0x8665): 0x%08lX, returnedBytes=%lu\n",
+                scope,static_cast<unsigned long>(hr),static_cast<unsigned long>(actual));
+    return hr==EXDI_E_NOTIMPL && actual==0;
+}
 int wmain(int argc,wchar_t** argv){
     HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);if(FAILED(hr))return 1;
     HMODULE dll=LoadLibraryW(argc>1?argv[1]:L".\\ExdiVBox.dll");if(!dll){std::printf("LoadLibrary failed: %lu\n",GetLastError());CoUninitialize();return 2;}
@@ -74,8 +83,9 @@ int wmain(int argc,wchar_t** argv){
     auto fn=reinterpret_cast<GetClass>(GetProcAddress(dll,"DllGetClassObject"));IClassFactory* f=nullptr;IeXdiServer* server=nullptr;
     hr=fn?fn(cls,IID_IClassFactory,reinterpret_cast<void**>(&f)):E_NOINTERFACE;std::printf("DllGetClassObject: 0x%08lX\n",hr);
     if(SUCCEEDED(hr)){hr=f->CreateInstance(nullptr,__uuidof(IeXdiServer),reinterpret_cast<void**>(&server));std::printf("CreateInstance(IeXdiServer): 0x%08lX\n",hr);}
-    bool contextInterfacesOk=true;
+    bool contextInterfacesOk=true,ioctlOk=true;
     if(server){IUnknown* context=nullptr;HRESULT q=server->QueryInterface(__uuidof(IeXdiX86Context),reinterpret_cast<void**>(&context));std::printf("QueryInterface(IeXdiX86Context): 0x%08lX\n",q);contextInterfacesOk=contextInterfacesOk&&SUCCEEDED(q);if(context)context->Release();
+        ioctlOk=probeUnsupportedIoctl(server,"Direct")&&ioctlOk;
         contextInterfacesOk=contextInterfacesOk&&probeExtendedContext(server,"Direct");
         GLOBAL_TARGET_INFO_STRUCT info{};HRESULT t=server->GetTargetInfo(&info);std::printf("GetTargetInfo: 0x%08lX\n",t);if(info.szTargetName)CoTaskMemFree(info.szTargetName);if(info.szProbeName)CoTaskMemFree(info.szProbeName);server->Release();}
     if(f)f->Release();FreeLibrary(dll);
@@ -85,10 +95,11 @@ int wmain(int argc,wchar_t** argv){
     std::printf("CoCreateInstance(CLSCTX_LOCAL_SERVER): 0x%08lX\n",activation);
     bool runControlOk=true;
     if(remote){IUnknown* context=nullptr;HRESULT q=remote->QueryInterface(__uuidof(IeXdiX86Context),reinterpret_cast<void**>(&context));std::printf("Surrogate QueryInterface(IeXdiX86Context): 0x%08lX\n",q);contextInterfacesOk=contextInterfacesOk&&SUCCEEDED(q);if(context)context->Release();
+        ioctlOk=probeUnsupportedIoctl(remote,"Surrogate")&&ioctlOk;
         contextInterfacesOk=contextInterfacesOk&&probeExtendedContext(remote,"Surrogate");
         GLOBAL_TARGET_INFO_STRUCT remoteInfo{};HRESULT rt=remote->GetTargetInfo(&remoteInfo);std::printf("Surrogate GetTargetInfo: 0x%08lX\n",rt);if(remoteInfo.szTargetName)CoTaskMemFree(remoteInfo.szTargetName);if(remoteInfo.szProbeName)CoTaskMemFree(remoteInfo.szProbeName);
         RUN_STATUS_TYPE status=rsUnknown;HALT_REASON_TYPE reason=hrUnknown;ADDRESS_TYPE pc=0;DWORD exceptionCode=0;HRESULT rs=remote->GetRunStatus(&status,&reason,&pc,&exceptionCode);std::printf("Surrogate GetRunStatus: 0x%08lX, status=%lu, pc=%llX\n",rs,static_cast<unsigned long>(status),static_cast<unsigned long long>(pc));
         if(argc>2 && wcscmp(argv[2],L"--run-control")==0)runControlOk=probeRunControl(remote);
         remote->Release();}
-    CoUninitialize();return FAILED(hr)||FAILED(activation)||!runControlOk||!contextInterfacesOk?3:0;
+    CoUninitialize();return FAILED(hr)||FAILED(activation)||!runControlOk||!contextInterfacesOk||!ioctlOk?3:0;
 }

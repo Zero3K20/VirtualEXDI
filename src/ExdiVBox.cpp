@@ -298,18 +298,6 @@ public:
             trace(message);
             return S_OK;
         }
-        // Diagnostic compatibility experiment: WinDbg 6.12 sends 0x8665 with
-        // a 4-byte input and 12-byte output capacity while marking the kernel
-        // version block for EXDI mode. A third-party trace accepted this request
-        // with S_OK, but its output payload was not captured. Do not fabricate
-        // an undocumented payload: return S_OK with zero returned bytes and
-        // retain the zero-filled output buffer. This is an experiment, not a
-        // claim that the complete private IOCTL contract is known.
-        if(inSize==sizeof(DWORD) && request==0x8665){
-            *outActual=0;
-            trace(L"Ioctl 0x8665 accepted experimentally; response contract remains unknown");
-            return S_OK;
-        }
         trace(L"Ioctl request is not implemented",EXDI_E_NOTIMPL);
         return EXDI_E_NOTIMPL;
         }();
