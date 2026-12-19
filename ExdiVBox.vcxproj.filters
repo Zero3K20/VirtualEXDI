@@ -29,6 +29,9 @@
     <ClInclude Include="src\TcpStream.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\X86Descriptor.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <None Include="src\ExdiVBox.def">

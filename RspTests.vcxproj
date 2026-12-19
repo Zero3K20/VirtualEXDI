@@ -51,6 +51,7 @@
   <ItemGroup>
     <ClInclude Include="src\KdVersion.h" />
     <ClInclude Include="src\Rsp.h" />
+    <ClInclude Include="src\X86Descriptor.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -61,7 +61,7 @@ int main() {
         x86::SegmentDescriptor descriptor;
         CHECK(x86::decodeSegmentDescriptor(pcrDescriptor, sizeof(pcrDescriptor), descriptor));
         CHECK(descriptor.base == 0xffdff000 && descriptor.limit == 0x1fff &&
-              descriptor.flags == 0xc83);
+              descriptor.flags == 0xc93);
         CHECK(!x86::decodeSegmentDescriptor(pcrDescriptor, sizeof(pcrDescriptor) - 1, descriptor));
 
         uint64_t v = 0;

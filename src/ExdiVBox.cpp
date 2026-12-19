@@ -30,7 +30,7 @@ static HRESULT exdiReadFailure(HRESULT hr) {
     return FAILED(hr) ? EXDI_E_ACCESSVIOLATION : hr;
 }
 
-class Server final : public IeXdiServer, public IeXdiX86Context {
+class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86ExContext {
     volatile LONG refs=1;
     GdbBackend vbox;
     ComRef<IeXdiClientNotifyRunChg> runListener;
@@ -41,6 +41,27 @@ class Server final : public IeXdiServer, public IeXdiX86Context {
         if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
     }
+    HRESULT readSegmentDescriptor(const x86::TableRegister& gdtr,
+                                  const x86::TableRegister& ldtrTable,
+                                  DWORD selector,X86_SEG_DESC_INFO& result) {
+        ZeroMemory(&result,sizeof(result));
+        if((selector&0xfff8)==0)return S_OK;
+        const x86::TableRegister& table=(selector&4)?ldtrTable:gdtr;
+        const uint32_t offset=selector&0xfff8;
+        if(offset>table.limit || table.limit-offset<7 ||
+           table.base>UINT32_MAX-offset-7)
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        std::vector<uint8_t> bytes;
+        HRESULT hr=vbox.readRaw(static_cast<uint64_t>(table.base)+offset,8,bytes);
+        if(FAILED(hr))return exdiReadFailure(hr);
+        x86::SegmentDescriptor descriptor;
+        if(!x86::decodeSegmentDescriptor(bytes.data(),bytes.size(),descriptor))
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        result.Base=descriptor.base;
+        result.Limit=descriptor.limit;
+        result.Flags=descriptor.flags;
+        return S_OK;
+    }
 public:
     explicit Server(bool a):x64(a){InterlockedIncrement(&objects);}
     ~Server(){InterlockedDecrement(&objects);}
@@ -48,6 +69,7 @@ public:
         if(!out)return E_POINTER; *out=nullptr;
         if(iid==IID_IUnknown || iid==__uuidof(IeXdiServer)) *out=static_cast<IeXdiServer*>(this);
         else if(iid==__uuidof(IeXdiX86Context) && !x64) *out=static_cast<IeXdiX86Context*>(this);
+        else if(iid==__uuidof(IeXdiX86ExContext) && !x64) *out=static_cast<IeXdiX86ExContext*>(this);
         HRESULT hr=*out?S_OK:E_NOINTERFACE;
         wchar_t g[64]={},msg[128]={}; StringFromGUID2(iid,g,_countof(g)); _snwprintf_s(msg,_countof(msg),_TRUNCATE,L"Legacy QueryInterface %s",g); trace(msg,hr);
         if(*out)AddRef(); return hr;
@@ -321,6 +343,74 @@ public:
         trace(context);trace(L"IeXdiX86Context::GetContext completed");return S_OK;
     )}
     API SetContext(CONTEXT_X86) override {return EXDI_E_NOTIMPL;}
+    API GetContext(PCONTEXT_X86_EX p) override {GUARDED(
+        trace(L"IeXdiX86ExContext::GetContext entered");
+        if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
+        const BOOL wantSegments=p->RegGroupSelection.fSegmentRegs;
+        const BOOL wantControl=p->RegGroupSelection.fControlRegs;
+        const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
+        const BOOL wantDescriptors=p->RegGroupSelection.fSegmentDescriptors;
+        ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),
+                   sizeof(*p)-sizeof(p->RegGroupSelection));
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        if(wantControl){REG(Eip,"eip");REG(Ebp,"ebp");REG(Esp,"esp");REG(EFlags,"eflags");}
+        if(wantSegments||wantControl||wantDescriptors){REG(SegCs,"cs");REG(SegSs,"ss");}
+        if(wantSegments||wantDescriptors){REG(SegGs,"gs");REG(SegFs,"fs");REG(SegEs,"es");REG(SegDs,"ds");}
+        if(wantInteger){REG(Eax,"eax");REG(Ebx,"ebx");REG(Ecx,"ecx");REG(Edx,"edx");REG(Esi,"esi");REG(Edi,"edi");}
+        if(wantDescriptors){
+            x86::TableRegister gdtr,idtr;
+            uint32_t ldtr=0,tr=0;
+            hr=vbox.readDescriptorTables(gdtr,idtr,ldtr,tr);if(FAILED(hr))return hr;
+            p->GdtBase=gdtr.base;p->GdtLimit=gdtr.limit;
+            p->IdtBase=idtr.base;p->IdtLimit=idtr.limit;
+            p->Ldtr=ldtr;p->Tr=tr;
+            struct SegmentRequest { DWORD selector; X86_SEG_DESC_INFO* descriptor; const wchar_t* name; };
+            const SegmentRequest segments[]={
+                {p->SegCs,&p->DescriptorCs,L"CS"},{p->SegSs,&p->DescriptorSs,L"SS"},
+                {p->SegGs,&p->DescriptorGs,L"GS"},{p->SegFs,&p->DescriptorFs,L"FS"},
+                {p->SegEs,&p->DescriptorEs,L"ES"},{p->SegDs,&p->DescriptorDs,L"DS"}
+            };
+            for(const auto& segment:segments){
+                if(segment.selector&4)ZeroMemory(segment.descriptor,sizeof(*segment.descriptor));
+                else hr=readSegmentDescriptor(gdtr,gdtr,segment.selector,*segment.descriptor);
+                if(FAILED(hr))return hr;
+            }
+            hr=readSegmentDescriptor(gdtr,gdtr,ldtr,p->DescriptorLdtr);if(FAILED(hr))return hr;
+            if((ldtr&0xfff8)!=0){
+                if((p->DescriptorLdtr.Flags&0x10) ||
+                   (p->DescriptorLdtr.Flags&0x1f)!=2)
+                    return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            hr=readSegmentDescriptor(gdtr,gdtr,tr,p->DescriptorTr);if(FAILED(hr))return hr;
+            const x86::TableRegister ldtTable{p->DescriptorLdtr.Base,p->DescriptorLdtr.Limit};
+            for(const auto& segment:segments){
+                if(segment.selector&4){
+                    hr=readSegmentDescriptor(gdtr,ldtTable,segment.selector,*segment.descriptor);
+                    if(FAILED(hr))return hr;
+                }
+            }
+            p->RegGroupSelection.fSegmentDescriptors=TRUE;
+            wchar_t m[192];
+            _snwprintf_s(m,_countof(m),_TRUNCATE,
+                L"EX context GDT=0x%08lX:%04lX IDT=0x%08lX:%04lX selectors CS=%04lX SS=%04lX FS=%04lX",
+                static_cast<unsigned long>(p->GdtBase),static_cast<unsigned long>(p->GdtLimit),
+                static_cast<unsigned long>(p->IdtBase),static_cast<unsigned long>(p->IdtLimit),
+                static_cast<unsigned long>(p->SegCs),static_cast<unsigned long>(p->SegSs),
+                static_cast<unsigned long>(p->SegFs));
+            trace(m);
+        }
+        p->RegGroupSelection.fSegmentRegs=wantSegments;
+        p->RegGroupSelection.fControlRegs=wantControl;
+        p->RegGroupSelection.fIntegerRegs=wantInteger;
+        p->RegGroupSelection.fFloatingPointRegs=FALSE;
+        p->RegGroupSelection.fDebugRegs=FALSE;
+        p->RegGroupSelection.fSSERegisters=FALSE;
+        p->RegGroupSelection.fSystemRegisters=FALSE;
+        if(!wantDescriptors)p->RegGroupSelection.fSegmentDescriptors=FALSE;
+        trace(L"IeXdiX86ExContext::GetContext completed");
+        return S_OK;
+    )}
+    API SetContext(CONTEXT_X86_EX) override {return EXDI_E_NOTIMPL;}
 };
 #undef REG
 

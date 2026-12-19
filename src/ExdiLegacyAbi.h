@@ -107,6 +107,61 @@ struct __declspec(uuid("47486F67-6461-6C65-5844-495358383643")) IeXdiX86Context 
     virtual HRESULT STDMETHODCALLTYPE GetContext(PCONTEXT_X86) = 0;
     virtual HRESULT STDMETHODCALLTYPE SetContext(CONTEXT_X86) = 0;
 };
+
+struct X86_SEG_DESC_INFO {
+    DWORD Base;
+    DWORD Limit;
+    DWORD Flags;
+};
+struct X86_SSE_REG {
+    DWORD Reg0;
+    DWORD Reg1;
+    DWORD Reg2;
+    DWORD Reg3;
+};
+constexpr DWORD X86_NUM_SSE_REGS = 8;
+struct CONTEXT_X86_EX {
+    struct {
+        BOOL fSegmentRegs;
+        BOOL fControlRegs;
+        BOOL fIntegerRegs;
+        BOOL fFloatingPointRegs;
+        BOOL fDebugRegs;
+        BOOL fSegmentDescriptors;
+        BOOL fSSERegisters;
+        BOOL fSystemRegisters;
+    } RegGroupSelection;
+    DWORD SegCs, SegSs, SegGs, SegFs, SegEs, SegDs;
+    DWORD EFlags, Ebp, Eip, Esp;
+    DWORD Eax, Ebx, Ecx, Edx, Esi, Edi;
+    DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+    BYTE RegisterArea[SIZE_OF_80387_REGISTERS_IN_BYTES];
+    DWORD Cr0NpxState;
+    DWORD Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    X86_SEG_DESC_INFO DescriptorCs, DescriptorSs, DescriptorGs;
+    X86_SEG_DESC_INFO DescriptorFs, DescriptorEs, DescriptorDs;
+    DWORD IdtBase, IdtLimit, GdtBase, GdtLimit;
+    DWORD Ldtr;
+    X86_SEG_DESC_INFO DescriptorLdtr;
+    DWORD Tr;
+    X86_SEG_DESC_INFO DescriptorTr;
+    DWORD Cr0, Cr2, Cr3, Cr4;
+    DWORD Mxcsr;
+    X86_SSE_REG Sse[X86_NUM_SSE_REGS];
+};
+using PCONTEXT_X86_EX = CONTEXT_X86_EX*;
+static_assert(sizeof(X86_SEG_DESC_INFO) == 12, "Extended EXDI segment descriptor layout mismatch");
+static_assert(sizeof(CONTEXT_X86_EX) == 524, "Extended EXDI x86 context layout mismatch");
+static_assert(offsetof(CONTEXT_X86_EX, DescriptorCs) == 256 &&
+              offsetof(CONTEXT_X86_EX, GdtBase) == 336 &&
+              offsetof(CONTEXT_X86_EX, Ldtr) == 344 &&
+              offsetof(CONTEXT_X86_EX, Cr0) == 376 &&
+              offsetof(CONTEXT_X86_EX, Mxcsr) == 392,
+              "Extended EXDI x86 context field offsets mismatch");
+struct __declspec(uuid("353BA159-FF30-4AF9-86AE-393809FEF440")) IeXdiX86ExContext : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetContext(PCONTEXT_X86_EX) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetContext(CONTEXT_X86_EX) = 0;
+};
 struct __declspec(uuid("47486F67-6461-6C65-5844-49434E525343")) IeXdiClientNotifyRunChg : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE NotifyRunStateChange(RUN_STATUS_TYPE, HALT_REASON_TYPE, ADDRESS_TYPE, DWORD) = 0;
 };

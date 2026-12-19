@@ -100,13 +100,8 @@ inline bool decodeSegmentDescriptor(const uint8_t* bytes, size_t count,
     const uint8_t attributes = bytes[6] >> 4;
     if (attributes & 0x08) parsed.limit = (parsed.limit << 12) | 0x0fff;
 
-    parsed.flags = access & 0x0f;                       // Descriptor type.
-    if (!(access & 0x10)) parsed.flags |= 0x100;       // System descriptor.
-    if (access & 0x80) parsed.flags |= 0x080;           // Present.
-    parsed.flags |= static_cast<uint32_t>((access >> 5) & 0x03) << 13;
-    if (attributes & 0x02) parsed.flags |= 0x200;      // Long mode.
-    if (attributes & 0x04) parsed.flags |= 0x400;      // Default operand size.
-    if (attributes & 0x08) parsed.flags |= 0x800;      // 4-KB granularity.
+    parsed.flags = static_cast<uint32_t>(access) |
+        (static_cast<uint32_t>(attributes) << 8);
     descriptor = parsed;
     return true;
 }

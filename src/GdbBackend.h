@@ -1,5 +1,6 @@
 #pragma once
 #include "TcpStream.h"  // Winsock2 before windows.h
+#include "X86Descriptor.h"
 #include <windows.h>
 #include <oleauto.h>
 #include <cwchar>
@@ -175,6 +176,29 @@ public:
                        " length="+std::to_string(length)+": "+client.lastError(),
                        HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
             data.clear();return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        }
+        return S_OK;
+    }
+    HRESULT readDescriptorTables(x86::TableRegister& gdtr,x86::TableRegister& idtr,
+                                 uint32_t& ldtr,uint32_t& tr){
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        std::string output;
+        if(!client.monitor("rg",output)){
+            traceAscii("RSP monitor register query failed: "+client.lastError(),
+                       HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+            traceRspLog();
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+        traceRspLog();
+        if(!x86::parseTableRegister(output,"gdtr",gdtr) ||
+           !x86::parseTableRegister(output,"idtr",idtr) ||
+           !x86::parseRegisterValue(output,"ldtr",ldtr) ||
+           !x86::parseRegisterValue(output,"tr",tr)){
+            trace(L"RSP monitor output did not contain valid GDTR/IDTR/LDTR/TR registers",
+                  HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
         return S_OK;
     }
