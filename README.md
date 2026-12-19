@@ -94,6 +94,15 @@ unregister.cmd x64 Release
 
 When running under `dllhost.exe`, set these values with elevated `configure.cmd` because the surrogate does not inherit the launching process environment. Environment variables override the registry values when the server is loaded in-process.
 
+For an RSP trace from the COM surrogate, enable it in both registry views before starting WinDbg, then close WinDbg and the corresponding `dllhost.exe` process so the next connection reloads the setting:
+
+```bat
+reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:64
+reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:32
+```
+
+The log will include RSP commands and replies alongside EXDI memory-read addresses and byte previews. This can reveal guest register and memory contents; enable it only while diagnosing and treat the resulting log as sensitive. Disable tracing by setting `EXDIVBOX_RSP_TRACE` back to `0` in both views.
+
 If WinDbg fails, send the exact startup dialog and `exdivbox.log`. If it connects but reports an interface or target error, send the log from process startup through the first failed request. `ComProbe` separates class-factory/IID issues from debugger-specific activation behavior.
 
 ## Transport baseline
