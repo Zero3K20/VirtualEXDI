@@ -124,11 +124,11 @@ int main() {
 
         // GDB interrupt is a raw ETX byte, followed by the normal stop packet.
         Fake interrupted;
-        interrupted.input = rsp::frame("T02thread:01;") +
+        interrupted.input = rsp::frame("T05thread:01;") +
             "+" + rsp::frame(makeRegs(false));
         rsp::Client interruptClient(interrupted);
         CHECK(interruptClient.interrupt());
-        CHECK(interruptClient.waitStop(runStop) && runStop == "T02thread:01;");
+        CHECK(interruptClient.waitStop(runStop) && runStop == "T05thread:01;");
         CHECK(interrupted.output.size() >= 1 && interrupted.output[0] == '\x03');
         CHECK(interruptClient.request("g", decoded) && decoded == makeRegs(false));
 

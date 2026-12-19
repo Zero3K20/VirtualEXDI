@@ -76,6 +76,13 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Do not use `p`, `t`, `bp`, memory writes, or register writes; those operations remain unsupported or halted-only.
 
+For an explicit run/halt callback check, disconnect WinDbg and run
+`out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --run-control`.
+This resumes the guest for one second, interrupts it, and checks that the
+surrogate delivers exactly one halted notification matching `GetRunStatus`.
+The guest must initially be halted. A spontaneous stop is not yet reported
+asynchronously; notification is currently sent after an explicit `Halt`.
+
 Unregister with:
 
 ```bat

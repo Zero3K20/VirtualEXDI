@@ -42,6 +42,7 @@ public:
     ComRef()=default;ComRef(const ComRef&)=delete;ComRef& operator=(const ComRef&)=delete;
     explicit operator bool()const{return p!=nullptr;}
     T* operator->()const{return p;}
+    T* get()const{return p;}
     ComRef& operator=(T* q){if(q)q->AddRef();auto old=p;p=q;if(old)old->Release();return *this;}
     void Release(){*this=nullptr;}
 };

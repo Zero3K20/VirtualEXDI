@@ -30,6 +30,7 @@ class Server final : public IeXdiServer, public IeXdiX86Context {
     ComRef<IeXdiClientNotifyRunChg> runListener;
     ComRef<IeXdiClientNotifyMemChg> memListener;
     bool x64;
+    bool haltNotificationPending=false;
     HRESULT ready() {
         if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
@@ -94,8 +95,29 @@ public:
     )}
     API GetLastException(EXCEPTION_TYPE* p) override {if(!p)return E_POINTER;ZeroMemory(p,sizeof(*p));return EXDI_E_NOLASTEXCEPTION;
     }
-    API Run() override {HRESULT hr=ready();if(FAILED(hr))return hr;hr=vbox.run();trace(L"IeXdiServer::Run",hr);return hr;}
-    API Halt() override {HRESULT hr=ready();if(FAILED(hr))return hr;hr=vbox.halt();trace(L"IeXdiServer::Halt",hr);return hr;}
+    API Run() override {GUARDED(
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        hr=vbox.run();if(hr==S_OK)haltNotificationPending=true;
+        trace(L"IeXdiServer::Run",hr);return hr;
+    )}
+    API Halt() override {GUARDED(
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        hr=vbox.halt();trace(L"IeXdiServer::Halt",hr);
+        if(FAILED(hr)||!haltNotificationPending)return hr;
+        bool running=false,failed=false,userStop=false;uint64_t ip=0;
+        hr=vbox.runStatus(running,failed,userStop,ip);if(FAILED(hr))return hr;
+        if(running||failed)return E_FAIL;
+        haltNotificationPending=false;
+        IeXdiClientNotifyRunChg* listener=runListener.get();
+        if(listener){
+            listener->AddRef();
+            HRESULT notified=listener->NotifyRunStateChange(rsHalted,userStop?hrUser:hrException,
+                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip)),0);
+            listener->Release();
+            trace(L"IeXdiClientNotifyRunChg::NotifyRunStateChange halted",notified);
+        }else trace(L"Halt completed without a registered run-state listener");
+        return hr;
+    )}
     API DoSingleStep() override {return EXDI_E_NOTIMPL;}
     API DoMultipleStep(DWORD) override {return EXDI_E_NOTIMPL;}
     API DoRangeStep(ADDRESS_TYPE,ADDRESS_TYPE) override {return EXDI_E_NOTIMPL;}
@@ -111,8 +133,8 @@ public:
     API EnumAllDataBreakpoints(IeXdiEnumDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
     API EnumCodeBreakpointsInAddrRange(ADDRESS_TYPE,ADDRESS_TYPE,IeXdiEnumCodeBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
     API EnumDataBreakpointsInAddrRange(ADDRESS_TYPE,ADDRESS_TYPE,IeXdiEnumDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
-    API StartNotifyingRunChg(IeXdiClientNotifyRunChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(runListener)return E_FAIL;runListener=p;*cookie=1;return S_OK;}
-    API StopNotifyingRunChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;runListener.Release();return S_OK;}
+    API StartNotifyingRunChg(IeXdiClientNotifyRunChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(runListener)return E_FAIL;runListener=p;*cookie=1;trace(L"Run-state listener registered");return S_OK;}
+    API StopNotifyingRunChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;runListener.Release();trace(L"Run-state listener unregistered");return S_OK;}
 
     API ReadVirtualMemory(ADDRESS_TYPE address,DWORD count,BYTE width,BYTE* buffer,DWORD* actual) override {GUARDED(
         wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory address=0x%08lX count=%lu width=%u",static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
