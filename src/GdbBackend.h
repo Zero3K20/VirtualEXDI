@@ -1,5 +1,6 @@
 #pragma once
 #include "TcpStream.h"  // Winsock2 before windows.h
+#include "ExdiLegacyAbi.h"
 #include <windows.h>
 #include <oleauto.h>
 #include <cwchar>
