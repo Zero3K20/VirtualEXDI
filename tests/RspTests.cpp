@@ -356,6 +356,10 @@ int main() {
         readSegments();
         readSegments();
         CHECK(monitorReads == 1 && registerReads == 0);
+        contextMonitor.clear();
+        contextMonitorAttempted = false;
+        readSegments();
+        CHECK(monitorReads == 2 && registerReads == 0);
 
         rsp::Registers fallbackRegs;
         rsp::MonitorRegisters partialMonitor;
