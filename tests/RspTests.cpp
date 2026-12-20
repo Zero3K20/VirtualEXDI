@@ -312,8 +312,10 @@ int main() {
         CHECK(monitorClient.monitorCommand("info registers", monitorOutput));
         CHECK(monitorOutput == monitorText);
         CHECK(monitor.output.find(rsp::frame("qRcmd,696e666f20726567697374657273")) != std::string::npos);
+        bool loggedDecodedMonitorOutput = false;
         for (const auto& event : monitorClient.traceLog())
-            CHECK(event.find("8001003b") == std::string::npos);
+            loggedDecodedMonitorOutput |= event.find("Monitor console output:") != std::string::npos;
+        CHECK(loggedDecodedMonitorOutput);
         rsp::MonitorRegisters monitorRegs;
         CHECK(rsp::parseMonitorRegisters(monitorOutput, monitorRegs));
         CHECK(monitorRegs.at("cr0") == "000000008001003b" &&
@@ -332,6 +334,27 @@ int main() {
         CHECK(rsp::parseMonitorSse(monitorRegs, "xmm0", xmm) &&
               xmm == expectedXmm);
 
+        const std::string vboxRegisters =
+            "eax=ffdff67c ebx=ffdff000 ecx=ffdffec0 edx=80010031 esi=8089fd80 edi=89bcb020\n"
+            "eip=80a76552 esp=8089d604 ebp=808a0000 iopl=0 nv up di pl nz na pe nc\n"
+            "cs=0008 ss=0010 ds=0023 es=0023 fs=0030 gs=0000 efl=00000202\n"
+            "cr0=80010031 cr2=00000000 cr3=00039000 cr4=000006d9\n";
+        rsp::MonitorRegisters vboxMonitorRegs;
+        CHECK(rsp::parseMonitorRegisters(vboxRegisters, vboxMonitorRegs));
+        CHECK(vboxMonitorRegs.at("eax") == "ffdff67c" &&
+              vboxMonitorRegs.at("fs") == "0030" &&
+              vboxMonitorRegs.at("cr0") == "80010031" &&
+              vboxMonitorRegs.at("cr3") == "00039000");
+        CHECK(rsp::parseMonitorDword(vboxMonitorRegs, "cr0", monitorValue) &&
+              monitorValue == 0x80010031);
+        Fake vboxMonitor;
+        vboxMonitor.input = "+" + consolePacket(vboxRegisters) + rsp::frame("OK");
+        rsp::Client vboxMonitorClient(vboxMonitor);
+        std::string vboxMonitorOutput;
+        CHECK(vboxMonitorClient.monitorCommand("info registers", vboxMonitorOutput));
+        CHECK(rsp::parseMonitorRegisters(vboxMonitorOutput, monitorRegs));
+        CHECK(monitorRegs.at("cr0") == "80010031" && monitorRegs.at("cr3") == "00039000");
+
         rsp::Registers contextRegs{{"eip", 0x80a76552}};
         rsp::MonitorRegisters contextMonitor;
         bool contextMonitorAttempted = false;
@@ -341,6 +364,7 @@ int main() {
             std::vector<uint32_t> values;
             bool okay = rsp::readRegisterGroup(
                 segmentNames, 5, contextRegs, contextMonitor, contextMonitorAttempted,
+                true,
                 [&](rsp::MonitorRegisters& result) {
                     ++monitorReads;
                     result = {{"ds", "10"}, {"es", "10"}, {"fs", "30"}, {"gs", "0"}};
@@ -370,6 +394,7 @@ int main() {
             std::vector<uint32_t> values;
             bool okay = rsp::readRegisterGroup(
                 fallbackNames, 2, fallbackRegs, partialMonitor, fallbackMonitorAttempted,
+                true,
                 [&](rsp::MonitorRegisters& result) {
                     ++fallbackMonitorReads;
                     result = {{"ds", "10"}};
@@ -385,6 +410,33 @@ int main() {
         readFallbackSegments();
         readFallbackSegments();
         CHECK(fallbackMonitorReads == 1 && fallbackRegisterReads == 1);
+
+        rsp::Registers basicContextRegs{{"eip", 0x80a76552}};
+        rsp::MonitorRegisters unusedMonitor;
+        bool unusedMonitorAttempted = false;
+        unsigned basicMonitorReads = 0, basicRegisterReads = 0;
+        auto readBasicSegments = [&] {
+            std::vector<uint32_t> values;
+            bool okay = rsp::readRegisterGroup(
+                segmentNames, 5, basicContextRegs, unusedMonitor, unusedMonitorAttempted,
+                false,
+                [&](rsp::MonitorRegisters&) { ++basicMonitorReads; },
+                [&](const char* name, uint64_t& value) {
+                    ++basicRegisterReads;
+                    if (std::string(name) == "ds") value = 0x23;
+                    else if (std::string(name) == "es") value = 0x23;
+                    else if (std::string(name) == "fs") value = 0x30;
+                    else if (std::string(name) == "gs") value = 0;
+                    else return false;
+                    return true;
+                }, values);
+            CHECK(okay && values.size() == 5 && values[0] == 0x80a76552 &&
+                  values[1] == 0x23 && values[2] == 0x23 &&
+                  values[3] == 0x30 && values[4] == 0);
+        };
+        readBasicSegments();
+        readBasicSegments();
+        CHECK(basicMonitorReads == 0 && basicRegisterReads == 4);
 
         Fake retry;
         retry.input = "-+" + std::string("$xx#00") + rsp::frame("OK");

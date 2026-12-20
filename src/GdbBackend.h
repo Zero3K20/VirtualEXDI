@@ -168,6 +168,7 @@ public:
         std::vector<uint32_t> fetched;
         const bool available=rsp::readRegisterGroup(
             keys,count,regs,cachedMonitorRegisters,monitorRegistersAttempted,
+            false,
             [this](rsp::MonitorRegisters& monitor){
                 if(SUCCEEDED(loadMonitorRegistersLocked()))monitor=cachedMonitorRegisters;
             },

@@ -90,43 +90,55 @@ inline bool parseMonitorRegisters(const std::string& text, MonitorRegisters& out
         if (lineStart < text.size() && text[lineEnd] == '\r' && text[lineStart] == '\n')
             ++lineStart;
 
-        size_t nameStart = line.find_first_not_of(" \t");
-        if (nameStart == std::string::npos) continue;
-        const size_t equals = line.find('=');
-        size_t nameEnd = std::string::npos;
-        size_t valueStart = std::string::npos;
-        if (equals != std::string::npos) {
-            if (equals == 0) continue;
-            nameEnd = line.find_last_not_of(" \t", equals - 1);
-            valueStart = line.find_first_not_of(" \t", equals + 1);
-        } else {
-            const size_t separator = line.find_first_of(" \t", nameStart);
-            if (separator == std::string::npos) continue;
-            nameEnd = separator - 1;
-            valueStart = line.find_first_not_of(" \t", separator);
+        size_t pos = 0;
+        while (pos < line.size()) {
+            pos = line.find_first_not_of(" \t", pos);
+            if (pos == std::string::npos) break;
+            const size_t nameStart = pos;
+            while (pos < line.size() &&
+                   (std::isalnum(static_cast<unsigned char>(line[pos])) ||
+                    line[pos] == '_' || line[pos] == '.')) ++pos;
+            if (pos == nameStart) {
+                ++pos;
+                continue;
+            }
+            const size_t nameEnd = pos;
+            pos = line.find_first_not_of(" \t", pos);
+            if (pos == std::string::npos) break;
+            if (line[pos] == '=') {
+                ++pos;
+                pos = line.find_first_not_of(" \t", pos);
+                if (pos == std::string::npos) break;
+            } else if (line.compare(pos, 2, "0x") != 0 &&
+                       line.compare(pos, 2, "0X") != 0) {
+                while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') ++pos;
+                continue;
+            }
+            if (line.compare(pos, 2, "0x") == 0 || line.compare(pos, 2, "0X") == 0)
+                pos += 2;
+            const size_t valueStart = pos;
+            while (pos < line.size() && nibble(line[pos]) >= 0) ++pos;
+            const size_t valueEnd = pos;
+            if (valueEnd > valueStart && valueEnd - valueStart <= 32 &&
+                (pos == line.size() || line[pos] == ' ' || line[pos] == '\t')) {
+                std::string name = line.substr(nameStart, nameEnd - nameStart);
+                std::transform(name.begin(), name.end(), name.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const size_t dot = name.find('.');
+                if (dot != std::string::npos) {
+                    size_t cpuEnd = 3;
+                    while (cpuEnd < dot && name[cpuEnd] >= '0' && name[cpuEnd] <= '9')
+                        ++cpuEnd;
+                    if (name.compare(0, 3, "cpu") != 0 || cpuEnd != dot ||
+                        name.compare(0, dot, "cpu0") != 0) continue;
+                    name.erase(0, dot + 1);
+                }
+                out[name] = line.substr(valueStart, valueEnd - valueStart);
+            }
+            if (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') {
+                while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') ++pos;
+            }
         }
-        if (nameStart == std::string::npos || nameEnd == std::string::npos ||
-            nameEnd < nameStart) continue;
-        std::string name = line.substr(nameStart, nameEnd - nameStart + 1);
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        const size_t dot = name.find('.');
-        if (dot != std::string::npos) {
-            if (name.compare(0, 3, "cpu") != 0) continue;
-            size_t cpuEnd = 3;
-            while (cpuEnd < dot && name[cpuEnd] >= '0' && name[cpuEnd] <= '9')
-                ++cpuEnd;
-            if (cpuEnd != dot || name.compare(0, dot, "cpu0") != 0) continue;
-            name.erase(0, dot + 1);
-        }
-
-        if (valueStart == std::string::npos || line.compare(valueStart, 2, "0x") != 0)
-            continue;
-        valueStart += 2;
-        size_t valueEnd = valueStart;
-        while (valueEnd < line.size() && nibble(line[valueEnd]) >= 0) ++valueEnd;
-        if (valueEnd == valueStart || valueEnd - valueStart > 32) continue;
-        out[name] = line.substr(valueStart, valueEnd - valueStart);
     }
     return !out.empty();
 }
@@ -166,6 +178,7 @@ inline bool parseMonitorSse(const MonitorRegisters& registers, const std::string
 template <typename MonitorReader, typename RegisterReader>
 inline bool readRegisterGroup(const char* const* names, size_t count, Registers& registers,
                               MonitorRegisters& monitorRegisters, bool& monitorAttempted,
+                              bool queryMonitor,
                               MonitorReader&& monitorReader, RegisterReader&& registerReader,
                               std::vector<uint32_t>& values) {
     if (!names || !count) return false;
@@ -182,7 +195,7 @@ inline bool readRegisterGroup(const char* const* names, size_t count, Registers&
             if (monitorAttempted && parseMonitorDword(monitorRegisters, names[i], value)) {
                 fetched[i] = value;
                 available[i] = true;
-            } else if (!monitorAttempted) {
+            } else if (queryMonitor && !monitorAttempted) {
                 needMonitor = true;
             }
         }
@@ -478,7 +491,8 @@ public:
                                 consoleOutput.append(console.begin(), console.end());
                             else
                                 return fail("Monitor command output exceeded the limit");
-                            record("Captured monitor console output packet");
+                            record("Monitor console output: " +
+                                   printable(std::string(console.begin(), console.end())));
                         } else {
                             record("Deferred console output packet");
                         }
