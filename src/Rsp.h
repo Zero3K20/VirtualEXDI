@@ -690,34 +690,6 @@ public:
         return true;
     }
 
-    bool writeRegister(unsigned regnum, size_t bitsize, uint64_t value) {
-        if (!healthy) return false;
-        if (!bitsize || bitsize > 64 || bitsize % 8) {
-            error = "Invalid RSP register-write width";
-            return false;
-        }
-
-        static const char digits[] = "0123456789abcdef";
-        std::string command = "P" + hex(regnum) + "=";
-        for (size_t i = 0; i < bitsize / 8; ++i) {
-            const unsigned byte = static_cast<unsigned>((value >> (i * 8)) & 0xff);
-            command.push_back(digits[byte >> 4]);
-            command.push_back(digits[byte & 0x0f]);
-        }
-
-        std::string reply;
-        if (!request(command, reply)) return false;
-        if (reply != "OK") {
-            std::ostringstream detail;
-            detail << "RSP register write rejected: register=0x" << std::hex
-                   << regnum << " reply=\"" << reply.substr(0, 80) << "\"";
-            error = detail.str();
-            record("ERROR: " + error);
-            return false;
-        }
-        return true;
-    }
-
     bool read(uint64_t address, size_t length, std::vector<uint8_t>& bytes) {
         bytes.clear();
         if (!length || length > 16 * 1024 * 1024 || address > UINT64_MAX - (length - 1)) return false;
