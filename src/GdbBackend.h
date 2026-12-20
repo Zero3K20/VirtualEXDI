@@ -141,6 +141,24 @@ public:
         if(it==regs.end())return E_NOTIMPL;
         v=it->second;return S_OK;
     }
+    HRESULT monitorRegisters(rsp::MonitorRegisters& registers){
+        registers.clear();
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        std::string output;
+        if(!client.monitorCommand("info registers",output)){
+            traceAscii("VirtualBox info registers monitor request failed: "+client.lastError(),E_NOTIMPL);
+            traceRspLog();
+            return E_NOTIMPL;
+        }
+        traceRspLog();
+        if(!rsp::parseMonitorRegisters(output,registers)){
+            trace(L"VirtualBox info registers output contained no parseable values",E_NOTIMPL);
+            return E_NOTIMPL;
+        }
+        return S_OK;
+    }
     HRESULT write(uint64_t a,const uint8_t* data,DWORD n,DWORD* bytesWritten){
         if(bytesWritten)*bytesWritten=0;
         if(!bytesWritten||!data||!n||n>16*1024*1024||a>UINT64_MAX-(n-1))return E_INVALIDARG;

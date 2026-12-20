@@ -9,16 +9,16 @@
 > x86 kernel-version metadata through a validated boot-processor KPCR lookup.
 > Do not assume kernel-symbol or `!process` support.
 
-This release replaces the EXDI v3 COM surface from 0.2.3 with the original legacy `IeXdiServer` interface from Microsoft's Windows XP SP1 source tree. It retains the 0.2.3 GDB Remote Serial Protocol transport, including its target.xml register mapping and VirtualBox 6.1.97 r150532 compatibility fixes.
+This release replaces the EXDI v3 COM surface from 0.2.3 with the original legacy `IeXdiServer` interface from Microsoft's Windows XP SP1 source tree, and exposes the legacy `IeXdiX86ExContext` interface for extended x86 state. It retains the 0.2.3 GDB Remote Serial Protocol transport, including its target.xml register mapping and VirtualBox 6.1.97 r150532 compatibility fixes.
 
-**Legacy ABI source:** [Microsoft XP SP1 `exdi.idl`](https://github.com/tongzx/nt5src/blob/master/Source/XPSP1/NT/sdktools/debuggers/exdi/exdi.idl). `src/ExdiLegacyAbi.h` contains the C++ ABI declarations used by this implementation. The IID for `IeXdiServer` is `47486F67-6461-6C65-5844-495352435201`; the x86 context IID is `47486F67-6461-6C65-5844-495358383643`.
+**Legacy ABI sources:** [Microsoft XP SP1 `exdi.idl`](https://github.com/tongzx/nt5src/blob/master/Source/XPSP1/NT/sdktools/debuggers/exdi/exdi.idl) and the [later legacy x86 extended-context contract](https://github.com/selfrender/Windows-Server-2003/blob/master/sdktools/debuggers/exdi/exdi.idl) (`IeXdiX86ExContext`, IID `353BA159-FF30-4AF9-86AE-393809FEF440`). `src/ExdiLegacyAbi.h` contains the C++ ABI declarations used by this implementation. The IID for `IeXdiServer` is `47486F67-6461-6C65-5844-495352435201`; the basic x86 context IID is `47486F67-6461-6C65-5844-495358383643`.
 
 ## Scope of this release
 
-- Legacy `IeXdiServer` and `IeXdiX86Context` are the only EXDI interfaces exposed.
+- Legacy `IeXdiServer`, `IeXdiX86Context`, and `IeXdiX86ExContext` are exposed for x86 guests.
 - Intended first target: x86 Windows guests (Windows XP / Server 2003) using AMD64 WinDbg 6.12 or a later debugger that still accepts this legacy contract.
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
-- Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads.
+- Implemented inspection: target information, run status, x86 core registers, CR0–CR4, MXCSR, XMM0–XMM7, segment descriptor caches, and virtual-memory reads. Extended register and descriptor data are read with the GDB monitor command `info registers` (`qRcmd`); requested extended groups return `EXDI_E_NOTIMPL` if the stub does not provide parseable values.
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
 - Deliberately not implemented: single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step, breakpoint, or register-write commands in WinDbg.

@@ -286,6 +286,52 @@ int main() {
         CHECK(sc.readRegister(12, 32, v) && v == 0x11223344);
         CHECK(single.output.find(rsp::frame("pc")) != std::string::npos);
 
+        const std::string monitorText =
+            "cpu0.cr0 = 0x000000008001003b\r\n"
+            "cpu0.cr3 = 0x0000000000039000\n"
+            "cpu0.cr2 0x0000000006064160 101072224\n"
+            "cpu0.cr4 0x0000000000000699\n"
+            "cpu0.mxcsr = 0x1fa0\n"
+            "cpu0.xmm0 = 0x112233445566778899aabbccddeeff00\n"
+            "cpu1.cr0 = 0x1234\n";
+        auto consolePacket = [](const std::string& text) {
+            static const char digits[] = "0123456789abcdef";
+            std::string payload = "O";
+            for (unsigned char c : text) {
+                payload.push_back(digits[c >> 4]);
+                payload.push_back(digits[c & 0x0f]);
+            }
+            return rsp::frame(payload);
+        };
+        Fake monitor;
+        monitor.input = "+" + consolePacket(monitorText.substr(0, 24)) +
+            consolePacket(monitorText.substr(24)) + rsp::frame("OK");
+        rsp::Client monitorClient(monitor);
+        monitorClient.enableTrace();
+        std::string monitorOutput;
+        CHECK(monitorClient.monitorCommand("info registers", monitorOutput));
+        CHECK(monitorOutput == monitorText);
+        CHECK(monitor.output.find(rsp::frame("qRcmd,696e666f20726567697374657273")) != std::string::npos);
+        for (const auto& event : monitorClient.traceLog())
+            CHECK(event.find("8001003b") == std::string::npos);
+        rsp::MonitorRegisters monitorRegs;
+        CHECK(rsp::parseMonitorRegisters(monitorOutput, monitorRegs));
+        CHECK(monitorRegs.at("cr0") == "000000008001003b" &&
+              monitorRegs.at("cr3") == "0000000000039000" &&
+              monitorRegs.at("cr2") == "0000000006064160" &&
+              monitorRegs.at("cr4") == "0000000000000699" &&
+              monitorRegs.at("mxcsr") == "1fa0" &&
+              monitorRegs.at("xmm0") == "112233445566778899aabbccddeeff00");
+        CHECK(monitorRegs.find("cpu1.cr0") == monitorRegs.end());
+        uint32_t monitorValue = 0;
+        std::array<uint32_t, 4> xmm{};
+        const std::array<uint32_t, 4> expectedXmm = {0xddeeff00, 0x99aabbcc, 0x55667788, 0x11223344};
+        CHECK(rsp::parseMonitorDword(monitorRegs, "cr0", monitorValue) && monitorValue == 0x8001003b);
+        CHECK(rsp::parseMonitorDword(monitorRegs, "cr3", monitorValue) && monitorValue == 0x39000);
+        CHECK(rsp::parseMonitorDword(monitorRegs, "cr2", monitorValue) && monitorValue == 0x06064160);
+        CHECK(rsp::parseMonitorSse(monitorRegs, "xmm0", xmm) &&
+              xmm == expectedXmm);
+
         Fake retry;
         retry.input = "-+" + std::string("$xx#00") + rsp::frame("OK");
         rsp::Client rc(retry);

@@ -6,6 +6,8 @@
 #include <map>
 #include <deque>
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -75,6 +77,92 @@ inline bool little(const std::string& s, size_t pos, size_t bytes, uint64_t& val
     return true;
 }
 using Registers = std::map<std::string, uint64_t>;
+using MonitorRegisters = std::map<std::string, std::string>;
+
+inline bool parseMonitorRegisters(const std::string& text, MonitorRegisters& out) {
+    out.clear();
+    size_t lineStart = 0;
+    while (lineStart < text.size()) {
+        size_t lineEnd = text.find_first_of("\r\n", lineStart);
+        if (lineEnd == std::string::npos) lineEnd = text.size();
+        const std::string line = text.substr(lineStart, lineEnd - lineStart);
+        lineStart = lineEnd + 1;
+        if (lineStart < text.size() && text[lineEnd] == '\r' && text[lineStart] == '\n')
+            ++lineStart;
+
+        size_t nameStart = line.find_first_not_of(" \t");
+        if (nameStart == std::string::npos) continue;
+        const size_t equals = line.find('=');
+        size_t nameEnd = std::string::npos;
+        size_t valueStart = std::string::npos;
+        if (equals != std::string::npos) {
+            if (equals == 0) continue;
+            nameEnd = line.find_last_not_of(" \t", equals - 1);
+            valueStart = line.find_first_not_of(" \t", equals + 1);
+        } else {
+            const size_t separator = line.find_first_of(" \t", nameStart);
+            if (separator == std::string::npos) continue;
+            nameEnd = separator - 1;
+            valueStart = line.find_first_not_of(" \t", separator);
+        }
+        if (nameStart == std::string::npos || nameEnd == std::string::npos ||
+            nameEnd < nameStart) continue;
+        std::string name = line.substr(nameStart, nameEnd - nameStart + 1);
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const size_t dot = name.find('.');
+        if (dot != std::string::npos) {
+            if (name.compare(0, 3, "cpu") != 0) continue;
+            size_t cpuEnd = 3;
+            while (cpuEnd < dot && name[cpuEnd] >= '0' && name[cpuEnd] <= '9')
+                ++cpuEnd;
+            if (cpuEnd != dot || name.compare(0, dot, "cpu0") != 0) continue;
+            name.erase(0, dot + 1);
+        }
+
+        if (valueStart == std::string::npos || line.compare(valueStart, 2, "0x") != 0)
+            continue;
+        valueStart += 2;
+        size_t valueEnd = valueStart;
+        while (valueEnd < line.size() && nibble(line[valueEnd]) >= 0) ++valueEnd;
+        if (valueEnd == valueStart || valueEnd - valueStart > 32) continue;
+        out[name] = line.substr(valueStart, valueEnd - valueStart);
+    }
+    return !out.empty();
+}
+inline bool parseMonitorDword(const MonitorRegisters& registers, const std::string& name,
+                              uint32_t& value) {
+    auto it = registers.find(name);
+    if (it == registers.end() || it->second.empty() || it->second.size() > 16) return false;
+    uint64_t parsed = 0;
+    for (char c : it->second) {
+        int digit = nibble(c);
+        if (digit < 0) return false;
+        parsed = (parsed << 4) | static_cast<unsigned>(digit);
+    }
+    if (parsed > UINT32_MAX) return false;
+    value = static_cast<uint32_t>(parsed);
+    return true;
+}
+inline bool parseMonitorSse(const MonitorRegisters& registers, const std::string& name,
+                            std::array<uint32_t, 4>& words) {
+    auto it = registers.find(name);
+    if (it == registers.end() || it->second.empty() || it->second.size() > 32) return false;
+    words = {};
+    size_t end = it->second.size();
+    for (size_t word = 0; word < words.size() && end; ++word) {
+        size_t start = end > 8 ? end - 8 : 0;
+        uint32_t parsed = 0;
+        for (size_t i = start; i < end; ++i) {
+            int digit = nibble(it->second[i]);
+            if (digit < 0) return false;
+            parsed = (parsed << 4) | static_cast<unsigned>(digit);
+        }
+        words[word] = parsed;
+        end = start;
+    }
+    return true;
+}
 
 // A target description defines the order and width of registers in the RSP "g"
 // packet. Do not assume that VirtualBox uses GDB's conventional i386 ordering.
@@ -195,6 +283,8 @@ class Client {
     std::string stopNotification;
     std::deque<std::string> earlyReplies;
     bool tracing = false;
+    bool captureConsole = false;
+    std::string consoleOutput;
     std::vector<std::string> traceEvents;
 
     static std::string printable(const std::string& s) {
@@ -256,7 +346,10 @@ class Client {
             // VirtualBox r150532 appends a NUL byte to some ASCII replies (including
             // "g" and "m"). GDB tolerates this padding; textual decoders must too.
             while (!out.empty() && out.back() == '\0') out.pop_back();
-            record("RX packet: " + printable(out));
+            if (captureConsole && out.size() > 1 && out[0] == 'O')
+                record("RX monitor console output packet");
+            else
+                record("RX packet: " + printable(out));
             record("TX ACK +");
             return true;
         }
@@ -329,7 +422,15 @@ public:
                 if (response.size() > 1 && response[0] == 'O' && response != "OK") {
                     std::vector<uint8_t> console;
                     if (decodeHex(response.substr(1), console)) {
-                        record("Deferred console output packet");
+                        if (captureConsole) {
+                            if (consoleOutput.size() <= 1024 * 1024 - console.size())
+                                consoleOutput.append(console.begin(), console.end());
+                            else
+                                return fail("Monitor command output exceeded the limit");
+                            record("Captured monitor console output packet");
+                        } else {
+                            record("Deferred console output packet");
+                        }
                         if (!stream.receive(first)) return fail("No response after console output");
                         continue;
                     }
@@ -444,6 +545,33 @@ public:
         uint64_t decoded = 0;
         if (!little(reply, 0, bitsize / 8, decoded) || reply.size() != bitsize / 4) return false;
         value = decoded;
+        return true;
+    }
+    bool monitorCommand(const std::string& command, std::string& output) {
+        static const char digits[] = "0123456789abcdef";
+        std::string encoded;
+        encoded.reserve(command.size() * 2);
+        for (unsigned char c : command) {
+            encoded.push_back(digits[c >> 4]);
+            encoded.push_back(digits[c & 0x0f]);
+        }
+        std::string response;
+        consoleOutput.clear();
+        captureConsole = true;
+        bool received = false;
+        try {
+            received = request("qRcmd," + encoded, response);
+        } catch (...) {
+            captureConsole = false;
+            throw;
+        }
+        captureConsole = false;
+        output.swap(consoleOutput);
+        if (!received) return false;
+        if (response != "OK") {
+            error = "Monitor command failed: " + printable(response);
+            return false;
+        }
         return true;
     }
     bool write(uint64_t address, const uint8_t* bytes, size_t length, size_t* bytesWritten = nullptr) {

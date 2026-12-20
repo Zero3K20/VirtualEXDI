@@ -14,6 +14,26 @@ static volatile LONG objects=0,locks=0;
 #define GUARDED(...) try { __VA_ARGS__ } catch(const std::bad_alloc&) { return E_OUTOFMEMORY; } catch(...) { trace(L"Unhandled C++ exception",E_FAIL); return E_FAIL; }
 #define REG(field,name) do { uint64_t value=0; HRESULT x=vbox.reg(L##name,value); if(FAILED(x))return x; p->field=static_cast<DWORD>(value); } while(0)
 
+static bool monitorDword(const rsp::MonitorRegisters& registers,const char* name,DWORD& value){
+    uint32_t parsed=0;
+    if(!rsp::parseMonitorDword(registers,name,parsed))return false;
+    value=static_cast<DWORD>(parsed);return true;
+}
+static bool monitorSse(const rsp::MonitorRegisters& registers,const char* name,X86_SSE_REG& value){
+    std::array<uint32_t,4> words{};
+    if(!rsp::parseMonitorSse(registers,name,words))return false;
+    value={words[0],words[1],words[2],words[3]};return true;
+}
+static bool monitorDescriptor(const rsp::MonitorRegisters& registers,const char* name,X86_SEG_DESC_INFO& descriptor){
+    char field[32];
+    _snprintf_s(field,_countof(field),_TRUNCATE,"%s_base",name);
+    if(!monitorDword(registers,field,descriptor.Base))return false;
+    _snprintf_s(field,_countof(field),_TRUNCATE,"%s_lim",name);
+    if(!monitorDword(registers,field,descriptor.Limit))return false;
+    _snprintf_s(field,_countof(field),_TRUNCATE,"%s_attr",name);
+    return monitorDword(registers,field,descriptor.Flags);
+}
+
 static wchar_t* taskString(const wchar_t* s) {
     const size_t bytes=(wcslen(s)+1)*sizeof(wchar_t);
     auto p=static_cast<wchar_t*>(CoTaskMemAlloc(bytes));
@@ -24,7 +44,7 @@ static HRESULT exdiReadFailure(HRESULT hr) {
     return FAILED(hr) ? EXDI_E_ACCESSVIOLATION : hr;
 }
 
-class Server final : public IeXdiServer, public IeXdiX86Context {
+class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86ExContext {
     volatile LONG refs=1;
     GdbBackend vbox;
     ComRef<IeXdiClientNotifyRunChg> runListener;
@@ -42,6 +62,7 @@ public:
         if(!out)return E_POINTER; *out=nullptr;
         if(iid==IID_IUnknown || iid==__uuidof(IeXdiServer)) *out=static_cast<IeXdiServer*>(this);
         else if(iid==__uuidof(IeXdiX86Context) && !x64) *out=static_cast<IeXdiX86Context*>(this);
+        else if(iid==__uuidof(IeXdiX86ExContext) && !x64) *out=static_cast<IeXdiX86ExContext*>(this);
         HRESULT hr=*out?S_OK:E_NOINTERFACE;
         wchar_t g[64]={},msg[128]={}; StringFromGUID2(iid,g,_countof(g)); _snwprintf_s(msg,_countof(msg),_TRUNCATE,L"Legacy QueryInterface %s",g); trace(msg,hr);
         if(*out)AddRef(); return hr;
@@ -304,6 +325,80 @@ public:
         trace(context);trace(L"IeXdiX86Context::GetContext completed");return S_OK;
     )}
     API SetContext(CONTEXT_X86) override {return EXDI_E_NOTIMPL;}
+    API GetContext(PCONTEXT_X86_EX p) override {GUARDED(
+        trace(L"IeXdiX86ExContext::GetContext entered");
+        if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
+        const BOOL wantSegments=p->RegGroupSelection.fSegmentRegs;
+        const BOOL wantControl=p->RegGroupSelection.fControlRegs;
+        const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
+        const BOOL wantDebug=p->RegGroupSelection.fDebugRegs;
+        const BOOL wantDescriptors=p->RegGroupSelection.fSegmentDescriptors;
+        const BOOL wantSse=p->RegGroupSelection.fSSERegisters;
+        const BOOL wantSystem=p->RegGroupSelection.fSystemRegisters;
+        ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),
+                   sizeof(*p)-sizeof(p->RegGroupSelection));
+
+        CONTEXT_X86 legacy{};
+        legacy.RegGroupSelection.fSegmentRegs=wantSegments||wantDescriptors;
+        legacy.RegGroupSelection.fControlRegs=wantControl;
+        legacy.RegGroupSelection.fIntegerRegs=wantInteger;
+        HRESULT hr=GetContext(&legacy);if(FAILED(hr))return hr;
+        constexpr size_t legacyBytes=offsetof(CONTEXT_X86,Dr0)-offsetof(CONTEXT_X86,SegCs);
+        memcpy(reinterpret_cast<BYTE*>(p)+offsetof(CONTEXT_X86_EX,SegCs),
+               reinterpret_cast<const BYTE*>(&legacy)+offsetof(CONTEXT_X86,SegCs),legacyBytes);
+
+        rsp::MonitorRegisters registers;
+        if(wantDebug||wantDescriptors||wantSse||wantSystem){
+            hr=vbox.monitorRegisters(registers);
+            if(FAILED(hr))return EXDI_E_NOTIMPL;
+        }
+        if(wantDebug){
+            if(!monitorDword(registers,"dr0",p->Dr0)||!monitorDword(registers,"dr1",p->Dr1)||
+               !monitorDword(registers,"dr2",p->Dr2)||!monitorDword(registers,"dr3",p->Dr3)||
+               !monitorDword(registers,"dr6",p->Dr6)||!monitorDword(registers,"dr7",p->Dr7))
+                return EXDI_E_NOTIMPL;
+        }
+        if(wantDescriptors){
+            if(!monitorDescriptor(registers,"cs",p->DescriptorCs)||
+               !monitorDescriptor(registers,"ss",p->DescriptorSs)||
+               !monitorDescriptor(registers,"gs",p->DescriptorGs)||
+               !monitorDescriptor(registers,"fs",p->DescriptorFs)||
+               !monitorDescriptor(registers,"es",p->DescriptorEs)||
+               !monitorDescriptor(registers,"ds",p->DescriptorDs)||
+               !monitorDword(registers,"idtr_base",p->IdtBase)||
+               !monitorDword(registers,"idtr_lim",p->IdtLimit)||
+               !monitorDword(registers,"gdtr_base",p->GdtBase)||
+               !monitorDword(registers,"gdtr_lim",p->GdtLimit)||
+               !monitorDword(registers,"ldtr",p->Ldtr)||
+               !monitorDescriptor(registers,"ldtr",p->DescriptorLdtr)||
+               !monitorDword(registers,"tr",p->Tr)||
+               !monitorDescriptor(registers,"tr",p->DescriptorTr))
+                return EXDI_E_NOTIMPL;
+        }
+        if(wantSystem&&(!monitorDword(registers,"cr0",p->Cr0)||
+                       !monitorDword(registers,"cr2",p->Cr2)||
+                       !monitorDword(registers,"cr3",p->Cr3)||
+                       !monitorDword(registers,"cr4",p->Cr4)))
+            return EXDI_E_NOTIMPL;
+        if(wantSse){
+            if(!monitorDword(registers,"mxcsr",p->Mxcsr))return EXDI_E_NOTIMPL;
+            for(size_t i=0;i<X86_NUM_SSE_REGS;i++){
+                char name[8];_snprintf_s(name,_countof(name),_TRUNCATE,"xmm%u",static_cast<unsigned>(i));
+                if(!monitorSse(registers,name,p->Sse[i]))return EXDI_E_NOTIMPL;
+            }
+        }
+        p->RegGroupSelection.fSegmentRegs=wantSegments;
+        p->RegGroupSelection.fControlRegs=wantControl;
+        p->RegGroupSelection.fIntegerRegs=wantInteger;
+        p->RegGroupSelection.fFloatingPointRegs=FALSE;
+        p->RegGroupSelection.fDebugRegs=wantDebug;
+        p->RegGroupSelection.fSegmentDescriptors=wantDescriptors;
+        p->RegGroupSelection.fSSERegisters=wantSse;
+        p->RegGroupSelection.fSystemRegisters=wantSystem;
+        trace(L"IeXdiX86ExContext::GetContext completed");
+        return S_OK;
+    )}
+    API SetContext(CONTEXT_X86_EX) override {return EXDI_E_NOTIMPL;}
 };
 #undef REG
 
