@@ -30,6 +30,41 @@ inline bool wideToUtf8(const std::wstring& input,std::string& output){
     if(WideCharToMultiByte(CP_UTF8,0,input.c_str(),-1,buffer.data(),required,nullptr,nullptr)!=required)return false;
     output.assign(buffer.data(),static_cast<size_t>(required-1)); return true;
 }
+inline std::wstring quoteWindowsArgument(const std::wstring& argument){
+    std::wstring quoted(1,L'"');
+    size_t slashes=0;
+    for(wchar_t c:argument){
+        if(c==L'\\'){++slashes;continue;}
+        if(c==L'"'){
+            quoted.append(slashes*2+1,L'\\');
+            quoted.push_back(c);
+        }else{
+            quoted.append(slashes,L'\\');
+            quoted.push_back(c);
+        }
+        slashes=0;
+    }
+    quoted.append(slashes*2,L'\\');
+    quoted.push_back(L'"');
+    return quoted;
+}
+inline std::wstring vboxManagePath(){
+    auto configured=env(L"EXDIVBOX_VBOXMANAGE");
+    if(!configured.empty())return configured;
+    auto install=env(L"VBOX_MSI_INSTALL_PATH");
+    if(install.empty()){
+        DWORD n=GetEnvironmentVariableW(L"ProgramFiles",nullptr,0);
+        if(n){
+            std::vector<wchar_t> value(n);
+            DWORD copied=GetEnvironmentVariableW(L"ProgramFiles",value.data(),n);
+            if(copied&&copied<n)install.assign(value.data(),copied);
+        }
+        if(install.empty())return L"VBoxManage.exe";
+        install+=L"\\Oracle\\VirtualBox";
+    }
+    if(!install.empty()&&install.back()!=L'\\')install.push_back(L'\\');
+    return install+L"VBoxManage.exe";
+}
 inline void trace(const wchar_t* msg,HRESULT hr=S_OK) noexcept {
     wchar_t line[768];_snwprintf_s(line,_countof(line),_TRUNCATE,L"ExdiVBox [%lu] %s : 0x%08lX\r\n",GetCurrentProcessId(),msg,static_cast<unsigned long>(hr));OutputDebugStringW(line);
     try {auto path=env(L"EXDIVBOX_LOG");if(path.empty())return;HANDLE h=CreateFileW(path.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return;char utf8[3072];int n=WideCharToMultiByte(CP_UTF8,0,line,-1,utf8,sizeof(utf8),nullptr,nullptr);DWORD wrote;if(n>1)WriteFile(h,utf8,n-1,&wrote,nullptr);CloseHandle(h);}catch(...){}
@@ -54,6 +89,8 @@ class GdbBackend {
     rsp::PageCache cache;
     rsp::Registers regs;
     std::vector<rsp::RegisterInfo> targetRegisters;
+    rsp::MonitorRegisters cachedMonitorRegisters;
+    bool monitorRegistersAttempted=false;
     bool attached=false,attempted=false,x64=false,wire64=false,cacheEnabled=false;
     mutable std::mutex stateMutex;
     std::condition_variable stateChanged;
@@ -64,6 +101,101 @@ class GdbBackend {
     void traceRspLog(){
         for(const auto& event:client.takeTraceLog())
             traceAscii("RSP: "+event);
+    }
+    HRESULT loadMonitorRegistersLocked(){
+        if(monitorRegistersAttempted)
+            return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
+        monitorRegistersAttempted=true;
+        std::string output;
+        const bool monitorRead=client.monitorCommand("info registers",output);
+        if(monitorRead){
+            traceRspLog();
+            rsp::MonitorRegisters monitorRegisters;
+            if(rsp::parseMonitorRegisters(output,monitorRegisters))
+                cachedMonitorRegisters=std::move(monitorRegisters);
+            else
+                trace(L"VirtualBox info registers output contained no parseable values",E_NOTIMPL);
+        }else{
+            traceAscii("VirtualBox info registers monitor request failed: "+client.lastError(),E_NOTIMPL);
+            traceRspLog();
+        }
+        const auto vm=env(L"EXDIVBOX_VM");
+        if(vm.empty()){
+            if(!cachedMonitorRegisters.empty())return S_OK;
+            trace(L"Set EXDIVBOX_VM to enable VBoxManage register fallback",E_NOTIMPL);
+            return E_NOTIMPL;
+        }
+        const auto executable=vboxManagePath();
+        SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};
+        HANDLE readPipe=nullptr,writePipe=nullptr;
+        if(!CreatePipe(&readPipe,&writePipe,&security,65536)){
+            DWORD error=GetLastError();
+            return cachedMonitorRegisters.empty()?HRESULT_FROM_WIN32(error):S_OK;
+        }
+        if(!SetHandleInformation(readPipe,HANDLE_FLAG_INHERIT,0)){
+            DWORD error=GetLastError();CloseHandle(readPipe);CloseHandle(writePipe);
+            return cachedMonitorRegisters.empty()?HRESULT_FROM_WIN32(error):S_OK;
+        }
+        STARTUPINFOW startup{};startup.cb=sizeof(startup);
+        startup.dwFlags=STARTF_USESTDHANDLES;
+        startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
+        startup.hStdOutput=writePipe;
+        startup.hStdError=writePipe;
+        std::wstring command=quoteWindowsArgument(executable)+L" debugvm "+
+            quoteWindowsArgument(vm)+L" getregisters --cpu=0 all";
+        std::vector<wchar_t> commandLine(command.begin(),command.end());
+        commandLine.push_back(L'\0');
+        PROCESS_INFORMATION process{};
+        BOOL created=CreateProcessW(executable.c_str(),commandLine.data(),nullptr,nullptr,
+                                    TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process);
+        CloseHandle(writePipe);
+        if(!created){
+            DWORD error=GetLastError();CloseHandle(readPipe);
+            trace(L"VBoxManage register query could not be started",HRESULT_FROM_WIN32(error));
+            return cachedMonitorRegisters.empty()?HRESULT_FROM_WIN32(error):S_OK;
+        }
+        const ULONGLONG deadline=GetTickCount64()+10000;
+        std::string registerOutput;
+        bool timedOut=false,readFailed=false;
+        for(;;){
+            DWORD available=0;
+            if(!PeekNamedPipe(readPipe,nullptr,0,nullptr,&available,nullptr)){
+                if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
+                break;
+            }
+            if(available){
+                char buffer[4096];DWORD read=0;
+                DWORD amount=available<sizeof(buffer)?available:static_cast<DWORD>(sizeof(buffer));
+                if(!ReadFile(readPipe,buffer,amount,&read,nullptr)){
+                    if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
+                    break;
+                }
+                if(registerOutput.size()+read>1024*1024){readFailed=true;break;}
+                registerOutput.append(buffer,read);
+                continue;
+            }
+            DWORD state=WaitForSingleObject(process.hProcess,25);
+            if(state==WAIT_OBJECT_0)break;
+            if(state==WAIT_FAILED){readFailed=true;break;}
+            if(GetTickCount64()>=deadline){timedOut=true;break;}
+        }
+        if(timedOut||readFailed)TerminateProcess(process.hProcess,
+                                                  timedOut?ERROR_TIMEOUT:ERROR_READ_FAULT);
+        WaitForSingleObject(process.hProcess,INFINITE);
+        DWORD exitCode=1;GetExitCodeProcess(process.hProcess,&exitCode);
+        CloseHandle(process.hThread);CloseHandle(process.hProcess);CloseHandle(readPipe);
+        if(timedOut||readFailed||exitCode!=0){
+            trace(L"VBoxManage register query failed",timedOut?HRESULT_FROM_WIN32(ERROR_TIMEOUT):E_FAIL);
+            return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
+        }
+        rsp::MonitorRegisters debugvmRegisters;
+        if(!rsp::parseMonitorRegisters(registerOutput,debugvmRegisters)){
+            trace(L"VBoxManage returned no parseable CPU registers",E_NOTIMPL);
+            return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
+        }
+        cachedMonitorRegisters.insert(debugvmRegisters.begin(),debugvmRegisters.end());
+        trace(L"Extended registers loaded through VBoxManage debugvm");
+        return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
     }
 public:
     ~GdbBackend(){
@@ -140,6 +272,38 @@ public:
         }
         if(it==regs.end())return E_NOTIMPL;
         v=it->second;return S_OK;
+    }
+    HRESULT regGroup(const char* const* keys,size_t count,DWORD* values){
+        if(!keys||!count||!values)return E_INVALIDARG;
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        std::vector<uint32_t> fetched;
+        const bool available=rsp::readRegisterGroup(
+            keys,count,regs,cachedMonitorRegisters,monitorRegistersAttempted,
+            false,
+            [this](rsp::MonitorRegisters& monitor){
+                if(SUCCEEDED(loadMonitorRegistersLocked()))monitor=cachedMonitorRegisters;
+            },
+            [this](const char* key,uint64_t& value){
+                auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
+                    [key](const rsp::RegisterInfo& item){return item.name==key;});
+                return info!=targetRegisters.end()&&info->bitsize<=64&&
+                    client.readRegister(info->regnum,info->bitsize,value);
+            },fetched);
+        traceRspLog();
+        if(!available)return E_NOTIMPL;
+        for(size_t i=0;i<count;i++)values[i]=fetched[i];
+        return S_OK;
+    }
+    HRESULT monitorRegisters(rsp::MonitorRegisters& registers){
+        registers.clear();
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        HRESULT loaded=loadMonitorRegistersLocked();
+        if(SUCCEEDED(loaded))registers=cachedMonitorRegisters;
+        return loaded;
     }
     HRESULT write(uint64_t a,const uint8_t* data,DWORD n,DWORD* bytesWritten){
         if(bytesWritten)*bytesWritten=0;
@@ -246,6 +410,8 @@ public:
         if(running)return S_FALSE;
         cache.clear();
         regs.clear();
+        cachedMonitorRegisters.clear();
+        monitorRegistersAttempted=false;
         userStopRequested=false;
         if(!client.resume("c")){
             traceAscii(client.lastError());traceRspLog();

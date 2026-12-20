@@ -49,6 +49,23 @@ static bool probeRunControl(IeXdiServer* server){
     std::printf("Run-control notification probe: %s\n",ok?"PASS":"FAIL");
     return ok;
 }
+static bool probeExtendedContext(IeXdiServer* server){
+    IeXdiX86ExContext* context=nullptr;
+    HRESULT q=server->QueryInterface(__uuidof(IeXdiX86ExContext),reinterpret_cast<void**>(&context));
+    if(FAILED(q)||!context){std::printf("Extended-context QueryInterface failed: 0x%08lX\n",q);return false;}
+    CONTEXT_X86_EX state{};
+    state.RegGroupSelection.fSystemRegisters=TRUE;
+    state.RegGroupSelection.fSSERegisters=TRUE;
+    HRESULT hr=context->GetContext(&state);
+    std::printf("IeXdiX86ExContext::GetContext: 0x%08lX CR0=%08lX CR2=%08lX CR3=%08lX CR4=%08lX MXCSR=%08lX XMM0=%08lX%08lX%08lX%08lX\n",
+        hr,static_cast<unsigned long>(state.Cr0),static_cast<unsigned long>(state.Cr2),
+        static_cast<unsigned long>(state.Cr3),static_cast<unsigned long>(state.Cr4),
+        static_cast<unsigned long>(state.Mxcsr),static_cast<unsigned long>(state.Sse[0].Reg3),
+        static_cast<unsigned long>(state.Sse[0].Reg2),static_cast<unsigned long>(state.Sse[0].Reg1),
+        static_cast<unsigned long>(state.Sse[0].Reg0));
+    context->Release();
+    return SUCCEEDED(hr);
+}
 int wmain(int argc,wchar_t** argv){
     HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);if(FAILED(hr))return 1;
     HMODULE dll=LoadLibraryW(argc>1?argv[1]:L".\\ExdiVBox.dll");if(!dll){std::printf("LoadLibrary failed: %lu\n",GetLastError());CoUninitialize();return 2;}
@@ -57,6 +74,7 @@ int wmain(int argc,wchar_t** argv){
     hr=fn?fn(cls,IID_IClassFactory,reinterpret_cast<void**>(&f)):E_NOINTERFACE;std::printf("DllGetClassObject: 0x%08lX\n",hr);
     if(SUCCEEDED(hr)){hr=f->CreateInstance(nullptr,__uuidof(IeXdiServer),reinterpret_cast<void**>(&server));std::printf("CreateInstance(IeXdiServer): 0x%08lX\n",hr);}
     if(server){IUnknown* context=nullptr;HRESULT q=server->QueryInterface(__uuidof(IeXdiX86Context),reinterpret_cast<void**>(&context));std::printf("QueryInterface(IeXdiX86Context): 0x%08lX\n",q);if(context)context->Release();
+        IUnknown* extendedContext=nullptr;HRESULT eq=server->QueryInterface(__uuidof(IeXdiX86ExContext),reinterpret_cast<void**>(&extendedContext));std::printf("QueryInterface(IeXdiX86ExContext): 0x%08lX\n",eq);if(extendedContext)extendedContext->Release();
         GLOBAL_TARGET_INFO_STRUCT info{};HRESULT t=server->GetTargetInfo(&info);std::printf("GetTargetInfo: 0x%08lX\n",t);if(info.szTargetName)CoTaskMemFree(info.szTargetName);if(info.szProbeName)CoTaskMemFree(info.szProbeName);server->Release();}
     if(f)f->Release();FreeLibrary(dll);
     // Force CLSCTX_LOCAL_SERVER to exercise the DllSurrogate + proxy/stub path
@@ -65,9 +83,11 @@ int wmain(int argc,wchar_t** argv){
     std::printf("CoCreateInstance(CLSCTX_LOCAL_SERVER): 0x%08lX\n",activation);
     bool runControlOk=true;
     if(remote){IUnknown* context=nullptr;HRESULT q=remote->QueryInterface(__uuidof(IeXdiX86Context),reinterpret_cast<void**>(&context));std::printf("Surrogate QueryInterface(IeXdiX86Context): 0x%08lX\n",q);if(context)context->Release();
+        IUnknown* extendedContext=nullptr;HRESULT eq=remote->QueryInterface(__uuidof(IeXdiX86ExContext),reinterpret_cast<void**>(&extendedContext));std::printf("Surrogate QueryInterface(IeXdiX86ExContext): 0x%08lX\n",eq);if(extendedContext)extendedContext->Release();
         GLOBAL_TARGET_INFO_STRUCT remoteInfo{};HRESULT rt=remote->GetTargetInfo(&remoteInfo);std::printf("Surrogate GetTargetInfo: 0x%08lX\n",rt);if(remoteInfo.szTargetName)CoTaskMemFree(remoteInfo.szTargetName);if(remoteInfo.szProbeName)CoTaskMemFree(remoteInfo.szProbeName);
         RUN_STATUS_TYPE status=rsUnknown;HALT_REASON_TYPE reason=hrUnknown;ADDRESS_TYPE pc=0;DWORD exceptionCode=0;HRESULT rs=remote->GetRunStatus(&status,&reason,&pc,&exceptionCode);std::printf("Surrogate GetRunStatus: 0x%08lX, status=%lu, pc=%llX\n",rs,static_cast<unsigned long>(status),static_cast<unsigned long long>(pc));
         if(argc>2 && wcscmp(argv[2],L"--run-control")==0)runControlOk=probeRunControl(remote);
+        if(argc>2 && wcscmp(argv[2],L"--extended-context")==0)runControlOk=probeExtendedContext(remote)&&runControlOk;
         remote->Release();}
     CoUninitialize();return FAILED(hr)||FAILED(activation)||!runControlOk?3:0;
 }

@@ -42,6 +42,33 @@ typedef struct _CONTEXT_X86 {
     DWORD Dr0; DWORD Dr1; DWORD Dr2; DWORD Dr3; DWORD Dr6; DWORD Dr7;
 } CONTEXT_X86;
 
+typedef struct _X86_SEG_DESC_INFO {
+    DWORD Base; DWORD Limit; DWORD Flags;
+} X86_SEG_DESC_INFO;
+typedef struct _X86_SSE_REG {
+    DWORD Reg0; DWORD Reg1; DWORD Reg2; DWORD Reg3;
+} X86_SSE_REG;
+const DWORD X86_NUM_SSE_REGS = 8;
+typedef struct _CONTEXT_X86_EX {
+    struct {
+        BOOL fSegmentRegs; BOOL fControlRegs; BOOL fIntegerRegs; BOOL fFloatingPointRegs;
+        BOOL fDebugRegs; BOOL fSegmentDescriptors; BOOL fSSERegisters; BOOL fSystemRegisters;
+    } RegGroupSelection;
+    DWORD SegCs; DWORD SegSs; DWORD SegGs; DWORD SegFs; DWORD SegEs; DWORD SegDs;
+    DWORD EFlags; DWORD Ebp; DWORD Eip; DWORD Esp;
+    DWORD Eax; DWORD Ebx; DWORD Ecx; DWORD Edx; DWORD Esi; DWORD Edi;
+    DWORD ControlWord; DWORD StatusWord; DWORD TagWord; DWORD ErrorOffset; DWORD ErrorSelector; DWORD DataOffset; DWORD DataSelector;
+    BYTE RegisterArea[SIZE_OF_80387_REGISTERS_IN_BYTES]; DWORD Cr0NpxState;
+    DWORD Dr0; DWORD Dr1; DWORD Dr2; DWORD Dr3; DWORD Dr6; DWORD Dr7;
+    X86_SEG_DESC_INFO DescriptorCs; X86_SEG_DESC_INFO DescriptorSs; X86_SEG_DESC_INFO DescriptorGs;
+    X86_SEG_DESC_INFO DescriptorFs; X86_SEG_DESC_INFO DescriptorEs; X86_SEG_DESC_INFO DescriptorDs;
+    DWORD IdtBase; DWORD IdtLimit; DWORD GdtBase; DWORD GdtLimit;
+    DWORD Ldtr; X86_SEG_DESC_INFO DescriptorLdtr;
+    DWORD Tr; X86_SEG_DESC_INFO DescriptorTr;
+    DWORD Cr0; DWORD Cr2; DWORD Cr3; DWORD Cr4;
+    DWORD Mxcsr; X86_SSE_REG Sse[X86_NUM_SSE_REGS];
+} CONTEXT_X86_EX;
+
 interface IeXdiCodeBreakpoint;
 interface IeXdiDataBreakpoint;
 interface IeXdiEnumCodeBreakpoint;
@@ -90,6 +117,12 @@ interface IeXdiServer : IUnknown {
 interface IeXdiX86Context : IUnknown {
     HRESULT GetContext([in, out] CONTEXT_X86* pContext);
     HRESULT SetContext([in] CONTEXT_X86 Context);
+};
+
+[object, uuid(353BA159-FF30-4AF9-86AE-393809FEF440), pointer_default(ref)]
+interface IeXdiX86ExContext : IUnknown {
+    HRESULT GetContext([in, out] CONTEXT_X86_EX* pContext);
+    HRESULT SetContext([in] CONTEXT_X86_EX Context);
 };
 
 [object, uuid(47486F67-6461-6C65-5844-49434E525343), pointer_default(ref)]

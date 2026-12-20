@@ -6,6 +6,8 @@
 #include <map>
 #include <deque>
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -75,6 +77,156 @@ inline bool little(const std::string& s, size_t pos, size_t bytes, uint64_t& val
     return true;
 }
 using Registers = std::map<std::string, uint64_t>;
+using MonitorRegisters = std::map<std::string, std::string>;
+
+inline bool parseMonitorRegisters(const std::string& text, MonitorRegisters& out) {
+    out.clear();
+    size_t lineStart = 0;
+    while (lineStart < text.size()) {
+        size_t lineEnd = text.find_first_of("\r\n", lineStart);
+        if (lineEnd == std::string::npos) lineEnd = text.size();
+        const std::string line = text.substr(lineStart, lineEnd - lineStart);
+        lineStart = lineEnd + 1;
+        if (lineStart < text.size() && text[lineEnd] == '\r' && text[lineStart] == '\n')
+            ++lineStart;
+
+        size_t pos = 0;
+        while (pos < line.size()) {
+            pos = line.find_first_not_of(" \t", pos);
+            if (pos == std::string::npos) break;
+            const size_t nameStart = pos;
+            while (pos < line.size() &&
+                   (std::isalnum(static_cast<unsigned char>(line[pos])) ||
+                    line[pos] == '_' || line[pos] == '.')) ++pos;
+            if (pos == nameStart) {
+                ++pos;
+                continue;
+            }
+            const size_t nameEnd = pos;
+            pos = line.find_first_not_of(" \t", pos);
+            if (pos == std::string::npos) break;
+            if (line[pos] == '=') {
+                ++pos;
+                pos = line.find_first_not_of(" \t", pos);
+                if (pos == std::string::npos) break;
+            } else if (line.compare(pos, 2, "0x") != 0 &&
+                       line.compare(pos, 2, "0X") != 0) {
+                while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') ++pos;
+                continue;
+            }
+            if (line.compare(pos, 2, "0x") == 0 || line.compare(pos, 2, "0X") == 0)
+                pos += 2;
+            const size_t valueStart = pos;
+            while (pos < line.size() && nibble(line[pos]) >= 0) ++pos;
+            const size_t valueEnd = pos;
+            if (valueEnd > valueStart && valueEnd - valueStart <= 32 &&
+                (pos == line.size() || line[pos] == ' ' || line[pos] == '\t')) {
+                std::string name = line.substr(nameStart, nameEnd - nameStart);
+                std::transform(name.begin(), name.end(), name.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const size_t dot = name.find('.');
+                if (dot != std::string::npos) {
+                    size_t cpuEnd = 3;
+                    while (cpuEnd < dot && name[cpuEnd] >= '0' && name[cpuEnd] <= '9')
+                        ++cpuEnd;
+                    if (name.compare(0, 3, "cpu") != 0 || cpuEnd != dot ||
+                        name.compare(0, dot, "cpu0") != 0) continue;
+                    name.erase(0, dot + 1);
+                }
+                out[name] = line.substr(valueStart, valueEnd - valueStart);
+            }
+            if (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') {
+                while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') ++pos;
+            }
+        }
+    }
+    return !out.empty();
+}
+inline bool parseMonitorDword(const MonitorRegisters& registers, const std::string& name,
+                              uint32_t& value) {
+    auto it = registers.find(name);
+    if (it == registers.end() || it->second.empty() || it->second.size() > 16) return false;
+    uint64_t parsed = 0;
+    for (char c : it->second) {
+        int digit = nibble(c);
+        if (digit < 0) return false;
+        parsed = (parsed << 4) | static_cast<unsigned>(digit);
+    }
+    if (parsed > UINT32_MAX) return false;
+    value = static_cast<uint32_t>(parsed);
+    return true;
+}
+inline bool parseMonitorSse(const MonitorRegisters& registers, const std::string& name,
+                            std::array<uint32_t, 4>& words) {
+    auto it = registers.find(name);
+    if (it == registers.end() || it->second.empty() || it->second.size() > 32) return false;
+    words = {};
+    size_t end = it->second.size();
+    for (size_t word = 0; word < words.size() && end; ++word) {
+        size_t start = end > 8 ? end - 8 : 0;
+        uint32_t parsed = 0;
+        for (size_t i = start; i < end; ++i) {
+            int digit = nibble(it->second[i]);
+            if (digit < 0) return false;
+            parsed = (parsed << 4) | static_cast<unsigned>(digit);
+        }
+        words[word] = parsed;
+        end = start;
+    }
+    return true;
+}
+template <typename MonitorReader, typename RegisterReader>
+inline bool readRegisterGroup(const char* const* names, size_t count, Registers& registers,
+                              MonitorRegisters& monitorRegisters, bool& monitorAttempted,
+                              bool queryMonitor,
+                              MonitorReader&& monitorReader, RegisterReader&& registerReader,
+                              std::vector<uint32_t>& values) {
+    if (!names || !count) return false;
+    std::vector<uint64_t> fetched(count);
+    std::vector<bool> available(count, false);
+    bool needMonitor = false;
+    for (size_t i = 0; i < count; ++i) {
+        auto it = registers.find(names[i]);
+        if (it != registers.end()) {
+            fetched[i] = it->second;
+            available[i] = true;
+        } else {
+            uint32_t value = 0;
+            if (monitorAttempted && parseMonitorDword(monitorRegisters, names[i], value)) {
+                fetched[i] = value;
+                available[i] = true;
+            } else if (queryMonitor && !monitorAttempted) {
+                needMonitor = true;
+            }
+        }
+    }
+    if (needMonitor) {
+        monitorReader(monitorRegisters);
+        monitorAttempted = true;
+        for (size_t i = 0; i < count; ++i) {
+            if (available[i]) continue;
+            uint32_t value = 0;
+            if (parseMonitorDword(monitorRegisters, names[i], value)) {
+                fetched[i] = value;
+                available[i] = true;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (available[i]) continue;
+        uint64_t value = 0;
+        if (registerReader(names[i], value)) {
+            registers[names[i]] = value;
+            fetched[i] = value;
+            available[i] = true;
+        }
+    }
+    for (bool found : available)
+        if (!found) return false;
+    values.resize(count);
+    for (size_t i = 0; i < count; ++i) values[i] = static_cast<uint32_t>(fetched[i]);
+    return true;
+}
 
 // A target description defines the order and width of registers in the RSP "g"
 // packet. Do not assume that VirtualBox uses GDB's conventional i386 ordering.
@@ -195,6 +347,8 @@ class Client {
     std::string stopNotification;
     std::deque<std::string> earlyReplies;
     bool tracing = false;
+    bool captureConsole = false;
+    std::string consoleOutput;
     std::vector<std::string> traceEvents;
 
     static std::string printable(const std::string& s) {
@@ -256,7 +410,10 @@ class Client {
             // VirtualBox r150532 appends a NUL byte to some ASCII replies (including
             // "g" and "m"). GDB tolerates this padding; textual decoders must too.
             while (!out.empty() && out.back() == '\0') out.pop_back();
-            record("RX packet: " + printable(out));
+            if (captureConsole && out.size() > 1 && out[0] == 'O')
+                record("RX monitor console output packet");
+            else
+                record("RX packet: " + printable(out));
             record("TX ACK +");
             return true;
         }
@@ -329,7 +486,16 @@ public:
                 if (response.size() > 1 && response[0] == 'O' && response != "OK") {
                     std::vector<uint8_t> console;
                     if (decodeHex(response.substr(1), console)) {
-                        record("Deferred console output packet");
+                        if (captureConsole) {
+                            if (consoleOutput.size() <= 1024 * 1024 - console.size())
+                                consoleOutput.append(console.begin(), console.end());
+                            else
+                                return fail("Monitor command output exceeded the limit");
+                            record("Monitor console output: " +
+                                   printable(std::string(console.begin(), console.end())));
+                        } else {
+                            record("Deferred console output packet");
+                        }
                         if (!stream.receive(first)) return fail("No response after console output");
                         continue;
                     }
@@ -444,6 +610,33 @@ public:
         uint64_t decoded = 0;
         if (!little(reply, 0, bitsize / 8, decoded) || reply.size() != bitsize / 4) return false;
         value = decoded;
+        return true;
+    }
+    bool monitorCommand(const std::string& command, std::string& output) {
+        static const char digits[] = "0123456789abcdef";
+        std::string encoded;
+        encoded.reserve(command.size() * 2);
+        for (unsigned char c : command) {
+            encoded.push_back(digits[c >> 4]);
+            encoded.push_back(digits[c & 0x0f]);
+        }
+        std::string response;
+        consoleOutput.clear();
+        captureConsole = true;
+        bool received = false;
+        try {
+            received = request("qRcmd," + encoded, response);
+        } catch (...) {
+            captureConsole = false;
+            throw;
+        }
+        captureConsole = false;
+        output.swap(consoleOutput);
+        if (!received) return false;
+        if (response != "OK") {
+            error = "Monitor command failed: " + printable(response);
+            return false;
+        }
         return true;
     }
     bool write(uint64_t address, const uint8_t* bytes, size_t length, size_t* bytesWritten = nullptr) {
