@@ -351,53 +351,71 @@ public:
                reinterpret_cast<const BYTE*>(&legacy)+offsetof(CONTEXT_X86,SegCs),legacyBytes);
 
         rsp::MonitorRegisters registers;
+        bool haveDebug=false,haveDescriptors=false,haveSse=false,haveSystem=false;
         if(wantDebug||wantDescriptors||wantSse||wantSystem){
             hr=vbox.monitorRegisters(registers);
-            if(FAILED(hr))return EXDI_E_NOTIMPL;
+            if(FAILED(hr))
+                trace(L"Extended context monitor registers unavailable; optional groups omitted",hr);
         }
-        if(wantDebug){
-            if(!monitorDword(registers,"dr0",p->Dr0)||!monitorDword(registers,"dr1",p->Dr1)||
-               !monitorDword(registers,"dr2",p->Dr2)||!monitorDword(registers,"dr3",p->Dr3)||
-               !monitorDword(registers,"dr6",p->Dr6)||!monitorDword(registers,"dr7",p->Dr7))
-                return EXDI_E_NOTIMPL;
+        if(wantDebug&&SUCCEEDED(hr)){
+            DWORD dr0=0,dr1=0,dr2=0,dr3=0,dr6=0,dr7=0;
+            haveDebug=monitorDword(registers,"dr0",dr0)&&monitorDword(registers,"dr1",dr1)&&
+                monitorDword(registers,"dr2",dr2)&&monitorDword(registers,"dr3",dr3)&&
+                monitorDword(registers,"dr6",dr6)&&monitorDword(registers,"dr7",dr7);
+            if(haveDebug){p->Dr0=dr0;p->Dr1=dr1;p->Dr2=dr2;p->Dr3=dr3;p->Dr6=dr6;p->Dr7=dr7;}
         }
-        if(wantDescriptors){
-            if(!monitorDescriptor(registers,"cs",p->DescriptorCs)||
-               !monitorDescriptor(registers,"ss",p->DescriptorSs)||
-               !monitorDescriptor(registers,"gs",p->DescriptorGs)||
-               !monitorDescriptor(registers,"fs",p->DescriptorFs)||
-               !monitorDescriptor(registers,"es",p->DescriptorEs)||
-               !monitorDescriptor(registers,"ds",p->DescriptorDs)||
-               !monitorDword(registers,"idtr_base",p->IdtBase)||
-               !monitorDword(registers,"idtr_lim",p->IdtLimit)||
-               !monitorDword(registers,"gdtr_base",p->GdtBase)||
-               !monitorDword(registers,"gdtr_lim",p->GdtLimit)||
-               !monitorDword(registers,"ldtr",p->Ldtr)||
-               !monitorDescriptor(registers,"ldtr",p->DescriptorLdtr)||
-               !monitorDword(registers,"tr",p->Tr)||
-               !monitorDescriptor(registers,"tr",p->DescriptorTr))
-                return EXDI_E_NOTIMPL;
+        if(wantDescriptors&&SUCCEEDED(hr)){
+            X86_SEG_DESC_INFO cs{},ss{},gs{},fs{},es{},ds{},ldtrDesc{},trDesc{};
+            DWORD idtBase=0,idtLimit=0,gdtBase=0,gdtLimit=0,ldtr=0,tr=0;
+            haveDescriptors=monitorDescriptor(registers,"cs",cs)&&
+                monitorDescriptor(registers,"ss",ss)&&monitorDescriptor(registers,"gs",gs)&&
+                monitorDescriptor(registers,"fs",fs)&&monitorDescriptor(registers,"es",es)&&
+                monitorDescriptor(registers,"ds",ds)&&
+                monitorDword(registers,"idtr_base",idtBase)&&
+                monitorDword(registers,"idtr_lim",idtLimit)&&
+                monitorDword(registers,"gdtr_base",gdtBase)&&
+                monitorDword(registers,"gdtr_lim",gdtLimit)&&
+                monitorDword(registers,"ldtr",ldtr)&&monitorDescriptor(registers,"ldtr",ldtrDesc)&&
+                monitorDword(registers,"tr",tr)&&monitorDescriptor(registers,"tr",trDesc);
+            if(haveDescriptors){
+                p->DescriptorCs=cs;p->DescriptorSs=ss;p->DescriptorGs=gs;
+                p->DescriptorFs=fs;p->DescriptorEs=es;p->DescriptorDs=ds;
+                p->IdtBase=idtBase;p->IdtLimit=idtLimit;p->GdtBase=gdtBase;p->GdtLimit=gdtLimit;
+                p->Ldtr=ldtr;p->DescriptorLdtr=ldtrDesc;p->Tr=tr;p->DescriptorTr=trDesc;
+            }
         }
-        if(wantSystem&&(!monitorDword(registers,"cr0",p->Cr0)||
-                       !monitorDword(registers,"cr2",p->Cr2)||
-                       !monitorDword(registers,"cr3",p->Cr3)||
-                       !monitorDword(registers,"cr4",p->Cr4)))
-            return EXDI_E_NOTIMPL;
-        if(wantSse){
-            if(!monitorDword(registers,"mxcsr",p->Mxcsr))return EXDI_E_NOTIMPL;
+        if(wantSystem&&SUCCEEDED(hr)){
+            DWORD cr0=0,cr2=0,cr3=0,cr4=0;
+            haveSystem=monitorDword(registers,"cr0",cr0)&&monitorDword(registers,"cr2",cr2)&&
+                monitorDword(registers,"cr3",cr3)&&monitorDword(registers,"cr4",cr4);
+            if(haveSystem){p->Cr0=cr0;p->Cr2=cr2;p->Cr3=cr3;p->Cr4=cr4;}
+        }
+        if(wantSse&&SUCCEEDED(hr)){
+            DWORD mxcsr=0;
+            X86_SSE_REG sse[X86_NUM_SSE_REGS]{};
+            haveSse=monitorDword(registers,"mxcsr",mxcsr);
             for(size_t i=0;i<X86_NUM_SSE_REGS;i++){
                 char name[8];_snprintf_s(name,_countof(name),_TRUNCATE,"xmm%u",static_cast<unsigned>(i));
-                if(!monitorSse(registers,name,p->Sse[i]))return EXDI_E_NOTIMPL;
+                if(!monitorSse(registers,name,sse[i]))haveSse=false;
+            }
+            if(haveSse){
+                p->Mxcsr=mxcsr;
+                memcpy(p->Sse,sse,sizeof(sse));
             }
         }
         p->RegGroupSelection.fSegmentRegs=wantSegments;
         p->RegGroupSelection.fControlRegs=wantControl;
         p->RegGroupSelection.fIntegerRegs=wantInteger;
         p->RegGroupSelection.fFloatingPointRegs=FALSE;
-        p->RegGroupSelection.fDebugRegs=wantDebug;
-        p->RegGroupSelection.fSegmentDescriptors=wantDescriptors;
-        p->RegGroupSelection.fSSERegisters=wantSse;
-        p->RegGroupSelection.fSystemRegisters=wantSystem;
+        p->RegGroupSelection.fDebugRegs=haveDebug;
+        p->RegGroupSelection.fSegmentDescriptors=haveDescriptors;
+        p->RegGroupSelection.fSSERegisters=haveSse;
+        p->RegGroupSelection.fSystemRegisters=haveSystem;
+        wchar_t groups[160];
+        _snwprintf_s(groups,_countof(groups),_TRUNCATE,
+            L"Extended context groups: debug=%d descriptors=%d SSE=%d system=%d",
+            haveDebug,haveDescriptors,haveSse,haveSystem);
+        trace(groups);
         trace(L"IeXdiX86ExContext::GetContext completed");
         return S_OK;
     )}
