@@ -327,7 +327,30 @@ public:
             static_cast<unsigned long>(p->SegEs),static_cast<unsigned long>(p->SegDs));
         trace(context);trace(L"IeXdiX86Context::GetContext completed");return S_OK;
     )}
-    API SetContext(CONTEXT_X86) override {return EXDI_E_NOTIMPL;}
+    API SetContext(CONTEXT_X86 context) override {GUARDED(
+        if(x64)return EXDI_E_NOTIMPL;
+        if(context.RegGroupSelection.fFloatingPointRegs||
+           context.RegGroupSelection.fDebugRegs)return EXDI_E_NOTIMPL;
+        const char* keys[16];DWORD values[16];size_t count=0;
+        auto add=[&](const char* key,DWORD value){keys[count]=key;values[count++]=value;};
+        if(context.RegGroupSelection.fControlRegs){
+            add("eip",context.Eip);add("ebp",context.Ebp);add("esp",context.Esp);
+            add("eflags",context.EFlags);add("cs",context.SegCs);add("ss",context.SegSs);
+        }
+        if(context.RegGroupSelection.fSegmentRegs){
+            if(!context.RegGroupSelection.fControlRegs){
+                add("cs",context.SegCs);add("ss",context.SegSs);
+            }
+            add("gs",context.SegGs);add("fs",context.SegFs);
+            add("es",context.SegEs);add("ds",context.SegDs);
+        }
+        if(context.RegGroupSelection.fIntegerRegs){
+            add("eax",context.Eax);add("ebx",context.Ebx);add("ecx",context.Ecx);
+            add("edx",context.Edx);add("esi",context.Esi);add("edi",context.Edi);
+        }
+        HRESULT hr=vbox.writeRegisterGroup(keys,values,count);
+        trace(L"IeXdiX86Context::SetContext",hr);return hr;
+    )}
     API GetContext(PCONTEXT_X86_EX p) override {GUARDED(
         trace(L"IeXdiX86ExContext::GetContext entered");
         if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
@@ -419,7 +442,25 @@ public:
         trace(L"IeXdiX86ExContext::GetContext completed");
         return S_OK;
     )}
-    API SetContext(CONTEXT_X86_EX) override {return EXDI_E_NOTIMPL;}
+    API SetContext(CONTEXT_X86_EX context) override {GUARDED(
+        if(x64)return EXDI_E_NOTIMPL;
+        if(context.RegGroupSelection.fFloatingPointRegs||
+           context.RegGroupSelection.fDebugRegs||
+           context.RegGroupSelection.fSegmentDescriptors||
+           context.RegGroupSelection.fSSERegisters||
+           context.RegGroupSelection.fSystemRegisters)return EXDI_E_NOTIMPL;
+        CONTEXT_X86 legacy{};
+        legacy.RegGroupSelection.fSegmentRegs=context.RegGroupSelection.fSegmentRegs;
+        legacy.RegGroupSelection.fControlRegs=context.RegGroupSelection.fControlRegs;
+        legacy.RegGroupSelection.fIntegerRegs=context.RegGroupSelection.fIntegerRegs;
+        legacy.RegGroupSelection.fFloatingPointRegs=context.RegGroupSelection.fFloatingPointRegs;
+        legacy.RegGroupSelection.fDebugRegs=context.RegGroupSelection.fDebugRegs;
+        memcpy(reinterpret_cast<BYTE*>(&legacy)+offsetof(CONTEXT_X86,SegCs),
+               reinterpret_cast<const BYTE*>(&context)+offsetof(CONTEXT_X86_EX,SegCs),
+               sizeof(CONTEXT_X86)-offsetof(CONTEXT_X86,SegCs));
+        HRESULT hr=SetContext(legacy);
+        trace(L"IeXdiX86ExContext::SetContext",hr);return hr;
+    )}
 };
 
 class Factory final : public IClassFactory {

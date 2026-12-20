@@ -296,6 +296,40 @@ public:
         for(size_t i=0;i<count;i++)values[i]=fetched[i];
         return S_OK;
     }
+    HRESULT writeRegisterGroup(const char* const* keys,const DWORD* values,size_t count){
+        if(!count)return S_OK;
+        if(!keys||!values)return E_INVALIDARG;
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+
+        std::vector<const rsp::RegisterInfo*> selected;
+        selected.reserve(count);
+        for(size_t i=0;i<count;i++){
+            if(!keys[i])return E_INVALIDARG;
+            auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
+                [key=keys[i]](const rsp::RegisterInfo& item){return item.name==key;});
+            if(info==targetRegisters.end()||info->bitsize!=32)return EXDI_E_NOTIMPL;
+            selected.push_back(&*info);
+        }
+
+        regs.clear();
+        cachedMonitorRegisters.clear();
+        monitorRegistersAttempted=false;
+        cache.clear();
+        for(size_t i=0;i<count;i++){
+            if(!client.writeRegister(selected[i]->regnum,selected[i]->bitsize,values[i])){
+                traceAscii("RSP register write failed: "+client.lastError(),
+                           HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
+                traceRspLog();
+                return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+            }
+            regs[selected[i]->name]=values[i];
+            if(selected[i]->name=="eip")lastPc=values[i];
+        }
+        traceRspLog();
+        return S_OK;
+    }
     HRESULT monitorRegisters(rsp::MonitorRegisters& registers){
         registers.clear();
         HRESULT hr=ensure();if(FAILED(hr))return hr;

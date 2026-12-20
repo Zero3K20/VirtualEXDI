@@ -211,6 +211,24 @@ int main() {
         CHECK(!partialWriteClient.write(0x4000, writeBytes.data(), writeBytes.size(), &bytesWritten));
         CHECK(bytesWritten == 16);
 
+        Fake registerWrite;
+        registerWrite.input = "+" + rsp::frame("PacketSize=4000") +
+            "+" + rsp::frame("T05thread:1;") + "+" + rsp::frame("OK");
+        rsp::Client registerWriteClient(registerWrite);
+        CHECK(registerWriteClient.initialize(features, stop));
+        CHECK(registerWriteClient.writeRegister(8, 32, 0x12345678));
+        CHECK(registerWrite.output.find(rsp::frame("P8=78563412")) != std::string::npos);
+
+        Fake rejectedRegisterWrite;
+        rejectedRegisterWrite.input = "+" + rsp::frame("PacketSize=4000") +
+            "+" + rsp::frame("T05thread:1;") + "+" + rsp::frame("E0e");
+        rsp::Client rejectedRegisterWriteClient(rejectedRegisterWrite);
+        CHECK(rejectedRegisterWriteClient.initialize(features, stop));
+        CHECK(!rejectedRegisterWriteClient.writeRegister(8, 32, 0x12345678));
+        CHECK(rejectedRegisterWriteClient.lastError().find("RSP register write rejected") !=
+              std::string::npos);
+        CHECK(!registerWriteClient.writeRegister(8, 7, 0));
+
         // VirtualBox can send the initial stop packet before ACKing qSupported.
         Fake early;
         early.input = rsp::frame("T05thread:01;") + "+" +
@@ -514,7 +532,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register reads/writes, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
