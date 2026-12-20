@@ -163,6 +163,57 @@ inline bool parseMonitorSse(const MonitorRegisters& registers, const std::string
     }
     return true;
 }
+template <typename MonitorReader, typename RegisterReader>
+inline bool readRegisterGroup(const char* const* names, size_t count, Registers& registers,
+                              MonitorRegisters& monitorRegisters, bool& monitorAttempted,
+                              MonitorReader&& monitorReader, RegisterReader&& registerReader,
+                              std::vector<uint32_t>& values) {
+    if (!names || !count) return false;
+    std::vector<uint64_t> fetched(count);
+    std::vector<bool> available(count, false);
+    bool needMonitor = false;
+    for (size_t i = 0; i < count; ++i) {
+        auto it = registers.find(names[i]);
+        if (it != registers.end()) {
+            fetched[i] = it->second;
+            available[i] = true;
+        } else {
+            uint32_t value = 0;
+            if (monitorAttempted && parseMonitorDword(monitorRegisters, names[i], value)) {
+                fetched[i] = value;
+                available[i] = true;
+            } else if (!monitorAttempted) {
+                needMonitor = true;
+            }
+        }
+    }
+    if (needMonitor) {
+        monitorReader(monitorRegisters);
+        monitorAttempted = true;
+        for (size_t i = 0; i < count; ++i) {
+            if (available[i]) continue;
+            uint32_t value = 0;
+            if (parseMonitorDword(monitorRegisters, names[i], value)) {
+                fetched[i] = value;
+                available[i] = true;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (available[i]) continue;
+        uint64_t value = 0;
+        if (registerReader(names[i], value)) {
+            registers[names[i]] = value;
+            fetched[i] = value;
+            available[i] = true;
+        }
+    }
+    for (bool found : available)
+        if (!found) return false;
+    values.resize(count);
+    for (size_t i = 0; i < count; ++i) values[i] = static_cast<uint32_t>(fetched[i]);
+    return true;
+}
 
 // A target description defines the order and width of registers in the RSP "g"
 // packet. Do not assume that VirtualBox uses GDB's conventional i386 ordering.

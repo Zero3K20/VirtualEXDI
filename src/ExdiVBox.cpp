@@ -12,7 +12,6 @@ static HMODULE module=nullptr;
 static volatile LONG objects=0,locks=0;
 #define API HRESULT STDMETHODCALLTYPE
 #define GUARDED(...) try { __VA_ARGS__ } catch(const std::bad_alloc&) { return E_OUTOFMEMORY; } catch(...) { trace(L"Unhandled C++ exception",E_FAIL); return E_FAIL; }
-#define REG(field,name) do { uint64_t value=0; HRESULT x=vbox.reg(L##name,value); if(FAILED(x))return x; p->field=static_cast<DWORD>(value); } while(0)
 
 static bool monitorDword(const rsp::MonitorRegisters& registers,const char* name,DWORD& value){
     uint32_t parsed=0;
@@ -307,11 +306,15 @@ public:
         const BOOL wantControl=p->RegGroupSelection.fControlRegs;
         const BOOL wantInteger=p->RegGroupSelection.fIntegerRegs;
         ZeroMemory(reinterpret_cast<BYTE*>(p)+sizeof(p->RegGroupSelection),sizeof(*p)-sizeof(p->RegGroupSelection));
-        HRESULT hr=ready();if(FAILED(hr))return hr;
-        if(wantControl){REG(Eip,"eip");REG(Ebp,"ebp");REG(Esp,"esp");REG(EFlags,"eflags");}
-        if(wantSegments||wantControl){REG(SegCs,"cs");REG(SegSs,"ss");}
-        if(wantSegments){REG(SegGs,"gs");REG(SegFs,"fs");REG(SegEs,"es");REG(SegDs,"ds");}
-        if(wantInteger){REG(Eax,"eax");REG(Ebx,"ebx");REG(Ecx,"ecx");REG(Edx,"edx");REG(Esi,"esi");REG(Edi,"edi");}
+        const char* keys[16];DWORD* fields[16];size_t count=0;
+        auto add=[&](DWORD& field,const char* key){keys[count]=key;fields[count++]=&field;};
+        if(wantControl){add(p->Eip,"eip");add(p->Ebp,"ebp");add(p->Esp,"esp");add(p->EFlags,"eflags");}
+        if(wantSegments||wantControl){add(p->SegCs,"cs");add(p->SegSs,"ss");}
+        if(wantSegments){add(p->SegGs,"gs");add(p->SegFs,"fs");add(p->SegEs,"es");add(p->SegDs,"ds");}
+        if(wantInteger){add(p->Eax,"eax");add(p->Ebx,"ebx");add(p->Ecx,"ecx");add(p->Edx,"edx");add(p->Esi,"esi");add(p->Edi,"edi");}
+        DWORD values[16]={};
+        HRESULT hr=count?vbox.regGroup(keys,count,values):ready();if(FAILED(hr))return hr;
+        for(size_t i=0;i<count;i++)*fields[i]=values[i];
         p->RegGroupSelection.fSegmentRegs=wantSegments;p->RegGroupSelection.fControlRegs=wantControl;p->RegGroupSelection.fIntegerRegs=wantInteger;
         p->RegGroupSelection.fFloatingPointRegs=FALSE;p->RegGroupSelection.fDebugRegs=FALSE;
         wchar_t context[256];
@@ -400,7 +403,6 @@ public:
     )}
     API SetContext(CONTEXT_X86_EX) override {return EXDI_E_NOTIMPL;}
 };
-#undef REG
 
 class Factory final : public IClassFactory {
     volatile LONG refs=1;

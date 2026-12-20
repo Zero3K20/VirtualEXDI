@@ -332,6 +332,56 @@ int main() {
         CHECK(rsp::parseMonitorSse(monitorRegs, "xmm0", xmm) &&
               xmm == expectedXmm);
 
+        rsp::Registers contextRegs{{"eip", 0x80a76552}};
+        rsp::MonitorRegisters contextMonitor;
+        bool contextMonitorAttempted = false;
+        unsigned monitorReads = 0, registerReads = 0;
+        const char* segmentNames[] = {"eip", "ds", "es", "fs", "gs"};
+        auto readSegments = [&] {
+            std::vector<uint32_t> values;
+            bool okay = rsp::readRegisterGroup(
+                segmentNames, 5, contextRegs, contextMonitor, contextMonitorAttempted,
+                [&](rsp::MonitorRegisters& result) {
+                    ++monitorReads;
+                    result = {{"ds", "10"}, {"es", "10"}, {"fs", "30"}, {"gs", "0"}};
+                },
+                [&](const char*, uint64_t&) {
+                    ++registerReads;
+                    return false;
+                }, values);
+            CHECK(okay && values.size() == 5 && values[0] == 0x80a76552 &&
+                  values[1] == 0x10 && values[2] == 0x10 &&
+                  values[3] == 0x30 && values[4] == 0);
+        };
+        readSegments();
+        readSegments();
+        CHECK(monitorReads == 1 && registerReads == 0);
+
+        rsp::Registers fallbackRegs;
+        rsp::MonitorRegisters partialMonitor;
+        bool fallbackMonitorAttempted = false;
+        unsigned fallbackMonitorReads = 0, fallbackRegisterReads = 0;
+        const char* fallbackNames[] = {"ds", "fs"};
+        auto readFallbackSegments = [&] {
+            std::vector<uint32_t> values;
+            bool okay = rsp::readRegisterGroup(
+                fallbackNames, 2, fallbackRegs, partialMonitor, fallbackMonitorAttempted,
+                [&](rsp::MonitorRegisters& result) {
+                    ++fallbackMonitorReads;
+                    result = {{"ds", "10"}};
+                },
+                [&](const char* name, uint64_t& value) {
+                    ++fallbackRegisterReads;
+                    if (std::string(name) != "fs") return false;
+                    value = 0x30;
+                    return true;
+                }, values);
+            CHECK(okay && values.size() == 2 && values[0] == 0x10 && values[1] == 0x30);
+        };
+        readFallbackSegments();
+        readFallbackSegments();
+        CHECK(fallbackMonitorReads == 1 && fallbackRegisterReads == 1);
+
         Fake retry;
         retry.input = "-+" + std::string("$xx#00") + rsp::frame("OK");
         rsp::Client rc(retry);

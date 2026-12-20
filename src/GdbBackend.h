@@ -54,6 +54,8 @@ class GdbBackend {
     rsp::PageCache cache;
     rsp::Registers regs;
     std::vector<rsp::RegisterInfo> targetRegisters;
+    rsp::MonitorRegisters cachedMonitorRegisters;
+    bool monitorRegistersAttempted=false;
     bool attached=false,attempted=false,x64=false,wire64=false,cacheEnabled=false;
     mutable std::mutex stateMutex;
     std::condition_variable stateChanged;
@@ -64,6 +66,23 @@ class GdbBackend {
     void traceRspLog(){
         for(const auto& event:client.takeTraceLog())
             traceAscii("RSP: "+event);
+    }
+    HRESULT loadMonitorRegistersLocked(){
+        if(monitorRegistersAttempted)
+            return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
+        monitorRegistersAttempted=true;
+        std::string output;
+        if(!client.monitorCommand("info registers",output)){
+            traceAscii("VirtualBox info registers monitor request failed: "+client.lastError(),E_NOTIMPL);
+            traceRspLog();
+            return E_NOTIMPL;
+        }
+        traceRspLog();
+        if(!rsp::parseMonitorRegisters(output,cachedMonitorRegisters)){
+            trace(L"VirtualBox info registers output contained no parseable values",E_NOTIMPL);
+            return E_NOTIMPL;
+        }
+        return S_OK;
     }
 public:
     ~GdbBackend(){
@@ -141,23 +160,36 @@ public:
         if(it==regs.end())return E_NOTIMPL;
         v=it->second;return S_OK;
     }
+    HRESULT regGroup(const char* const* keys,size_t count,DWORD* values){
+        if(!keys||!count||!values)return E_INVALIDARG;
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        std::vector<uint32_t> fetched;
+        const bool available=rsp::readRegisterGroup(
+            keys,count,regs,cachedMonitorRegisters,monitorRegistersAttempted,
+            [this](rsp::MonitorRegisters& monitor){
+                if(SUCCEEDED(loadMonitorRegistersLocked()))monitor=cachedMonitorRegisters;
+            },
+            [this](const char* key,uint64_t& value){
+                auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
+                    [key](const rsp::RegisterInfo& item){return item.name==key;});
+                return info!=targetRegisters.end()&&info->bitsize<=64&&
+                    client.readRegister(info->regnum,info->bitsize,value);
+            },fetched);
+        traceRspLog();
+        if(!available)return E_NOTIMPL;
+        for(size_t i=0;i<count;i++)values[i]=fetched[i];
+        return S_OK;
+    }
     HRESULT monitorRegisters(rsp::MonitorRegisters& registers){
         registers.clear();
         HRESULT hr=ensure();if(FAILED(hr))return hr;
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
-        std::string output;
-        if(!client.monitorCommand("info registers",output)){
-            traceAscii("VirtualBox info registers monitor request failed: "+client.lastError(),E_NOTIMPL);
-            traceRspLog();
-            return E_NOTIMPL;
-        }
-        traceRspLog();
-        if(!rsp::parseMonitorRegisters(output,registers)){
-            trace(L"VirtualBox info registers output contained no parseable values",E_NOTIMPL);
-            return E_NOTIMPL;
-        }
-        return S_OK;
+        HRESULT loaded=loadMonitorRegistersLocked();
+        if(SUCCEEDED(loaded))registers=cachedMonitorRegisters;
+        return loaded;
     }
     HRESULT write(uint64_t a,const uint8_t* data,DWORD n,DWORD* bytesWritten){
         if(bytesWritten)*bytesWritten=0;
@@ -264,6 +296,8 @@ public:
         if(running)return S_FALSE;
         cache.clear();
         regs.clear();
+        cachedMonitorRegisters.clear();
+        monitorRegistersAttempted=false;
         userStopRequested=false;
         if(!client.resume("c")){
             traceAscii(client.lastError());traceRspLog();
