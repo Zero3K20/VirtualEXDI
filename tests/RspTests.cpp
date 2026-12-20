@@ -334,6 +334,50 @@ int main() {
         CHECK(rsp::parseMonitorSse(monitorRegs, "xmm0", xmm) &&
               xmm == expectedXmm);
 
+        const std::string debugvmRegisters =
+            "cpu0.cs = 0x0008\n"
+            "cpu0.cs_attr = 0x0000c09b\n"
+            "cpu0.cs_base = 0x0000000000000000\n"
+            "cpu0.cs_lim = 0xffffffff\n"
+            "cpu0.fs = 0x0030\n"
+            "cpu0.fs_attr = 0x0000c093\n"
+            "cpu0.fs_base = 0x00000000ffdff000\n"
+            "cpu0.fs_lim = 0x00001fff\n"
+            "cpu0.mxcsr = 0x00001fa0\n"
+            "cpu0.xmm4 = 0xbf2981d2685537fabee467208f64be4a\n"
+            "cpu0.gdtr_base = 0x000000008003f000\n"
+            "cpu0.gdtr_lim = 0x03ff\n"
+            "cpu0.idtr_base = 0x000000008003f400\n"
+            "cpu0.idtr_lim = 0x07ff\n"
+            "cpu0.ldtr = 0x0000\n"
+            "cpu0.ldtr_attr = 0x0001c000\n"
+            "cpu0.ldtr_base = 0x0000000000000000\n"
+            "cpu0.ldtr_lim = 0xffffffff\n"
+            "cpu0.tr = 0x0028\n"
+            "cpu0.tr_attr = 0x0000008b\n"
+            "cpu0.tr_base = 0x0000000080042000\n"
+            "cpu0.tr_lim = 0x000020ab\n"
+            "cpu0.cr0 = 0x8001003b\n"
+            "cpu0.cr2 = 0x0000000006064160\n"
+            "cpu0.cr3 = 0x0000000000039000\n"
+            "cpu0.cr4 = 0x00000699\n"
+            "cpu0.dr6 = 0xffff0ff0\n"
+            "cpu0.dr7 = 0x00000400\n"
+            "cpu1.cr0 = 0x1234\n";
+        rsp::MonitorRegisters debugvmRegs;
+        CHECK(rsp::parseMonitorRegisters(debugvmRegisters, debugvmRegs));
+        CHECK(debugvmRegs.at("cs_attr") == "0000c09b" &&
+              debugvmRegs.at("fs_base") == "00000000ffdff000" &&
+              debugvmRegs.at("gdtr_base") == "000000008003f000" &&
+              debugvmRegs.at("tr_base") == "0000000080042000" &&
+              debugvmRegs.find("cpu1.cr0") == debugvmRegs.end());
+        CHECK(rsp::parseMonitorDword(debugvmRegs, "cr0", monitorValue) &&
+              monitorValue == 0x8001003b);
+        CHECK(rsp::parseMonitorDword(debugvmRegs, "fs_base", monitorValue) &&
+              monitorValue == 0xffdff000);
+        CHECK(rsp::parseMonitorSse(debugvmRegs, "xmm4", xmm) &&
+              (xmm == std::array<uint32_t, 4>{0x8f64be4a, 0xbee46720, 0x685537fa, 0xbf2981d2}));
+
         const std::string vboxRegisters =
             "eax=ffdff67c ebx=ffdff000 ecx=ffdffec0 edx=80010031 esi=8089fd80 edi=89bcb020\n"
             "eip=80a76552 esp=8089d604 ebp=808a0000 iopl=0 nv up di pl nz na pe nc\n"

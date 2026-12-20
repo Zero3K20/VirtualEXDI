@@ -18,7 +18,7 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 - Legacy `IeXdiServer`, `IeXdiX86Context`, and `IeXdiX86ExContext` are exposed for x86 guests.
 - Intended first target: x86 Windows guests (Windows XP / Server 2003) using AMD64 WinDbg 6.12 or a later debugger that still accepts this legacy contract.
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
-- Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads. `IeXdiX86ExContext` attempts to read CR0–CR4, MXCSR, XMM0–XMM7, debug registers, and segment descriptors with the GDB monitor command `info registers` (`qRcmd`), caching that output for the halted stop. If the monitor command or required fields are unavailable, the extended call still returns the basic context and marks the unsupported optional groups unavailable. Basic `IeXdiX86Context` requests do not invoke the monitor; missing selectors use individual `p` reads as a fallback to VirtualBox's `g` packet.
+- Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads. `IeXdiX86ExContext` attempts to read CR0–CR4, MXCSR, XMM0–XMM7, debug registers, and segment descriptors from the GDB monitor or `VBoxManage debugvm`, caching results for the halted stop. If neither source or the required fields are available, the extended call still returns the basic context and marks the unsupported optional groups unavailable. Basic `IeXdiX86Context` requests do not invoke either fallback; missing selectors use individual `p` reads as a fallback to VirtualBox's `g` packet.
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
 - Deliberately not implemented: single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step, breakpoint, or register-write commands in WinDbg.
@@ -55,7 +55,7 @@ Start the VM and confirm the listener on TCP port 1234. Keep the port firewalled
 Run an elevated command prompt:
 
 ```bat
-configure.cmd x86 1234
+configure.cmd x86 1234 "%CD%\\exdivbox.log" "Windows Server 2003"
 register.cmd x64 Release
 set EXDIVBOX_ARCH=x86
 set EXDIVBOX_PORT=1234
@@ -103,6 +103,8 @@ unregister.cmd x64 Release
 |---|---:|---|
 | `EXDIVBOX_ARCH` | required | `x86` for supported legacy guest context; `x64` causes legacy context requests to return `EXDI_E_NOTIMPL` |
 | `EXDIVBOX_PORT` | `1234` | VirtualBox GDB TCP port |
+| `EXDIVBOX_VM` | unset | VM name or UUID used by the `VBoxManage debugvm` extended-register fallback |
+| `EXDIVBOX_VBOXMANAGE` | auto-detected | Optional full path to `VBoxManage.exe`; otherwise the standard VirtualBox install path is used |
 | `EXDIVBOX_REG_LAYOUT` | guest architecture | Optional RSP register layout override |
 | `EXDIVBOX_CACHE` | `0` | Optional halted-memory page cache; leave disabled for initial tests |
 | `EXDIVBOX_LOG` | unset | UTF-8 diagnostic log path |
@@ -116,6 +118,8 @@ For an RSP trace from the COM surrogate, enable it in both registry views before
 reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:64
 reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:32
 ```
+
+The extended context first tries the GDB monitor `info registers`; if that command is unsupported, it runs `VBoxManage debugvm "<VM>" getregisters --cpu=0 all` and parses the same `cpu0.*` register format shown by `VBoxManage`. Set `EXDIVBOX_VM` to the exact VM name or UUID when running `configure.cmd` (fourth argument) or through the environment/registry. `EXDIVBOX_VBOXMANAGE` can override executable discovery. The command is run only once per halted stop and its output is cached until resume. If both sources fail or required fields are missing, EXDI still returns the basic context and marks the corresponding optional groups unavailable.
 
 The log will include RSP commands and replies (including hex-decoded monitor console output) alongside EXDI virtual-memory read addresses and byte previews. Physical/peripheral-memory callbacks are also logged, but remain unsupported and return `EXDI_E_NOTIMPL`. The adapter logs EXDI requests, not WinDbg command names, so an extension command may produce output without generating a new adapter log entry when it uses cached data. These traces can reveal guest register and memory contents; enable them only while diagnosing and treat the resulting log as sensitive. Disable tracing by setting `EXDIVBOX_RSP_TRACE` back to `0` in both views.
 
