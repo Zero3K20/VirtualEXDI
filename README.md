@@ -133,7 +133,7 @@ If WinDbg fails, send the exact startup dialog and `exdivbox.log`. If it connect
 
 ## Transport baseline
 
-The retained GDB/RSP layer was previously tested against the VirtualBox 6.1.97 r150532 GDB stub. Synthetic tests cover initial asynchronous stop notification, qSupported negotiation, NUL padding, target XML, register ordering, individual segment-register reads, checksum retry, chunked memory reads, and paging helpers. Those transport tests do not validate this new legacy COM ABI or WinDbg integration.
+The retained GDB/RSP layer was previously tested against the VirtualBox 6.1.97 r150532 GDB stub. Synthetic tests cover initial asynchronous stop notification, qSupported negotiation, NUL padding, target XML, register ordering, individual segment-register reads, scalar P-packet register writes and error handling, checksum retry, chunked memory reads, and paging helpers. Those transport tests do not validate this new legacy COM ABI or WinDbg integration.
 
 
 ## 0.3.2 legacy IOCTL diagnostics
