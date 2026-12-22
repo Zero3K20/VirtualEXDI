@@ -1,0 +1,44 @@
+ExdiVBox 0.3.10 — x86 register-write support
+
+- Added rsp::Client::writeRegister(), which sends a standard GDB Remote Serial
+  Protocol P packet for one target register. The register number and width
+  come from the parsed target.xml; values are encoded in target byte order
+  (little-endian for the supported x86 guest).
+- Added GdbBackend::writeRegGroup(). It validates every requested register,
+  width, value, and duplicate register number before sending the first packet.
+  It serializes the writes while halted, updates the cached register values,
+  invalidates cached memory/monitor data, and logs the number of writes
+  completed if an individual packet fails.
+- Implemented the legacy IeXdiX86Context::SetContext and
+  IeXdiX86ExContext::SetContext methods for supported x86 integer, control,
+  and segment registers. EIP is written last.
+- Unsupported context groups are rejected instead of silently ignored:
+  x87 floating-point registers, SSE/XMM registers, segment descriptors, and
+  debug/system registers that are not exposed as scalar target.xml registers.
+  The current VirtualBox 6.1.97 target description observed for the project
+  exposes the core x86 registers and selectors, but not those optional
+  register groups.
+- Added an opt-in ComProbe --register-write test. It reads the current core
+  x86 context, writes the same values back, reads again, and compares the
+  result; the VM must remain halted during this test.
+- Added synthetic tests for P packet framing, target-endian register bytes,
+  16-bit packet formatting, rejected writes, and invalid values/widths.
+
+Implementation notes:
+- VirtualBox's 6.1 development-line GDB stub implements P by resolving the
+  target register descriptor and calling DBGFR3RegNmSet. The protocol reply
+  is OK on success. The P packet is preferable to rewriting the whole G
+  register packet when only a selected context group has changed.
+- VirtualBox's Main COM IMachineDebugger::setRegister/setRegisters methods
+  are not used; those APIs are unimplemented in the VirtualBox source.
+- Multi-register SetContext is not atomic. If a later P packet fails, earlier
+  register writes are not rolled back; the EXDI log reports the completed
+  count and the failure.
+
+Testing status:
+- Synthetic RSP unit tests have been updated but have not yet been executed
+  in this environment.
+- The VS 2019 solution has not been built here.
+- Live register writes have not yet been tested with VirtualBox 6.1.97
+  r150532 and WinDbg 6.12. This is a source implementation ready for that
+  test, not a claim of verified end-to-end register editing.

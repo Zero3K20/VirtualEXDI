@@ -235,6 +235,40 @@ struct RegisterInfo {
     size_t bitsize = 0;
     unsigned regnum = 0;
 };
+struct PendingRegister {
+    const RegisterInfo* info;
+    const char* name;
+    uint64_t value;
+};
+
+// Only compare against values captured at this halt. Unknown is never equal.
+inline size_t discardUnchanged(std::vector<PendingRegister>& pending, const Registers& regs) {
+    const size_t count = pending.size();
+    pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const PendingRegister& item) {
+        const auto it = regs.find(item.name);
+        return it != regs.end() && it->second == item.value;
+    }), pending.end());
+    return count - pending.size();
+}
+
+// Verify through an independent target read, never through the write cache.
+template<class Writer, class Reader>
+inline bool applyRegisterChanges(const std::vector<PendingRegister>& pending, Registers& regs,
+                                 size_t& completed, Writer write, Reader read) {
+    for (const auto& item : pending) {
+        regs.erase(item.name);
+        if (item.info->name == "eflags") regs.erase("rflags");
+        if (!write(item)) return false;
+        uint64_t observed = 0;
+        if (!read(item, observed)) return false;
+        regs[item.name] = observed;
+        if (item.info->name == "eflags") regs["rflags"] = observed;
+        if (observed != item.value) return false;
+        ++completed;
+    }
+    return true;
+}
+
 inline bool xmlAttribute(const std::string& tag, const char* name, std::string& value) {
     const std::string key = std::string(name) + "=";
     size_t p = 0;
@@ -610,6 +644,48 @@ public:
         uint64_t decoded = 0;
         if (!little(reply, 0, bitsize / 8, decoded) || reply.size() != bitsize / 4) return false;
         value = decoded;
+        return true;
+    }
+    bool writeRegister(unsigned regnum, size_t bitsize, uint64_t value) {
+        if (!healthy) {
+            error = "RSP connection is not healthy";
+            return false;
+        }
+        if (!bitsize || bitsize > 64 || bitsize % 8) {
+            error = "Unsupported RSP register width";
+            return false;
+        }
+        if (bitsize < 64 && (value >> bitsize) != 0) {
+            error = "RSP register value does not fit the advertised register width";
+            return false;
+        }
+
+        // Optional protocol primitive. ExdiVBox avoids P on VirtualBox 6.1.97
+        // because the stub can acknowledge receipt without sending a reply.
+        // RSP values are byte strings in target byte order (little-endian here).
+        static const char digits[] = "0123456789abcdef";
+        const size_t byteCount = bitsize / 8;
+        std::string command = "P" + hex(regnum) + "=";
+        command.reserve(command.size() + byteCount * 2);
+        for (size_t i = 0; i < byteCount; ++i) {
+            const unsigned byte = static_cast<unsigned>((value >> (i * 8)) & 0xff);
+            command.push_back(digits[byte >> 4]);
+            command.push_back(digits[byte & 0x0f]);
+        }
+
+        std::string reply;
+        if (!request(command, reply)) {
+            const std::string cause = error;
+            error = "RSP register-write transaction failed: regnum=" + hex(regnum) +
+                    " cause=\"" + cause.substr(0, 160) + "\"";
+            return false;
+        }
+        if (reply != "OK") {
+            error = "RSP register write rejected: regnum=" + hex(regnum) +
+                    " reply=\"" + reply.substr(0, 80) + "\"";
+            record("ERROR: " + error);
+            return false;
+        }
         return true;
     }
     bool monitorCommand(const std::string& command, std::string& output) {

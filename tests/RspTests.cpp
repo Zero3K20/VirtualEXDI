@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/ExdiAddress.h"
 #include "../src/KdVersion.h"
 #include <iostream>
 #include <deque>
@@ -33,6 +34,16 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        uint32_t guestAddress = 0;
+        CHECK(exdi::normalizeX86Address(0x00000000802b6067ULL, guestAddress) &&
+              guestAddress == 0x802b6067);
+        CHECK(exdi::normalizeX86Address(0xffffffff802b6067ULL, guestAddress) &&
+              guestAddress == 0x802b6067);
+        CHECK(exdi::normalizeX86Address(0x0000000000006040ULL, guestAddress) &&
+              guestAddress == 0x6040);
+        CHECK(!exdi::normalizeX86Address(0xffffffff00006040ULL, guestAddress));
+        CHECK(!exdi::normalizeX86Address(0x0000000100000000ULL, guestAddress));
+
         CHECK(rsp::frame("g") == "$g#67");
         std::vector<uint8_t> data;
         CHECK(rsp::decodeHex("00Ff80", data) && data == std::vector<uint8_t>({0, 255, 128}));
@@ -100,6 +111,45 @@ int main() {
         CHECK(rsp::coreRegisters(makeRegs(true), true, true, regs) && regs.at("rip") == 16 && regs.at("rsp") == 7);
         CHECK(rsp::coreRegisters(makeRegs(true), true, false, regs) && regs.at("eip") == 16);
         CHECK(!rsp::coreRegisters("0", false, false, regs));
+
+        // 6.1.97 trace: P0=b0603080 got only an ACK and broke subsequent Run.
+        {
+            const char* names[] = {"eax","ebx","ecx","edx","esi","edi","ebp","esp",
+                                   "eip","eflags","cs","ss","ds","es","fs","gs"};
+            const uint64_t values[] = {0x803060b0,0,0,0x3fe,0xeb18,0xe69c,0xe5d8,0xe5d0,
+                                       0x802fafa9,0x200002,8,16,35,35,48,0};
+            rsp::RegisterInfo info[16];
+            rsp::Registers snapshot;
+            std::vector<rsp::PendingRegister> pending;
+            for(unsigned i=0;i<16;++i){
+                info[i]={names[i],32,i};
+                snapshot[names[i]]=values[i];
+                pending.push_back({&info[i],names[i],values[i]});
+            }
+            auto changed=pending;
+            CHECK(rsp::discardUnchanged(pending,snapshot)==16 && pending.empty());
+            Fake wire;
+            rsp::Client session(wire);
+            wire.input="+"+rsp::frame("01000000")+"+";
+            changed[0].value=1;
+            snapshot.erase("gs"); // missing zero must not compare equal
+            size_t completed=rsp::discardUnchanged(changed,snapshot);
+            CHECK(completed==14 && changed.size()==2);
+            int calls=0;
+            CHECK(!rsp::applyRegisterChanges(changed,snapshot,completed,
+                [&](const rsp::PendingRegister&){return ++calls==1;},
+                [&](const rsp::PendingRegister& item,uint64_t& value){
+                    return session.readRegister(item.info->regnum,item.info->bitsize,value);
+                }));
+            CHECK(calls==2 && completed==15 && snapshot.at("eax")==1 && !snapshot.count("gs"));
+            CHECK(session.resume("c"));
+            CHECK(wire.output==rsp::frame("p0")+"+"+rsp::frame("c"));
+            completed=0;
+            CHECK(!rsp::applyRegisterChanges(changed,snapshot,completed,
+                [](const rsp::PendingRegister&){return true;},
+                [](const rsp::PendingRegister&,uint64_t& value){value=2;return true;}));
+            CHECK(completed==0 && snapshot.at("eax")==2);
+        }
 
         // Continue returns after the packet ACK; the stop reply arrives asynchronously.
         Fake running;
@@ -285,6 +335,33 @@ int main() {
         rsp::Client sc(single);
         CHECK(sc.readRegister(12, 32, v) && v == 0x11223344);
         CHECK(single.output.find(rsp::frame("pc")) != std::string::npos);
+
+        // The VirtualBox GDB stub supports standard P-packet writes. Register
+        // values are encoded as target-endian bytes, not host-endian integers.
+        Fake singleWrite;
+        singleWrite.input = "+" + rsp::frame("OK");
+        rsp::Client sw(singleWrite);
+        CHECK(sw.writeRegister(12, 32, 0x12345678));
+        CHECK(singleWrite.output.find(rsp::frame("Pc=78563412")) != std::string::npos);
+
+        Fake narrowWrite;
+        narrowWrite.input = "+" + rsp::frame("OK");
+        rsp::Client nw(narrowWrite);
+        CHECK(nw.writeRegister(7, 16, 0xabcd));
+        CHECK(narrowWrite.output.find(rsp::frame("P7=cdab")) != std::string::npos);
+
+        Fake rejectedWrite;
+        rejectedWrite.input = "+" + rsp::frame("E01");
+        rsp::Client rw(rejectedWrite);
+        CHECK(!rw.writeRegister(12, 32, 0x12345678));
+        CHECK(rw.lastError().find("reply=\"E01\"") != std::string::npos);
+
+        Fake invalidWidth;
+        rsp::Client iw(invalidWidth);
+        CHECK(!iw.writeRegister(12, 128, 0));
+        CHECK(invalidWidth.output.empty());
+        CHECK(!iw.writeRegister(12, 16, 0x10000));
+        CHECK(invalidWidth.output.empty());
 
         const std::string monitorText =
             "cpu0.cr0 = 0x000000008001003b\r\n"
@@ -514,7 +591,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

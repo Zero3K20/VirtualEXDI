@@ -93,7 +93,7 @@ inline HRESULT dispatchFromVariant(const VARIANT& value, DispatchRef& output) {
 
 inline HRESULT getDispatchProperty(IDispatch* object, const wchar_t* name,
                                    DispatchRef& output) {
-    VARIANT result;
+    VARIANT result{};
     HRESULT hr = invoke(object, name, DISPATCH_PROPERTYGET, &result);
     if (SUCCEEDED(hr)) hr = dispatchFromVariant(result, output);
     VariantClear(&result);
@@ -117,7 +117,7 @@ inline HRESULT findMachine(IDispatch* virtualBox, const std::wstring& name,
     argument.vt = VT_BSTR;
     argument.bstrVal = SysAllocStringLen(name.data(), static_cast<UINT>(name.size()));
     if (!argument.bstrVal) return E_OUTOFMEMORY;
-    VARIANT result;
+    VARIANT result{};
     HRESULT hr = invoke(virtualBox, L"findMachine", DISPATCH_METHOD, &result,
                         &argument, 1);
     VariantClear(&argument);
@@ -254,9 +254,72 @@ inline HRESULT getRegisters(IDispatch* debugger, ULONG cpuId,
         ? S_OK : (FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
 }
 
-inline HRESULT readMachineRegisters(const std::wstring& machineName, ULONG cpuId,
-                                    std::map<std::string, std::string>& registers) {
-    registers.clear();
+inline bool ownsConnection(IDispatch* machine, DWORD pid) {
+    VARIANT value{};
+    HRESULT hr = invoke(machine, L"sessionPID", DISPATCH_PROPERTYGET, &value);
+    if (SUCCEEDED(hr)) hr = VariantChangeType(&value, &value, 0, VT_UI4);
+    const bool match = SUCCEEDED(hr) && pid && value.ulVal == pid;
+    VariantClear(&value);
+    return match;
+}
+
+inline HRESULT machineByPid(IDispatch* box, DWORD pid, DispatchRef& machine) {
+    if (!pid) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    VARIANT list{};
+    HRESULT hr = invoke(box, L"machines", DISPATCH_PROPERTYGET, &list);
+    if (SUCCEEDED(hr)) {
+        SAFEARRAY* array = (list.vt & (VT_ARRAY | VT_BYREF)) == VT_ARRAY ? list.parray : nullptr;
+        const VARTYPE type = list.vt & VT_TYPEMASK;
+        LONG first = 0, last = -1;
+        if (!array || SafeArrayGetDim(array) != 1 ||
+            (type != VT_DISPATCH && type != VT_UNKNOWN && type != VT_VARIANT))
+            hr = DISP_E_TYPEMISMATCH;
+        if (SUCCEEDED(hr)) hr = SafeArrayGetLBound(array, 1, &first);
+        if (SUCCEEDED(hr)) hr = SafeArrayGetUBound(array, 1, &last);
+        for (LONG i = first; SUCCEEDED(hr) && i <= last; ++i) {
+            VARIANT entry{};
+            entry.vt = type == VT_VARIANT ? VT_EMPTY : type;
+            void* dest = type == VT_VARIANT ? static_cast<void*>(&entry)
+                : type == VT_DISPATCH ? static_cast<void*>(&entry.pdispVal)
+                                      : static_cast<void*>(&entry.punkVal);
+            hr = SafeArrayGetElement(array, &i, dest);
+            DispatchRef candidate;
+            if (SUCCEEDED(hr)) hr = dispatchFromVariant(entry, candidate);
+            VariantClear(&entry);
+            if (SUCCEEDED(hr) && ownsConnection(candidate.get(), pid)) {
+                if (machine) { hr = HRESULT_FROM_WIN32(ERROR_DUP_NAME); break; }
+                candidate->AddRef();
+                machine.reset(candidate.get());
+            }
+        }
+    }
+    VariantClear(&list);
+    if (FAILED(hr)) return hr;
+    return machine ? S_OK : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+inline HRESULT setRegister(IDispatch* debugger, const std::string& name, uint64_t value) {
+    const std::wstring wideName(name.begin(), name.end());
+    wchar_t data[24]{};
+    _snwprintf_s(data, _countof(data), _TRUNCATE, L"0x%llx",
+                 static_cast<unsigned long long>(value));
+    VARIANTARG args[3]{};
+    args[0].vt = args[1].vt = VT_BSTR;
+    args[0].bstrVal = SysAllocString(data);
+    args[1].bstrVal = SysAllocString(wideName.c_str());
+    args[2].vt = VT_UI4;
+    args[2].ulVal = 0; // CPU 0, as for getRegisters.
+    HRESULT hr = args[0].bstrVal && args[1].bstrVal
+        ? invoke(debugger, L"setRegister", DISPATCH_METHOD, nullptr, args, 3)
+        : E_OUTOFMEMORY;
+    VariantClear(&args[0]);
+    VariantClear(&args[1]);
+    return hr;
+}
+
+template<class Operation>
+inline HRESULT withDebugger(const std::wstring& machineName, DWORD pid, Operation operation) {
+    if (!pid) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     ComApartment apartment;
     HRESULT hr = apartment.initialize();
     if (FAILED(hr)) return hr;
@@ -264,7 +327,9 @@ inline HRESULT readMachineRegisters(const std::wstring& machineName, ULONG cpuId
     DispatchRef client, virtualBox, machine, session, console, debugger;
     hr = createClient(client, virtualBox);
     if (FAILED(hr)) return hr;
-    hr = findMachine(virtualBox.get(), machineName, machine);
+    hr = machineName.empty() ? machineByPid(virtualBox.get(), pid, machine)
+                             : findMachine(virtualBox.get(), machineName, machine);
+    if (SUCCEEDED(hr) && !ownsConnection(machine.get(), pid)) return E_ACCESSDENIED;
     if (FAILED(hr)) return hr;
     hr = getDispatchProperty(client.get(), L"session", session);
     if (FAILED(hr)) return hr;
@@ -286,8 +351,13 @@ inline HRESULT readMachineRegisters(const std::wstring& machineName, ULONG cpuId
     HRESULT result = getDispatchProperty(session.get(), L"console", console);
     if (SUCCEEDED(result))
         result = getDispatchProperty(console.get(), L"debugger", debugger);
-    if (SUCCEEDED(result))
-        result = getRegisters(debugger.get(), cpuId, registers);
+    if (SUCCEEDED(result) && !ownsConnection(machine.get(), pid)) result = E_ACCESSDENIED;
+    try {
+        if (SUCCEEDED(result)) result = operation(debugger.get());
+    } catch (...) {
+        invoke(session.get(), L"unlockMachine", DISPATCH_METHOD, nullptr);
+        throw;
+    }
 
     const HRESULT unlockHr = invoke(session.get(), L"unlockMachine",
                                     DISPATCH_METHOD, nullptr);

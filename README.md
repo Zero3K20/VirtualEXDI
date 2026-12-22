@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.9 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.11 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -20,8 +20,9 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
 - Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads. `IeXdiX86ExContext` attempts to read CR0–CR4, MXCSR, XMM0–XMM7, debug registers, and segment descriptors from the GDB monitor or the VirtualBox Main COM API (`IMachineDebugger::getRegisters`), caching results for the halted stop. If neither source or the required fields are available, the extended call still returns the basic context and marks the unsupported optional groups unavailable. Basic `IeXdiX86Context` requests do not invoke either fallback; missing selectors use individual `p` reads as a fallback to VirtualBox's `g` packet.
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
+- Both x86 `SetContext` interfaces validate scalar requests against `target.xml` and skip values already observed at this stop. VirtualBox 6.1.97 can acknowledge a GDB `P` packet without replying, so the backend uses CPU 0's COM `setRegister` for changes and verifies each with a fresh lowercase `p` read. If VM lookup or COM fails, the request fails without sending `P`. Writes are sequential. A failed verification can leave the guest changed. The completed count includes unchanged and verified registers.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
-- Deliberately not implemented: single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step, breakpoint, or register-write commands in WinDbg.
+- Deliberately not implemented: single/multiple/range step, physical-memory access, breakpoints, reboot, x87/SSE register groups, segment-descriptor writes, unavailable debug/system registers, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. Unsupported requests return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step or breakpoint commands in WinDbg.
 - The GDB backend connects to the VM's GDB stub and expects the target to be halted when it first attaches. Run and Halt resume execution and interrupt it through RSP; stepping and breakpoint management are not implemented. Virtual-memory writes are sent only while the guest is halted.
 
 This is a compatibility/bring-up release, not a complete Windows kernel debugger. The COM ABI declarations are based on the cited IDL. This release also includes a reduced MIDL contract and proxy/stub build for COM surrogate activation, plus a small `VBoxConfig.exe` utility for configuring VirtualBox through its COM API. Neither the Visual Studio 2019 build nor WinDbg 6.12 activation can be executed in this environment; the user must build and test on Windows.
@@ -40,7 +41,11 @@ For an AMD64 WinDbg process, build `x64`. The solution also retains Win32 config
 
 ## VirtualBox GDB stub
 
-Build the solution, then configure the VM through the VirtualBox Main COM API (replace the VM name):
+For an existing x86 VM already exposing GDB on port 1234, rebuild and register the DLL. No environment variables or VM name are needed. For a different port or log path, run elevated `configure.cmd x86 1234 "%CD%\exdivbox.log"` with the desired values. Omitting the fourth argument clears the registry VM selection and leaves the VM settings alone. An explicit environment override still takes precedence.
+
+ExdiVBox matches the server side of the active loopback TCP connection to the VirtualBox session PID. Automatic selection requires exactly one matching VM. A named VM must also match the connection. Run the debugger under the same Windows user as VirtualBox. A TCP forwarding process prevents direct PID matching.
+
+For a new VM, build the solution, then configure the VM through the VirtualBox Main COM API (replace the VM name):
 
 ```bat
 configure.cmd x86 1234 "%CD%\\exdivbox.log" "Windows Server 2003"
@@ -72,7 +77,7 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 `register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
-After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Do not use `p`, `t`, `bp`, memory writes, or register writes; those operations remain unsupported or halted-only.
+After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Core register writes are available through WinDbg's register editing while the guest is halted; memory writes remain halted-only. Do not use `p`, `t`, or `bp`.
 
 To explicitly exercise the extended register groups through the COM surrogate, keep the guest halted and run:
 
@@ -81,6 +86,14 @@ out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --extended-context
 ```
 
 The probe requests both system and SSE groups and prints CR0, CR2–CR4, MXCSR, and XMM0. This verifies the monitor-register path independently of WinDbg commands that may only request the basic context.
+
+To exercise the new register-write path without changing the guest's register values, close WinDbg first so its GDB connection is released, keep the guest halted, and run:
+
+```bat
+out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --register-write
+```
+
+The probe reads the core x86 integer, control, and segment groups, passes the same values back through `IeXdiX86Context::SetContext`, then reads them again and compares the result. Look for `SetContext unchanged=16 changed or unknown=0`. This checks the no-op path only. To check resume in WinDbg, use `g` and Ctrl+Break. A changed register should log `VirtualBox COM setRegister` and a lowercase `p` read with tracing enabled.
 
 For an explicit run/halt callback check, disconnect WinDbg and run
 `out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --run-control`.
@@ -99,9 +112,9 @@ unregister.cmd x64 Release
 
 | Variable | Default | Meaning |
 |---|---:|---|
-| `EXDIVBOX_ARCH` | required | `x86` for supported legacy guest context; `x64` causes legacy context requests to return `EXDI_E_NOTIMPL` |
+| `EXDIVBOX_ARCH` | `x86` | `x86` for supported legacy guest context; `x64` causes legacy context requests to return `EXDI_E_NOTIMPL` |
 | `EXDIVBOX_PORT` | `1234` | VirtualBox GDB TCP port |
-| `EXDIVBOX_VM` | required for extended registers | VM name or UUID used to attach through the VirtualBox Main COM API |
+| `EXDIVBOX_VM` | automatic by PID | VM name or UUID used to attach through the VirtualBox Main COM API |
 | `EXDIVBOX_REG_LAYOUT` | guest architecture | Optional RSP register layout override |
 | `EXDIVBOX_CACHE` | `0` | Optional halted-memory page cache; leave disabled for initial tests |
 | `EXDIVBOX_LOG` | unset | UTF-8 diagnostic log path |
@@ -116,7 +129,7 @@ reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:64
 reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:32
 ```
 
-The extended context first tries the GDB monitor `info registers`; if that command is unsupported or omits registers, the backend attaches to the already-running VM through the VirtualBox Client COM API, obtains `IConsole::debugger`, and calls `IMachineDebugger::getRegisters` for CPU 0. `EXDIVBOX_VM` is the exact VM name or UUID supplied as the fourth argument to `configure.cmd`; it is stored in the ExdiVBox registry settings so the COM surrogate can use it. Register values are cached until resume. If the COM call fails or particular values are not supplied by the monitor/API, EXDI still returns the basic context and marks unsupported optional groups unavailable.
+The extended context first tries the GDB monitor `info registers`; if that command is unsupported or omits registers, the backend attaches to the already-running VM through the VirtualBox Client COM API, obtains `IConsole::debugger`, and calls `IMachineDebugger::getRegisters` for CPU 0. Optional `EXDIVBOX_VM` is the exact VM name or UUID supplied as the fourth argument to `configure.cmd`; it is stored in the ExdiVBox registry settings so the COM surrogate can use it. Register values are cached until resume. If the COM call fails or particular values are not supplied by the monitor/API, EXDI still returns the basic context and marks unsupported optional groups unavailable.
 
 The log will include RSP commands and replies (including hex-decoded monitor console output) alongside EXDI virtual-memory read addresses and byte previews. Physical/peripheral-memory callbacks are also logged, but remain unsupported and return `EXDI_E_NOTIMPL`. The adapter logs EXDI requests, not WinDbg command names, so an extension command may produce output without generating a new adapter log entry when it uses cached data. These traces can reveal guest register and memory contents; enable them only while diagnosing and treat the resulting log as sensitive. Disable tracing by setting `EXDIVBOX_RSP_TRACE` back to `0` in both views.
 
@@ -124,7 +137,7 @@ If WinDbg fails, send the exact startup dialog and `exdivbox.log`. If it connect
 
 ## Transport baseline
 
-The retained GDB/RSP layer was previously tested against the VirtualBox 6.1.97 r150532 GDB stub. Synthetic tests cover initial asynchronous stop notification, qSupported negotiation, NUL padding, target XML, register ordering, individual segment-register reads, checksum retry, chunked memory reads, and paging helpers. Those transport tests do not validate this new legacy COM ABI or WinDbg integration.
+The retained GDB/RSP layer was previously tested against the VirtualBox 6.1.97 r150532 GDB stub. Synthetic tests cover initial asynchronous stop notification, qSupported negotiation, NUL padding, target XML, register ordering, individual segment-register reads, scalar P-packet register writes and error handling, checksum retry, chunked memory reads, and paging helpers. Those transport tests do not validate this new legacy COM ABI or WinDbg integration.
 
 
 ## 0.3.2 legacy IOCTL diagnostics
@@ -143,7 +156,14 @@ the same command that successfully connected in 0.3.1, then inspect
 Failed GDB/RSP memory reads now log the exact guest virtual address and byte
 length requested, the reply length, and the raw stub reply (for example,
 `E1F`). The first 256 failures per server process are recorded in detail;
-subsequent failures are suppressed after one notice to keep the log manageable.
+subsequent failures are suppressed after one notice to keep the log manageable. The
+current register-write branch also logs the complete 64-bit legacy EXDI
+`ADDRESS_TYPE` before converting it for the x86 guest. It only strips a
+`0xffffffff` upper word when bit 31 of the low DWORD is set (a valid
+sign-extended 32-bit address); other out-of-range values are rejected rather
+than silently truncated. This makes it possible to distinguish a genuinely
+low address such as `0x0000000000006067` from a malformed 64-bit address
+that would previously have been displayed and sent as `0x6067`.
 The `E..` value remains an opaque, stub-specific RSP error response: this build
 does not assign it an undocumented meaning or change how reads are handled.
 Use this build to identify whether WinDbg's failed probes overlap the known

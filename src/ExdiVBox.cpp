@@ -1,10 +1,13 @@
-// ExdiVBox 0.3.9: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.10: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "ExdiLegacyAbi.h"
 #include "KdVersion.h"
+#include "ExdiAddress.h"
 #include <new>
 #include <cstring>
 #include <cwchar>
+#include <utility>
+#include <vector>
 
 static const CLSID CLSID_ExdiVBox={0xa8dbef92,0x8f0a,0x4a29,{0x87,0xf6,0xff,0xaa,0x88,0xa8,0xc8,0x21}};
 static const wchar_t regPath[]=L"Software\\Classes\\CLSID\\{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}";
@@ -54,6 +57,36 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
         if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
     }
+    HRESULT writeContextRegisters(const std::vector<std::pair<const char*,uint64_t>>& requested,
+                                  const wchar_t* operation){
+        if(requested.empty())return ready();
+        std::vector<const char*> keys;
+        std::vector<uint64_t> values;
+        keys.reserve(requested.size());
+        values.reserve(requested.size());
+        for(const auto& item:requested){
+            keys.push_back(item.first);
+            values.push_back(item.second);
+        }
+        size_t written=0;
+        HRESULT hr=vbox.writeRegGroup(keys.data(),values.data(),keys.size(),&written);
+        wchar_t detail[192];
+        _snwprintf_s(detail,_countof(detail),_TRUNCATE,
+            L"%s requested=%llu completed=%llu",
+            operation,static_cast<unsigned long long>(requested.size()),
+            static_cast<unsigned long long>(written));
+        if(SUCCEEDED(hr)){
+            trace(detail,S_OK);
+            return S_OK;
+        }
+        HRESULT mapped=EXDI_E_COMMUNICATION;
+        if(hr==E_NOTIMPL) mapped=EXDI_E_NOTIMPL;
+        else if(hr==E_INVALIDARG) mapped=E_INVALIDARG;
+        else if(hr==HRESULT_FROM_WIN32(ERROR_BUSY)) mapped=hr;
+        else if(hr==HRESULT_FROM_WIN32(ERROR_WRITE_FAULT)) mapped=EXDI_E_COMMUNICATION;
+        trace(detail,mapped);
+        return mapped;
+    }
 public:
     explicit Server(bool a):x64(a){InterlockedIncrement(&objects);}
     ~Server(){InterlockedDecrement(&objects);}
@@ -76,7 +109,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.9 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.10 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -157,17 +190,35 @@ public:
     API StopNotifyingRunChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;runListener.Release();trace(L"Run-state listener unregistered");return S_OK;}
 
     API ReadVirtualMemory(ADDRESS_TYPE address,DWORD count,BYTE width,BYTE* buffer,DWORD* actual) override {GUARDED(
-        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory address=0x%08lX count=%lu width=%u",static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
+        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory address=0x%016llX count=%lu width=%u",static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
         if(!actual)return E_POINTER;*actual=0;if(count && !buffer)return E_POINTER;
         if(width!=8 && width!=16 && width!=32 && width!=64)return E_INVALIDARG;
         const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
         if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        uint64_t va=static_cast<uint64_t>(address);if((va>>32)==0xffffffffULL)va=static_cast<DWORD>(va);
+        uint32_t guestAddress=0;
+        const uint64_t rawAddress=static_cast<uint64_t>(address);
+        if(!exdi::normalizeX86Address(rawAddress,guestAddress)){
+            wchar_t invalid[192];
+            _snwprintf_s(invalid,_countof(invalid),_TRUNCATE,
+                L"Rejecting non-x86 virtual address raw=0x%016llX",
+                static_cast<unsigned long long>(rawAddress));
+            trace(invalid,EXDI_E_ACCESSVIOLATION);
+            return EXDI_E_ACCESSVIOLATION;
+        }
+        const uint64_t va=guestAddress;
+        if(rawAddress!=va){
+            wchar_t normalized[192];
+            _snwprintf_s(normalized,_countof(normalized),_TRUNCATE,
+                L"Normalized sign-extended x86 address raw=0x%016llX guest=0x%08lX",
+                static_cast<unsigned long long>(rawAddress),
+                static_cast<unsigned long>(guestAddress));
+            trace(normalized);
+        }
         SAFEARRAY* arr=nullptr;hr=vbox.read(false,va,static_cast<DWORD>(bytes),&arr);if(FAILED(hr)){
             HRESULT mapped=exdiReadFailure(hr);wchar_t failure[224];
-            _snwprintf_s(failure,_countof(failure),_TRUNCATE,L"ReadVirtualMemory failed address=0x%08lX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
-                static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),
+            _snwprintf_s(failure,_countof(failure),_TRUNCATE,L"ReadVirtualMemory failed address=0x%016llX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
+                static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),
                 static_cast<unsigned long long>(bytes),static_cast<unsigned long>(hr),static_cast<unsigned long>(mapped));
             trace(failure,mapped);return mapped;
         }
@@ -182,18 +233,36 @@ public:
         SafeArrayDestroy(arr);wchar_t result[128];_snwprintf_s(result,_countof(result),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory completed elements=%lu bytes=%llu",static_cast<unsigned long>(*actual),static_cast<unsigned long long>(bytes));trace(result,hr);return hr;
     )}
     API WriteVirtualMemory(ADDRESS_TYPE address,DWORD count,BYTE width,const BYTE* buffer,DWORD* actual) override {GUARDED(
-        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::WriteVirtualMemory address=0x%08lX count=%lu width=%u",static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
+        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::WriteVirtualMemory address=0x%016llX count=%lu width=%u",static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
         if(!actual)return E_POINTER;*actual=0;if(count && !buffer)return E_POINTER;
         if(width!=8 && width!=16 && width!=32 && width!=64)return E_INVALIDARG;
         const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
         if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        uint64_t va=static_cast<uint64_t>(address);if((va>>32)==0xffffffffULL)va=static_cast<DWORD>(va);
+        uint32_t guestAddress=0;
+        const uint64_t rawAddress=static_cast<uint64_t>(address);
+        if(!exdi::normalizeX86Address(rawAddress,guestAddress)){
+            wchar_t invalid[192];
+            _snwprintf_s(invalid,_countof(invalid),_TRUNCATE,
+                L"Rejecting non-x86 virtual address raw=0x%016llX",
+                static_cast<unsigned long long>(rawAddress));
+            trace(invalid,EXDI_E_ACCESSVIOLATION);
+            return EXDI_E_ACCESSVIOLATION;
+        }
+        const uint64_t va=guestAddress;
+        if(rawAddress!=va){
+            wchar_t normalized[192];
+            _snwprintf_s(normalized,_countof(normalized),_TRUNCATE,
+                L"Normalized sign-extended x86 address raw=0x%016llX guest=0x%08lX",
+                static_cast<unsigned long long>(rawAddress),
+                static_cast<unsigned long>(guestAddress));
+            trace(normalized);
+        }
         DWORD bytesWritten=0;hr=vbox.write(va,buffer,static_cast<DWORD>(bytes),&bytesWritten);
         *actual=static_cast<DWORD>(bytesWritten/unit);
         if(FAILED(hr)){
-            wchar_t failure[224];_snwprintf_s(failure,_countof(failure),_TRUNCATE,L"WriteVirtualMemory failed address=0x%08lX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
-                static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),
+            wchar_t failure[224];_snwprintf_s(failure,_countof(failure),_TRUNCATE,L"WriteVirtualMemory failed address=0x%016llX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
+                static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),
                 static_cast<unsigned long long>(bytes),static_cast<unsigned long>(hr),static_cast<unsigned long>(EXDI_E_ACCESSVIOLATION));
             trace(failure,EXDI_E_ACCESSVIOLATION);return EXDI_E_ACCESSVIOLATION;
         }
@@ -327,7 +396,58 @@ public:
             static_cast<unsigned long>(p->SegEs),static_cast<unsigned long>(p->SegDs));
         trace(context);trace(L"IeXdiX86Context::GetContext completed");return S_OK;
     )}
-    API SetContext(CONTEXT_X86) override {return EXDI_E_NOTIMPL;}
+    API SetContext(CONTEXT_X86 context) override {GUARDED(
+        trace(L"IeXdiX86Context::SetContext entered");
+        if(x64)return EXDI_E_NOTIMPL;
+        const BOOL wantSegments=context.RegGroupSelection.fSegmentRegs;
+        const BOOL wantControl=context.RegGroupSelection.fControlRegs;
+        const BOOL wantInteger=context.RegGroupSelection.fIntegerRegs;
+        const BOOL wantFloating=context.RegGroupSelection.fFloatingPointRegs;
+        const BOOL wantDebug=context.RegGroupSelection.fDebugRegs;
+        // The current VirtualBox GDB target description does not expose the
+        // full x87 register area. Do not silently claim that this group was set.
+        if(wantFloating)return EXDI_E_NOTIMPL;
+
+        std::vector<std::pair<const char*,uint64_t>> requested;
+        requested.reserve(24);
+        if(wantInteger){
+            requested.emplace_back("eax",context.Eax);
+            requested.emplace_back("ebx",context.Ebx);
+            requested.emplace_back("ecx",context.Ecx);
+            requested.emplace_back("edx",context.Edx);
+            requested.emplace_back("esi",context.Esi);
+            requested.emplace_back("edi",context.Edi);
+        }
+        if(wantSegments||wantControl){
+            requested.emplace_back("cs",context.SegCs);
+            requested.emplace_back("ss",context.SegSs);
+        }
+        if(wantSegments){
+            requested.emplace_back("gs",context.SegGs);
+            requested.emplace_back("fs",context.SegFs);
+            requested.emplace_back("es",context.SegEs);
+            requested.emplace_back("ds",context.SegDs);
+        }
+        if(wantDebug){
+            requested.emplace_back("dr0",context.Dr0);
+            requested.emplace_back("dr1",context.Dr1);
+            requested.emplace_back("dr2",context.Dr2);
+            requested.emplace_back("dr3",context.Dr3);
+            requested.emplace_back("dr6",context.Dr6);
+            requested.emplace_back("dr7",context.Dr7);
+        }
+        // Write EIP last so a multi-register update does not change the
+        // instruction pointer before the remaining requested state is set.
+        if(wantControl){
+            requested.emplace_back("ebp",context.Ebp);
+            requested.emplace_back("esp",context.Esp);
+            requested.emplace_back("eflags",context.EFlags);
+            requested.emplace_back("eip",context.Eip);
+        }
+        HRESULT hr=writeContextRegisters(requested,L"IeXdiX86Context::SetContext");
+        trace(L"IeXdiX86Context::SetContext completed",hr);
+        return hr;
+    )}
     API GetContext(PCONTEXT_X86_EX p) override {GUARDED(
         trace(L"IeXdiX86ExContext::GetContext entered");
         if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
@@ -419,7 +539,66 @@ public:
         trace(L"IeXdiX86ExContext::GetContext completed");
         return S_OK;
     )}
-    API SetContext(CONTEXT_X86_EX) override {return EXDI_E_NOTIMPL;}
+    API SetContext(CONTEXT_X86_EX context) override {GUARDED(
+        trace(L"IeXdiX86ExContext::SetContext entered");
+        if(x64)return EXDI_E_NOTIMPL;
+        const BOOL wantSegments=context.RegGroupSelection.fSegmentRegs;
+        const BOOL wantControl=context.RegGroupSelection.fControlRegs;
+        const BOOL wantInteger=context.RegGroupSelection.fIntegerRegs;
+        const BOOL wantFloating=context.RegGroupSelection.fFloatingPointRegs;
+        const BOOL wantDebug=context.RegGroupSelection.fDebugRegs;
+        const BOOL wantDescriptors=context.RegGroupSelection.fSegmentDescriptors;
+        const BOOL wantSse=context.RegGroupSelection.fSSERegisters;
+        const BOOL wantSystem=context.RegGroupSelection.fSystemRegisters;
+        // x87 values, XMM vectors and segment-descriptor tables are not scalar
+        // registers in the current VirtualBox GDB target description.
+        if(wantFloating||wantDescriptors||wantSse)return EXDI_E_NOTIMPL;
+
+        std::vector<std::pair<const char*,uint64_t>> requested;
+        requested.reserve(32);
+        if(wantInteger){
+            requested.emplace_back("eax",context.Eax);
+            requested.emplace_back("ebx",context.Ebx);
+            requested.emplace_back("ecx",context.Ecx);
+            requested.emplace_back("edx",context.Edx);
+            requested.emplace_back("esi",context.Esi);
+            requested.emplace_back("edi",context.Edi);
+        }
+        if(wantSegments||wantControl){
+            requested.emplace_back("cs",context.SegCs);
+            requested.emplace_back("ss",context.SegSs);
+        }
+        if(wantSegments){
+            requested.emplace_back("gs",context.SegGs);
+            requested.emplace_back("fs",context.SegFs);
+            requested.emplace_back("es",context.SegEs);
+            requested.emplace_back("ds",context.SegDs);
+        }
+        if(wantDebug){
+            requested.emplace_back("dr0",context.Dr0);
+            requested.emplace_back("dr1",context.Dr1);
+            requested.emplace_back("dr2",context.Dr2);
+            requested.emplace_back("dr3",context.Dr3);
+            requested.emplace_back("dr6",context.Dr6);
+            requested.emplace_back("dr7",context.Dr7);
+        }
+        if(wantSystem){
+            requested.emplace_back("cr0",context.Cr0);
+            requested.emplace_back("cr2",context.Cr2);
+            requested.emplace_back("cr3",context.Cr3);
+            requested.emplace_back("cr4",context.Cr4);
+        }
+        // Write EIP last, matching the basic context interface.
+        if(wantControl){
+            requested.emplace_back("ebp",context.Ebp);
+            requested.emplace_back("esp",context.Esp);
+            requested.emplace_back("eflags",context.EFlags);
+            requested.emplace_back("eip",context.Eip);
+        }
+        HRESULT hr=writeContextRegisters(requested,L"IeXdiX86ExContext::SetContext");
+        trace(L"IeXdiX86ExContext::SetContext completed",hr);
+        return hr;
+    )}
 };
 
 class Factory final : public IClassFactory {
@@ -442,7 +621,7 @@ static LONG setStr(HKEY key,const wchar_t* name,const wchar_t* value){return Reg
 extern "C" API DllRegisterServer(){
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,regPath,0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.9 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.10 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.
