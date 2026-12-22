@@ -2,6 +2,7 @@
 #include "GdbBackend.h"
 #include "ExdiLegacyAbi.h"
 #include "KdVersion.h"
+#include "ExdiAddress.h"
 #include <new>
 #include <cstring>
 #include <cwchar>
@@ -189,17 +190,35 @@ public:
     API StopNotifyingRunChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;runListener.Release();trace(L"Run-state listener unregistered");return S_OK;}
 
     API ReadVirtualMemory(ADDRESS_TYPE address,DWORD count,BYTE width,BYTE* buffer,DWORD* actual) override {GUARDED(
-        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory address=0x%08lX count=%lu width=%u",static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
+        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory address=0x%016llX count=%lu width=%u",static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
         if(!actual)return E_POINTER;*actual=0;if(count && !buffer)return E_POINTER;
         if(width!=8 && width!=16 && width!=32 && width!=64)return E_INVALIDARG;
         const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
         if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        uint64_t va=static_cast<uint64_t>(address);if((va>>32)==0xffffffffULL)va=static_cast<DWORD>(va);
+        uint32_t guestAddress=0;
+        const uint64_t rawAddress=static_cast<uint64_t>(address);
+        if(!exdi::normalizeX86Address(rawAddress,guestAddress)){
+            wchar_t invalid[192];
+            _snwprintf_s(invalid,_countof(invalid),_TRUNCATE,
+                L"Rejecting non-x86 virtual address raw=0x%016llX",
+                static_cast<unsigned long long>(rawAddress));
+            trace(invalid,EXDI_E_ACCESSVIOLATION);
+            return EXDI_E_ACCESSVIOLATION;
+        }
+        const uint64_t va=guestAddress;
+        if(rawAddress!=va){
+            wchar_t normalized[192];
+            _snwprintf_s(normalized,_countof(normalized),_TRUNCATE,
+                L"Normalized sign-extended x86 address raw=0x%016llX guest=0x%08lX",
+                static_cast<unsigned long long>(rawAddress),
+                static_cast<unsigned long>(guestAddress));
+            trace(normalized);
+        }
         SAFEARRAY* arr=nullptr;hr=vbox.read(false,va,static_cast<DWORD>(bytes),&arr);if(FAILED(hr)){
             HRESULT mapped=exdiReadFailure(hr);wchar_t failure[224];
-            _snwprintf_s(failure,_countof(failure),_TRUNCATE,L"ReadVirtualMemory failed address=0x%08lX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
-                static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),
+            _snwprintf_s(failure,_countof(failure),_TRUNCATE,L"ReadVirtualMemory failed address=0x%016llX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
+                static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),
                 static_cast<unsigned long long>(bytes),static_cast<unsigned long>(hr),static_cast<unsigned long>(mapped));
             trace(failure,mapped);return mapped;
         }
@@ -214,18 +233,36 @@ public:
         SafeArrayDestroy(arr);wchar_t result[128];_snwprintf_s(result,_countof(result),_TRUNCATE,L"IeXdiServer::ReadVirtualMemory completed elements=%lu bytes=%llu",static_cast<unsigned long>(*actual),static_cast<unsigned long long>(bytes));trace(result,hr);return hr;
     )}
     API WriteVirtualMemory(ADDRESS_TYPE address,DWORD count,BYTE width,const BYTE* buffer,DWORD* actual) override {GUARDED(
-        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::WriteVirtualMemory address=0x%08lX count=%lu width=%u",static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
+        wchar_t request[192];_snwprintf_s(request,_countof(request),_TRUNCATE,L"IeXdiServer::WriteVirtualMemory address=0x%016llX count=%lu width=%u",static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),static_cast<unsigned>(width));trace(request);
         if(!actual)return E_POINTER;*actual=0;if(count && !buffer)return E_POINTER;
         if(width!=8 && width!=16 && width!=32 && width!=64)return E_INVALIDARG;
         const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
         if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        uint64_t va=static_cast<uint64_t>(address);if((va>>32)==0xffffffffULL)va=static_cast<DWORD>(va);
+        uint32_t guestAddress=0;
+        const uint64_t rawAddress=static_cast<uint64_t>(address);
+        if(!exdi::normalizeX86Address(rawAddress,guestAddress)){
+            wchar_t invalid[192];
+            _snwprintf_s(invalid,_countof(invalid),_TRUNCATE,
+                L"Rejecting non-x86 virtual address raw=0x%016llX",
+                static_cast<unsigned long long>(rawAddress));
+            trace(invalid,EXDI_E_ACCESSVIOLATION);
+            return EXDI_E_ACCESSVIOLATION;
+        }
+        const uint64_t va=guestAddress;
+        if(rawAddress!=va){
+            wchar_t normalized[192];
+            _snwprintf_s(normalized,_countof(normalized),_TRUNCATE,
+                L"Normalized sign-extended x86 address raw=0x%016llX guest=0x%08lX",
+                static_cast<unsigned long long>(rawAddress),
+                static_cast<unsigned long>(guestAddress));
+            trace(normalized);
+        }
         DWORD bytesWritten=0;hr=vbox.write(va,buffer,static_cast<DWORD>(bytes),&bytesWritten);
         *actual=static_cast<DWORD>(bytesWritten/unit);
         if(FAILED(hr)){
-            wchar_t failure[224];_snwprintf_s(failure,_countof(failure),_TRUNCATE,L"WriteVirtualMemory failed address=0x%08lX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
-                static_cast<unsigned long>(static_cast<DWORD>(address)),static_cast<unsigned long>(count),
+            wchar_t failure[224];_snwprintf_s(failure,_countof(failure),_TRUNCATE,L"WriteVirtualMemory failed address=0x%016llX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
+                static_cast<unsigned long long>(static_cast<uint64_t>(address)),static_cast<unsigned long>(count),
                 static_cast<unsigned long long>(bytes),static_cast<unsigned long>(hr),static_cast<unsigned long>(EXDI_E_ACCESSVIOLATION));
             trace(failure,EXDI_E_ACCESSVIOLATION);return EXDI_E_ACCESSVIOLATION;
         }
