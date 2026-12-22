@@ -612,6 +612,45 @@ public:
         value = decoded;
         return true;
     }
+    bool writeRegister(unsigned regnum, size_t bitsize, uint64_t value) {
+        if (!healthy) return false;
+        if (!bitsize || bitsize > 64 || bitsize % 8) {
+            error = "Unsupported RSP register width";
+            return false;
+        }
+        if (bitsize < 64 && (value >> bitsize) != 0) {
+            error = "RSP register value does not fit the advertised register width";
+            return false;
+        }
+
+        // The VirtualBox GDB stub implements the standard P packet by resolving
+        // the target.xml register number and calling its debug-register setter.
+        // RSP values are byte strings in target byte order (little-endian here).
+        static const char digits[] = "0123456789abcdef";
+        const size_t byteCount = bitsize / 8;
+        std::string command = "P" + hex(regnum) + "=";
+        command.reserve(command.size() + byteCount * 2);
+        for (size_t i = 0; i < byteCount; ++i) {
+            const unsigned byte = static_cast<unsigned>((value >> (i * 8)) & 0xff);
+            command.push_back(digits[byte >> 4]);
+            command.push_back(digits[byte & 0x0f]);
+        }
+
+        std::string reply;
+        if (!request(command, reply)) {
+            const std::string cause = error;
+            error = "RSP register-write transaction failed: regnum=" + hex(regnum) +
+                    " cause=\"" + cause.substr(0, 160) + "\"";
+            return false;
+        }
+        if (reply != "OK") {
+            error = "RSP register write rejected: regnum=" + hex(regnum) +
+                    " reply=\"" + reply.substr(0, 80) + "\"";
+            record("ERROR: " + error);
+            return false;
+        }
+        return true;
+    }
     bool monitorCommand(const std::string& command, std::string& output) {
         static const char digits[] = "0123456789abcdef";
         std::string encoded;
