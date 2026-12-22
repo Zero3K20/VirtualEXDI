@@ -228,9 +228,14 @@ public:
             if(!keys[i]||!*keys[i])return E_INVALIDARG;
             const auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
                 [keys,i](const rsp::RegisterInfo& item){return item.name==keys[i];});
-            if(info==targetRegisters.end()||!info->bitsize||info->bitsize>64||
-               info->bitsize%8)
+            if(info==targetRegisters.end()){
+                traceAscii(std::string("RSP register write is unsupported: target.xml does not advertise ")+keys[i],E_NOTIMPL);
                 return E_NOTIMPL;
+            }
+            if(!info->bitsize||info->bitsize>64||info->bitsize%8){
+                traceAscii(std::string("RSP register write is unsupported: register width is not a scalar <=64-bit value: ")+keys[i],E_NOTIMPL);
+                return E_NOTIMPL;
+            }
             if(info->bitsize<64&&(values[i]>>info->bitsize)!=0)
                 return E_INVALIDARG;
             for(const auto& previous:pending)
