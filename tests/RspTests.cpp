@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/ExdiAddress.h"
 #include "../src/KdVersion.h"
 #include <iostream>
 #include <deque>
@@ -33,6 +34,16 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        uint32_t guestAddress = 0;
+        CHECK(exdi::normalizeX86Address(0x00000000802b6067ULL, guestAddress) &&
+              guestAddress == 0x802b6067);
+        CHECK(exdi::normalizeX86Address(0xffffffff802b6067ULL, guestAddress) &&
+              guestAddress == 0x802b6067);
+        CHECK(exdi::normalizeX86Address(0x0000000000006040ULL, guestAddress) &&
+              guestAddress == 0x6040);
+        CHECK(!exdi::normalizeX86Address(0xffffffff00006040ULL, guestAddress));
+        CHECK(!exdi::normalizeX86Address(0x0000000100000000ULL, guestAddress));
+
         CHECK(rsp::frame("g") == "$g#67");
         std::vector<uint8_t> data;
         CHECK(rsp::decodeHex("00Ff80", data) && data == std::vector<uint8_t>({0, 255, 128}));
