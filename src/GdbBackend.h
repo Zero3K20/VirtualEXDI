@@ -47,8 +47,7 @@ public:
     ComRef& operator=(T* q){if(q)q->AddRef();auto old=p;p=q;if(old)old->Release();return *this;}
     void Release(){*this=nullptr;}
 };
-// Run control is limited to resume and interrupt. Step, breakpoints and physical
-// memory are not simulated using unsupported GDB packets.
+// Continue runs asynchronously. Instruction steps finish on the calling thread.
 class GdbBackend {
     rsp::TcpStream stream;
     rsp::Client client{stream};
@@ -374,6 +373,37 @@ public:
             return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
         }
         *out=SafeArrayCreateVector(VT_UI1,0,n);if(!*out)return E_OUTOFMEMORY;void* dest=nullptr;hr=SafeArrayAccessData(*out,&dest);if(FAILED(hr)){SafeArrayDestroy(*out);*out=nullptr;return hr;}memcpy(dest,b.data(),n);SafeArrayUnaccessData(*out);return S_OK;
+    }
+    HRESULT singleStep(bool& trap, uint64_t& pc){
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if(runError)return runResult;
+        rsp::Registers fresh;
+        std::string stop;
+        const auto result=client.singleStep(targetRegisters,wire64,x64,fresh,stop);
+        traceRspLog();
+        if(result==rsp::Client::StepResult::Rejected){
+            traceAscii(client.lastError(),E_NOTIMPL);
+            return E_NOTIMPL;
+        }
+        cache.clear();
+        cachedMonitorRegisters.clear();
+        monitorRegistersAttempted=false;
+        regs.clear();
+        if(result!=rsp::Client::StepResult::Stopped){
+            runError=true;
+            runResult=HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+            traceAscii(client.lastError(),runResult);
+            return runResult;
+        }
+        regs.swap(fresh);
+        lastPc=regs.at(x64?"rip":"eip");
+        pc=lastPc;
+        userStopRequested=false;
+        trap=stop.compare(1,2,"05")==0;
+        traceAscii("Step stop="+stop+" PC=0x"+rsp::hex(pc));
+        return S_OK;
     }
     HRESULT run(){
         {

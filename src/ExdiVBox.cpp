@@ -1,4 +1,4 @@
-// ExdiVBox 0.3.10: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.12: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "ExdiLegacyAbi.h"
 #include "KdVersion.h"
@@ -53,6 +53,7 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
     ComRef<IeXdiClientNotifyMemChg> memListener;
     bool x64;
     bool haltNotificationPending=false;
+    bool stepTrap=false;
     HRESULT ready() {
         if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
@@ -109,7 +110,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.10 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.12 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -142,7 +143,7 @@ public:
         hr=vbox.runStatus(running,failed,userStop,ip);if(FAILED(hr))return hr;
         if(failed){*status=rsError;*reason=hrUnknown;return S_OK;}
         *status=running?rsRunning:rsHalted;
-        *reason=running?hrNone:(userStop?hrUser:hrException);
+        *reason=running?hrNone:(userStop?hrUser:(stepTrap?hrStep:hrException));
         *pc=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
         wchar_t m[160];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::GetRunStatus %s PC=0x%08lX",running?L"running":L"halted",static_cast<unsigned long>(static_cast<DWORD>(ip)));trace(m);return S_OK;
     )}
@@ -150,7 +151,7 @@ public:
     }
     API Run() override {GUARDED(
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        hr=vbox.run();if(hr==S_OK)haltNotificationPending=true;
+        hr=vbox.run();if(hr==S_OK){haltNotificationPending=true;stepTrap=false;}
         trace(L"IeXdiServer::Run",hr);return hr;
     )}
     API Halt() override {GUARDED(
@@ -171,14 +172,44 @@ public:
         }else trace(L"Halt completed without a registered run-state listener");
         return hr;
     )}
-    API DoSingleStep() override {return EXDI_E_NOTIMPL;}
-    API DoMultipleStep(DWORD) override {return EXDI_E_NOTIMPL;}
-    API DoRangeStep(ADDRESS_TYPE,ADDRESS_TYPE) override {return EXDI_E_NOTIMPL;}
+    API DoSingleStep() override {GUARDED(
+        trace(L"IeXdiServer::DoSingleStep entered");
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        bool trap=false;uint64_t pc=0;
+        hr=vbox.singleStep(trap,pc);
+        if(FAILED(hr)){
+            hr=hr==E_NOTIMPL?EXDI_E_NOTIMPL:EXDI_E_COMMUNICATION;
+            trace(L"IeXdiServer::DoSingleStep failed",hr);
+            return hr;
+        }
+        stepTrap=trap;
+        haltNotificationPending=false;
+        // WinDbg can register after the call and query the completed stop.
+        // Notify existing listeners only on the owning COM thread.
+        ComRef<IeXdiClientNotifyRunChg> listener;
+        listener=runListener.get();
+        if(listener){
+            HRESULT notified=listener->NotifyRunStateChange(rsHalted,trap?hrStep:hrException,
+                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(pc)),0);
+            trace(L"Step state notification",notified);
+        }
+        trace(L"IeXdiServer::DoSingleStep completed");
+        return S_OK;
+    )}
+    API DoMultipleStep(DWORD count) override {
+        if(count==1)return DoSingleStep();
+        trace(L"IeXdiServer::DoMultipleStep unsupported count",EXDI_E_NOTIMPL);
+        return EXDI_E_NOTIMPL;
+    }
+    API DoRangeStep(ADDRESS_TYPE,ADDRESS_TYPE) override {
+        trace(L"IeXdiServer::DoRangeStep unsupported",EXDI_E_NOTIMPL);
+        return EXDI_E_NOTIMPL;
+    }
     API Reboot() override {return EXDI_E_NOTIMPL;}
     API GetBpSupport(BREAKPOINT_SUPPORT_TYPE* p) override {if(!p)return E_POINTER;ZeroMemory(p,sizeof(*p));return S_OK;}
     API GetNbCodeBpAvail(DWORD* hw,DWORD* sw) override {if(!hw||!sw)return E_POINTER;*hw=*sw=0;return S_OK;}
     API GetNbDataBpAvail(DWORD* n) override {if(!n)return E_POINTER;*n=0;return S_OK;}
-    API AddCodeBreakpoint(ADDRESS_TYPE,CBP_KIND,MEM_TYPE,DWORD,DWORD,IeXdiCodeBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API AddCodeBreakpoint(ADDRESS_TYPE,CBP_KIND,MEM_TYPE,DWORD,DWORD,IeXdiCodeBreakpoint** p) override {if(p)*p=nullptr;trace(L"AddCodeBreakpoint unsupported",EXDI_E_NOTIMPL);return EXDI_E_NOTIMPL;}
     API DelCodeBreakpoint(IeXdiCodeBreakpoint*) override {return EXDI_E_NOTIMPL;}
     API AddDataBreakpoint(ADDRESS_TYPE,ADDRESS_TYPE,DWORD,DWORD,BYTE,MEM_TYPE,BYTE,DATA_ACCESS_TYPE,DWORD,IeXdiDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
     API DelDataBreakpoint(IeXdiDataBreakpoint*) override {return EXDI_E_NOTIMPL;}
@@ -621,7 +652,7 @@ static LONG setStr(HKEY key,const wchar_t* name,const wchar_t* value){return Reg
 extern "C" API DllRegisterServer(){
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,regPath,0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.10 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.12 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.
