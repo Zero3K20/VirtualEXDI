@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.13 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.14 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -77,15 +77,15 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 `register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
-The DLL automatically resumes the initial VirtualBox trap once during WinDbg 6.12 startup. This also works with a direct WinDbg invocation:
+WinDbg 6.12 needs the first halted event to identify the kernel. Version 0.3.14 keeps the guest stopped until WinDbg requests execution. To automatically continue once after initialization without using `launch.cmd`, use this direct WinDbg command or save it as a shortcut:
 
 ```bat
-windbg.exe -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
+windbg.exe -v -c "g" -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
 ```
 
-Remove any startup `-c "g"` from shortcuts so it cannot continue the first manual break. The VM pauses briefly for the GDB handshake and initial register read. After WinDbg sends its startup IOCTL (0x8665) and subscribes for run changes, the first status query resumes the guest. Kernel identification and symbol loading may wait until the first Ctrl+Break. A plain initial trap is indistinguishable from an existing plain trap on this transport. Explicit watchpoint or breakpoint reasons and non-trap signals remain stopped. Clients that omit the startup IOCTL, including ComProbe, retain manual control.
+For this mode, press Ctrl+Break to inspect the guest. Omit `-c "g"` to stay at the initial prompt. In the EXDI log the initial halted status and successful `Ioctl VDKG` should precede `IeXdiServer::Run`. The `--run-control` probe checks the initial subscribed status before testing explicit Run and Halt.
 
-Press Ctrl+Break, then test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Core register writes are available through WinDbg's register editing while the guest is halted; memory writes remain halted-only. Single-instruction stepping is experimental. Test `t` on a simple instruction in assembly mode. For example, with the guest halted on `pop ebp`, run:
+After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Core register writes are available through WinDbg's register editing while the guest is halted; memory writes remain halted-only. Single-instruction stepping is experimental. Test `t` on a simple instruction in assembly mode. For example, with the guest halted on `pop ebp`, run:
 
 ```text
 r
