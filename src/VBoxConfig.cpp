@@ -17,14 +17,14 @@ int wmain(int argc, wchar_t** argv) {
     errno = 0;
     const unsigned long port = wcstoul(argv[2], &end, 10);
     if (errno || !end || *end || port == 0 || port > 65535) {
-        std::fwprintf(stderr, L"Invalid TCP port: %s\n", argv[2]);
+        std::fwprintf(stderr, L"Invalid TCP port: %ls\n", argv[2]);
         return 2;
     }
 
     const HRESULT hr = vboxapi::configureMachine(argv[1], static_cast<ULONG>(port));
     if (FAILED(hr)) {
         std::fwprintf(stderr,
-            L"VirtualBox COM configuration failed for VM '%s' (HRESULT 0x%08lX).\n",
+            L"VirtualBox COM configuration failed for VM '%ls' (HRESULT 0x%08lX).\n",
             argv[1], static_cast<unsigned long>(hr));
         return 1;
     }
