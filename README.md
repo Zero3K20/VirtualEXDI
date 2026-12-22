@@ -152,7 +152,14 @@ the same command that successfully connected in 0.3.1, then inspect
 Failed GDB/RSP memory reads now log the exact guest virtual address and byte
 length requested, the reply length, and the raw stub reply (for example,
 `E1F`). The first 256 failures per server process are recorded in detail;
-subsequent failures are suppressed after one notice to keep the log manageable.
+subsequent failures are suppressed after one notice to keep the log manageable. The
+current register-write branch also logs the complete 64-bit legacy EXDI
+`ADDRESS_TYPE` before converting it for the x86 guest. It only strips a
+`0xffffffff` upper word when bit 31 of the low DWORD is set (a valid
+sign-extended 32-bit address); other out-of-range values are rejected rather
+than silently truncated. This makes it possible to distinguish a genuinely
+low address such as `0x0000000000006067` from a malformed 64-bit address
+that would previously have been displayed and sent as `0x6067`.
 The `E..` value remains an opaque, stub-specific RSP error response: this build
 does not assign it an undocumented meaning or change how reads are handled.
 Use this build to identify whether WinDbg's failed probes overlap the known
