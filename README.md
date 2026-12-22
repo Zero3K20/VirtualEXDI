@@ -83,7 +83,7 @@ out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --extended-context
 
 The probe requests both system and SSE groups and prints CR0, CR2–CR4, MXCSR, and XMM0. This verifies the monitor-register path independently of WinDbg commands that may only request the basic context.
 
-To exercise the new register-write path without changing the guest's register values, keep the guest halted and run:
+To exercise the new register-write path without changing the guest's register values, close WinDbg first so its GDB connection is released, keep the guest halted, and run:
 
 ```bat
 out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --register-write
