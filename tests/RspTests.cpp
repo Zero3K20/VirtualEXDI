@@ -304,7 +304,7 @@ int main() {
         rejectedWrite.input = "+" + rsp::frame("E01");
         rsp::Client rw(rejectedWrite);
         CHECK(!rw.writeRegister(12, 32, 0x12345678));
-        CHECK(rw.lastError().find("reply=\\"E01\\"") != std::string::npos);
+        CHECK(rw.lastError().find("reply=\"E01\"") != std::string::npos);
 
         Fake invalidWidth;
         rsp::Client iw(invalidWidth);
