@@ -86,7 +86,7 @@ The probe requests both system and SSE groups and prints CR0, CR2–CR4, MXCSR, 
 To exercise the new register-write path without changing the guest's register values, keep the guest halted and run:
 
 ```bat
-out\\x64\\Release\\ComProbe.exe out\\x64\\Release\\ExdiVBox.dll --register-write
+out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --register-write
 ```
 
 The probe reads the core x86 integer, control, and segment groups, passes the same values back through `IeXdiX86Context::SetContext`, then reads them again and compares the result. This exercises the COM-surrogate and RSP `P`-packet path while leaving the register values unchanged.
