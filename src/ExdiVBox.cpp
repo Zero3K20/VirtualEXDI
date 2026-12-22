@@ -54,6 +54,36 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
         if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
     }
+    HRESULT writeContextRegisters(const std::vector<std::pair<const char*,uint64_t>>& requested,
+                                  const wchar_t* operation){
+        if(requested.empty())return ready();
+        std::vector<const char*> keys;
+        std::vector<uint64_t> values;
+        keys.reserve(requested.size());
+        values.reserve(requested.size());
+        for(const auto& item:requested){
+            keys.push_back(item.first);
+            values.push_back(item.second);
+        }
+        size_t written=0;
+        HRESULT hr=vbox.writeRegGroup(keys.data(),values.data(),keys.size(),&written);
+        wchar_t detail[192];
+        _snwprintf_s(detail,_countof(detail),_TRUNCATE,
+            L"%s requested=%llu completed=%llu",
+            operation,static_cast<unsigned long long>(requested.size()),
+            static_cast<unsigned long long>(written));
+        if(SUCCEEDED(hr)){
+            trace(detail,S_OK);
+            return S_OK;
+        }
+        HRESULT mapped=EXDI_E_COMMUNICATION;
+        if(hr==E_NOTIMPL) mapped=EXDI_E_NOTIMPL;
+        else if(hr==E_INVALIDARG) mapped=E_INVALIDARG;
+        else if(hr==HRESULT_FROM_WIN32(ERROR_BUSY)) mapped=hr;
+        else if(hr==HRESULT_FROM_WIN32(ERROR_WRITE_FAULT)) mapped=EXDI_E_ACCESSVIOLATION;
+        trace(detail,mapped);
+        return mapped;
+    }
 public:
     explicit Server(bool a):x64(a){InterlockedIncrement(&objects);}
     ~Server(){InterlockedDecrement(&objects);}
@@ -327,7 +357,58 @@ public:
             static_cast<unsigned long>(p->SegEs),static_cast<unsigned long>(p->SegDs));
         trace(context);trace(L"IeXdiX86Context::GetContext completed");return S_OK;
     )}
-    API SetContext(CONTEXT_X86) override {return EXDI_E_NOTIMPL;}
+    API SetContext(CONTEXT_X86 context) override {GUARDED(
+        trace(L"IeXdiX86Context::SetContext entered");
+        if(x64)return EXDI_E_NOTIMPL;
+        const BOOL wantSegments=context.RegGroupSelection.fSegmentRegs;
+        const BOOL wantControl=context.RegGroupSelection.fControlRegs;
+        const BOOL wantInteger=context.RegGroupSelection.fIntegerRegs;
+        const BOOL wantFloating=context.RegGroupSelection.fFloatingPointRegs;
+        const BOOL wantDebug=context.RegGroupSelection.fDebugRegs;
+        // The current VirtualBox GDB target description does not expose the
+        // full x87 register area. Do not silently claim that this group was set.
+        if(wantFloating)return EXDI_E_NOTIMPL;
+
+        std::vector<std::pair<const char*,uint64_t>> requested;
+        requested.reserve(24);
+        if(wantInteger){
+            requested.emplace_back("eax",context.Eax);
+            requested.emplace_back("ebx",context.Ebx);
+            requested.emplace_back("ecx",context.Ecx);
+            requested.emplace_back("edx",context.Edx);
+            requested.emplace_back("esi",context.Esi);
+            requested.emplace_back("edi",context.Edi);
+        }
+        if(wantSegments||wantControl){
+            requested.emplace_back("cs",context.SegCs);
+            requested.emplace_back("ss",context.SegSs);
+        }
+        if(wantSegments){
+            requested.emplace_back("gs",context.SegGs);
+            requested.emplace_back("fs",context.SegFs);
+            requested.emplace_back("es",context.SegEs);
+            requested.emplace_back("ds",context.SegDs);
+        }
+        if(wantDebug){
+            requested.emplace_back("dr0",context.Dr0);
+            requested.emplace_back("dr1",context.Dr1);
+            requested.emplace_back("dr2",context.Dr2);
+            requested.emplace_back("dr3",context.Dr3);
+            requested.emplace_back("dr6",context.Dr6);
+            requested.emplace_back("dr7",context.Dr7);
+        }
+        // Write EIP last so a multi-register update does not change the
+        // instruction pointer before the remaining requested state is set.
+        if(wantControl){
+            requested.emplace_back("ebp",context.Ebp);
+            requested.emplace_back("esp",context.Esp);
+            requested.emplace_back("eflags",context.EFlags);
+            requested.emplace_back("eip",context.Eip);
+        }
+        HRESULT hr=writeContextRegisters(requested,L"IeXdiX86Context::SetContext");
+        trace(L"IeXdiX86Context::SetContext completed",hr);
+        return hr;
+    )}
     API GetContext(PCONTEXT_X86_EX p) override {GUARDED(
         trace(L"IeXdiX86ExContext::GetContext entered");
         if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
@@ -419,7 +500,66 @@ public:
         trace(L"IeXdiX86ExContext::GetContext completed");
         return S_OK;
     )}
-    API SetContext(CONTEXT_X86_EX) override {return EXDI_E_NOTIMPL;}
+    API SetContext(CONTEXT_X86_EX context) override {GUARDED(
+        trace(L"IeXdiX86ExContext::SetContext entered");
+        if(x64)return EXDI_E_NOTIMPL;
+        const BOOL wantSegments=context.RegGroupSelection.fSegmentRegs;
+        const BOOL wantControl=context.RegGroupSelection.fControlRegs;
+        const BOOL wantInteger=context.RegGroupSelection.fIntegerRegs;
+        const BOOL wantFloating=context.RegGroupSelection.fFloatingPointRegs;
+        const BOOL wantDebug=context.RegGroupSelection.fDebugRegs;
+        const BOOL wantDescriptors=context.RegGroupSelection.fSegmentDescriptors;
+        const BOOL wantSse=context.RegGroupSelection.fSSERegisters;
+        const BOOL wantSystem=context.RegGroupSelection.fSystemRegisters;
+        // x87 values, XMM vectors and segment-descriptor tables are not scalar
+        // registers in the current VirtualBox GDB target description.
+        if(wantFloating||wantDescriptors||wantSse)return EXDI_E_NOTIMPL;
+
+        std::vector<std::pair<const char*,uint64_t>> requested;
+        requested.reserve(32);
+        if(wantInteger){
+            requested.emplace_back("eax",context.Eax);
+            requested.emplace_back("ebx",context.Ebx);
+            requested.emplace_back("ecx",context.Ecx);
+            requested.emplace_back("edx",context.Edx);
+            requested.emplace_back("esi",context.Esi);
+            requested.emplace_back("edi",context.Edi);
+        }
+        if(wantSegments||wantControl){
+            requested.emplace_back("cs",context.SegCs);
+            requested.emplace_back("ss",context.SegSs);
+        }
+        if(wantSegments){
+            requested.emplace_back("gs",context.SegGs);
+            requested.emplace_back("fs",context.SegFs);
+            requested.emplace_back("es",context.SegEs);
+            requested.emplace_back("ds",context.SegDs);
+        }
+        if(wantDebug){
+            requested.emplace_back("dr0",context.Dr0);
+            requested.emplace_back("dr1",context.Dr1);
+            requested.emplace_back("dr2",context.Dr2);
+            requested.emplace_back("dr3",context.Dr3);
+            requested.emplace_back("dr6",context.Dr6);
+            requested.emplace_back("dr7",context.Dr7);
+        }
+        if(wantSystem){
+            requested.emplace_back("cr0",context.Cr0);
+            requested.emplace_back("cr2",context.Cr2);
+            requested.emplace_back("cr3",context.Cr3);
+            requested.emplace_back("cr4",context.Cr4);
+        }
+        // Write EIP last, matching the basic context interface.
+        if(wantControl){
+            requested.emplace_back("ebp",context.Ebp);
+            requested.emplace_back("esp",context.Esp);
+            requested.emplace_back("eflags",context.EFlags);
+            requested.emplace_back("eip",context.Eip);
+        }
+        HRESULT hr=writeContextRegisters(requested,L"IeXdiX86ExContext::SetContext");
+        trace(L"IeXdiX86ExContext::SetContext completed",hr);
+        return hr;
+    )}
 };
 
 class Factory final : public IClassFactory {
