@@ -188,8 +188,12 @@ inline HRESULT getRegisters(IDispatch* debugger, ULONG cpuId,
         if (values) SafeArrayDestroy(values);
         return hr;
     }
+    VARTYPE namesType = VT_EMPTY, valuesType = VT_EMPTY;
     if (!names || !values || SafeArrayGetDim(names) != 1 ||
-        SafeArrayGetDim(values) != 1) {
+        SafeArrayGetDim(values) != 1 ||
+        FAILED(SafeArrayGetVartype(names, &namesType)) ||
+        FAILED(SafeArrayGetVartype(values, &valuesType)) ||
+        namesType != VT_BSTR || valuesType != VT_BSTR) {
         if (names) SafeArrayDestroy(names);
         if (values) SafeArrayDestroy(values);
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
