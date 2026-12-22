@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.9 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.10 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -20,8 +20,9 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 - The old IDL has no AMD64 context interface. Native x64 guest context is therefore not supported by this legacy-only release. An x64 build of the DLL is for loading into AMD64 WinDbg; it does not add x64 guest register support.
 - Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads. `IeXdiX86ExContext` attempts to read CR0–CR4, MXCSR, XMM0–XMM7, debug registers, and segment descriptors from the GDB monitor or the VirtualBox Main COM API (`IMachineDebugger::getRegisters`), caching results for the halted stop. If neither source or the required fields are available, the extended call still returns the basic context and marks the unsupported optional groups unavailable. Basic `IeXdiX86Context` requests do not invoke either fallback; missing selectors use individual `p` reads as a fallback to VirtualBox's `g` packet.
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
+- Implemented x86 `SetContext` register writes through individual GDB RSP `P` packets. Requested integer, control, and segment registers are resolved by name, register number, and width from the guest's `target.xml`; the entire selection is validated before the first write. The current VirtualBox 6.1.97 target description advertises the core x86 registers and selectors, so those groups are writable. x87 (80-bit), SSE (128-bit), segment-descriptor, and debug/system registers that are not advertised as scalar registers return `EXDI_E_NOTIMPL` instead of being silently ignored. Register writes are non-atomic: if a later `P` packet fails, earlier writes remain applied and the log reports the number completed.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
-- Deliberately not implemented: single/multiple/range step, register writes, physical-memory access, breakpoints, reboot, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. These return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step, breakpoint, or register-write commands in WinDbg.
+- Deliberately not implemented: single/multiple/range step, physical-memory access, breakpoints, reboot, x87/SSE register groups, segment-descriptor writes, unavailable debug/system registers, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. Unsupported requests return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step or breakpoint commands in WinDbg.
 - The GDB backend connects to the VM's GDB stub and expects the target to be halted when it first attaches. Run and Halt resume execution and interrupt it through RSP; stepping and breakpoint management are not implemented. Virtual-memory writes are sent only while the guest is halted.
 
 This is a compatibility/bring-up release, not a complete Windows kernel debugger. The COM ABI declarations are based on the cited IDL. This release also includes a reduced MIDL contract and proxy/stub build for COM surrogate activation, plus a small `VBoxConfig.exe` utility for configuring VirtualBox through its COM API. Neither the Visual Studio 2019 build nor WinDbg 6.12 activation can be executed in this environment; the user must build and test on Windows.
@@ -72,7 +73,7 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 `register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
-After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Do not use `p`, `t`, `bp`, memory writes, or register writes; those operations remain unsupported or halted-only.
+After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Core register writes are available through WinDbg's register editing while the guest is halted; memory writes remain halted-only. Do not use `p`, `t`, or `bp`.
 
 To explicitly exercise the extended register groups through the COM surrogate, keep the guest halted and run:
 
@@ -81,6 +82,14 @@ out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --extended-context
 ```
 
 The probe requests both system and SSE groups and prints CR0, CR2–CR4, MXCSR, and XMM0. This verifies the monitor-register path independently of WinDbg commands that may only request the basic context.
+
+To exercise the new register-write path without changing the guest's register values, keep the guest halted and run:
+
+```bat
+out\\x64\\Release\\ComProbe.exe out\\x64\\Release\\ExdiVBox.dll --register-write
+```
+
+The probe reads the core x86 integer, control, and segment groups, passes the same values back through `IeXdiX86Context::SetContext`, then reads them again and compares the result. This exercises the COM-surrogate and RSP `P`-packet path while leaving the register values unchanged.
 
 For an explicit run/halt callback check, disconnect WinDbg and run
 `out\x64\Release\ComProbe.exe out\x64\Release\ExdiVBox.dll --run-control`.
