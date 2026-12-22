@@ -205,6 +205,65 @@ public:
         for(size_t i=0;i<count;i++)values[i]=fetched[i];
         return S_OK;
     }
+    HRESULT writeRegGroup(const char* const* keys,const uint64_t* values,
+                          size_t count,size_t* registersWritten){
+        if(registersWritten)*registersWritten=0;
+        if(!keys||!values||!registersWritten||!count||count>64)return E_INVALIDARG;
+        HRESULT hr=ensure();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+
+        struct PendingRegister {
+            const rsp::RegisterInfo* info;
+            const char* name;
+            uint64_t value;
+        };
+        std::vector<PendingRegister> pending;
+        pending.reserve(count);
+
+        // Validate the entire requested context before sending any P packet.
+        // Register numbers and widths must come from the target's XML rather
+        // than from an assumed i386 register ordering.
+        for(size_t i=0;i<count;i++){
+            if(!keys[i]||!*keys[i])return E_INVALIDARG;
+            const auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
+                [keys,i](const rsp::RegisterInfo& item){return item.name==keys[i];});
+            if(info==targetRegisters.end()||!info->bitsize||info->bitsize>64||
+               info->bitsize%8)
+                return E_NOTIMPL;
+            if(info->bitsize<64&&(values[i]>>info->bitsize)!=0)
+                return E_INVALIDARG;
+            for(const auto& previous:pending)
+                if(previous.info->regnum==info->regnum)return E_INVALIDARG;
+            pending.push_back({&*info,keys[i],values[i]});
+        }
+
+        // A register change can invalidate both cached monitor values and
+        // the optional memory cache (for example after CR3/segment updates).
+        cache.clear();
+        cachedMonitorRegisters.clear();
+        monitorRegistersAttempted=false;
+
+        for(const auto& item:pending){
+            if(!client.writeRegister(item.info->regnum,item.info->bitsize,item.value)){
+                traceRspLog();
+                traceAscii(std::string("RSP register write failed name=")+item.name+
+                           " regnum="+rsp::hex(item.info->regnum)+": "+client.lastError(),
+                           HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
+                return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+            }
+            regs[item.name]=item.value;
+            if(std::strcmp(item.name,"eflags")==0)regs["rflags"]=item.value;
+            else if(std::strcmp(item.name,"rflags")==0)regs["eflags"]=item.value;
+            if(std::strcmp(item.name,"eip")==0)lastPc=static_cast<uint32_t>(item.value);
+            ++*registersWritten;
+        }
+        traceRspLog();
+        std::ostringstream message;
+        message<<"RSP register context write completed registers="<<*registersWritten;
+        traceAscii(message.str());
+        return S_OK;
+    }
     HRESULT monitorRegisters(rsp::MonitorRegisters& registers){
         registers.clear();
         HRESULT hr=ensure();if(FAILED(hr))return hr;
