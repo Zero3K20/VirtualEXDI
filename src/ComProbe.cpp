@@ -66,6 +66,51 @@ static bool probeExtendedContext(IeXdiServer* server){
     context->Release();
     return SUCCEEDED(hr);
 }
+static bool probeRegisterWrite(IeXdiServer* server){
+    IeXdiX86Context* context=nullptr;
+    HRESULT q=server->QueryInterface(__uuidof(IeXdiX86Context),reinterpret_cast<void**>(&context));
+    if(FAILED(q)||!context){
+        std::printf("Register-write QueryInterface failed: 0x%08lX\n",q);
+        return false;
+    }
+
+    // Round-trip the current values unchanged. This exercises COM SetContext
+    // and the backend's per-register RSP P packets without intentionally
+    // changing guest execution state.
+    CONTEXT_X86 before{};
+    before.RegGroupSelection.fSegmentRegs=TRUE;
+    before.RegGroupSelection.fControlRegs=TRUE;
+    before.RegGroupSelection.fIntegerRegs=TRUE;
+    HRESULT readHr=context->GetContext(&before);
+    if(FAILED(readHr)){
+        std::printf("Register-write probe GetContext failed: 0x%08lX\n",readHr);
+        context->Release();
+        return false;
+    }
+
+    HRESULT writeHr=context->SetContext(before);
+    CONTEXT_X86 after{};
+    after.RegGroupSelection.fSegmentRegs=TRUE;
+    after.RegGroupSelection.fControlRegs=TRUE;
+    after.RegGroupSelection.fIntegerRegs=TRUE;
+    HRESULT verifyHr=FAILED(writeHr)?writeHr:context->GetContext(&after);
+
+    const bool unchanged=SUCCEEDED(verifyHr) &&
+        before.Eax==after.Eax && before.Ebx==after.Ebx &&
+        before.Ecx==after.Ecx && before.Edx==after.Edx &&
+        before.Esi==after.Esi && before.Edi==after.Edi &&
+        before.Ebp==after.Ebp && before.Esp==after.Esp &&
+        before.Eip==after.Eip && before.EFlags==after.EFlags &&
+        before.SegCs==after.SegCs && before.SegSs==after.SegSs &&
+        before.SegDs==after.SegDs && before.SegEs==after.SegEs &&
+        before.SegFs==after.SegFs && before.SegGs==after.SegGs;
+
+    std::printf("IeXdiX86Context::SetContext unchanged-value probe: write=0x%08lX verify=0x%08lX EAX=%08lX EIP=%08lX result=%s\n",
+        writeHr,verifyHr,static_cast<unsigned long>(before.Eax),
+        static_cast<unsigned long>(before.Eip),unchanged?"PASS":"FAIL");
+    context->Release();
+    return SUCCEEDED(writeHr) && unchanged;
+}
 int wmain(int argc,wchar_t** argv){
     HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);if(FAILED(hr))return 1;
     HMODULE dll=LoadLibraryW(argc>1?argv[1]:L".\\ExdiVBox.dll");if(!dll){std::printf("LoadLibrary failed: %lu\n",GetLastError());CoUninitialize();return 2;}
@@ -88,6 +133,7 @@ int wmain(int argc,wchar_t** argv){
         RUN_STATUS_TYPE status=rsUnknown;HALT_REASON_TYPE reason=hrUnknown;ADDRESS_TYPE pc=0;DWORD exceptionCode=0;HRESULT rs=remote->GetRunStatus(&status,&reason,&pc,&exceptionCode);std::printf("Surrogate GetRunStatus: 0x%08lX, status=%lu, pc=%llX\n",rs,static_cast<unsigned long>(status),static_cast<unsigned long long>(pc));
         if(argc>2 && wcscmp(argv[2],L"--run-control")==0)runControlOk=probeRunControl(remote);
         if(argc>2 && wcscmp(argv[2],L"--extended-context")==0)runControlOk=probeExtendedContext(remote)&&runControlOk;
+        if(argc>2 && wcscmp(argv[2],L"--register-write")==0)runControlOk=probeRegisterWrite(remote)&&runControlOk;
         remote->Release();}
     CoUninitialize();return FAILED(hr)||FAILED(activation)||!runControlOk?3:0;
 }
