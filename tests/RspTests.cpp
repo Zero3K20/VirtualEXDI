@@ -286,6 +286,33 @@ int main() {
         CHECK(sc.readRegister(12, 32, v) && v == 0x11223344);
         CHECK(single.output.find(rsp::frame("pc")) != std::string::npos);
 
+        // The VirtualBox GDB stub supports standard P-packet writes. Register
+        // values are encoded as target-endian bytes, not host-endian integers.
+        Fake singleWrite;
+        singleWrite.input = "+" + rsp::frame("OK");
+        rsp::Client sw(singleWrite);
+        CHECK(sw.writeRegister(12, 32, 0x12345678));
+        CHECK(singleWrite.output.find(rsp::frame("Pc=78563412")) != std::string::npos);
+
+        Fake narrowWrite;
+        narrowWrite.input = "+" + rsp::frame("OK");
+        rsp::Client nw(narrowWrite);
+        CHECK(nw.writeRegister(7, 16, 0xabcd));
+        CHECK(narrowWrite.output.find(rsp::frame("P7=cdab")) != std::string::npos);
+
+        Fake rejectedWrite;
+        rejectedWrite.input = "+" + rsp::frame("E01");
+        rsp::Client rw(rejectedWrite);
+        CHECK(!rw.writeRegister(12, 32, 0x12345678));
+        CHECK(rw.lastError().find("reply=\\"E01\\"") != std::string::npos);
+
+        Fake invalidWidth;
+        rsp::Client iw(invalidWidth);
+        CHECK(!iw.writeRegister(12, 128, 0));
+        CHECK(invalidWidth.output.empty());
+        CHECK(!iw.writeRegister(12, 16, 0x10000));
+        CHECK(invalidWidth.output.empty());
+
         const std::string monitorText =
             "cpu0.cr0 = 0x000000008001003b\r\n"
             "cpu0.cr3 = 0x0000000000039000\n"
@@ -514,7 +541,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
