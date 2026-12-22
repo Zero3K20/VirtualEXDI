@@ -15,6 +15,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "PagingTests", "PagingTests.
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "ExdiVBoxProxy", "ExdiVBoxProxy.vcxproj", "{B9B5A52D-6F1C-4A91-9A13-8F6A0B4E2D77}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VBoxConfig", "VBoxConfig.vcxproj", "{C5B66E4A-2A93-4DA9-9ED2-6C9CB5686F0A}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Release|x64 = Release|x64
@@ -32,6 +34,8 @@ Global
 		{0DE5E0F7-DFD8-4873-B516-B9F0E727C30C}.Release|x64.Build.0 = Release|x64
 		{B9B5A52D-6F1C-4A91-9A13-8F6A0B4E2D77}.Release|x64.ActiveCfg = Release|x64
 		{B9B5A52D-6F1C-4A91-9A13-8F6A0B4E2D77}.Release|x64.Build.0 = Release|x64
+		{C5B66E4A-2A93-4DA9-9ED2-6C9CB5686F0A}.Release|x64.ActiveCfg = Release|x64
+		{C5B66E4A-2A93-4DA9-9ED2-6C9CB5686F0A}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

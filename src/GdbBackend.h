@@ -1,5 +1,6 @@
 #pragma once
 #include "TcpStream.h"  // Winsock2 before windows.h
+#include "VirtualBoxApi.h"
 #include <windows.h>
 #include <oleauto.h>
 #include <cwchar>
@@ -29,41 +30,6 @@ inline bool wideToUtf8(const std::wstring& input,std::string& output){
     std::vector<char> buffer(static_cast<size_t>(required));
     if(WideCharToMultiByte(CP_UTF8,0,input.c_str(),-1,buffer.data(),required,nullptr,nullptr)!=required)return false;
     output.assign(buffer.data(),static_cast<size_t>(required-1)); return true;
-}
-inline std::wstring quoteWindowsArgument(const std::wstring& argument){
-    std::wstring quoted(1,L'"');
-    size_t slashes=0;
-    for(wchar_t c:argument){
-        if(c==L'\\'){++slashes;continue;}
-        if(c==L'"'){
-            quoted.append(slashes*2+1,L'\\');
-            quoted.push_back(c);
-        }else{
-            quoted.append(slashes,L'\\');
-            quoted.push_back(c);
-        }
-        slashes=0;
-    }
-    quoted.append(slashes*2,L'\\');
-    quoted.push_back(L'"');
-    return quoted;
-}
-inline std::wstring vboxManagePath(){
-    auto configured=env(L"EXDIVBOX_VBOXMANAGE");
-    if(!configured.empty())return configured;
-    auto install=env(L"VBOX_MSI_INSTALL_PATH");
-    if(install.empty()){
-        DWORD n=GetEnvironmentVariableW(L"ProgramFiles",nullptr,0);
-        if(n){
-            std::vector<wchar_t> value(n);
-            DWORD copied=GetEnvironmentVariableW(L"ProgramFiles",value.data(),n);
-            if(copied&&copied<n)install.assign(value.data(),copied);
-        }
-        if(install.empty())return L"VBoxManage.exe";
-        install+=L"\\Oracle\\VirtualBox";
-    }
-    if(!install.empty()&&install.back()!=L'\\')install.push_back(L'\\');
-    return install+L"VBoxManage.exe";
 }
 inline void trace(const wchar_t* msg,HRESULT hr=S_OK) noexcept {
     wchar_t line[768];_snwprintf_s(line,_countof(line),_TRUNCATE,L"ExdiVBox [%lu] %s : 0x%08lX\r\n",GetCurrentProcessId(),msg,static_cast<unsigned long>(hr));OutputDebugStringW(line);
@@ -122,79 +88,22 @@ class GdbBackend {
         const auto vm=env(L"EXDIVBOX_VM");
         if(vm.empty()){
             if(!cachedMonitorRegisters.empty())return S_OK;
-            trace(L"Set EXDIVBOX_VM to enable VBoxManage register fallback",E_NOTIMPL);
+            trace(L"Set EXDIVBOX_VM to enable the VirtualBox Main COM API register fallback",E_NOTIMPL);
             return E_NOTIMPL;
         }
-        const auto executable=vboxManagePath();
-        SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};
-        HANDLE readPipe=nullptr,writePipe=nullptr;
-        if(!CreatePipe(&readPipe,&writePipe,&security,65536)){
-            DWORD error=GetLastError();
-            return cachedMonitorRegisters.empty()?HRESULT_FROM_WIN32(error):S_OK;
+
+        std::map<std::string,std::string> debuggerRegisters;
+        const HRESULT debuggerHr=vboxapi::readMachineRegisters(vm,0,debuggerRegisters);
+        if(SUCCEEDED(debuggerHr)){
+            cachedMonitorRegisters.insert(debuggerRegisters.begin(),debuggerRegisters.end());
+            trace(L"Extended registers loaded through VirtualBox IMachineDebugger COM API");
+        }else{
+            wchar_t message[256];
+            _snwprintf_s(message,_countof(message),_TRUNCATE,
+                L"VirtualBox IMachineDebugger::getRegisters failed (0x%08lX)",
+                static_cast<unsigned long>(debuggerHr));
+            trace(message,debuggerHr);
         }
-        if(!SetHandleInformation(readPipe,HANDLE_FLAG_INHERIT,0)){
-            DWORD error=GetLastError();CloseHandle(readPipe);CloseHandle(writePipe);
-            return cachedMonitorRegisters.empty()?HRESULT_FROM_WIN32(error):S_OK;
-        }
-        STARTUPINFOW startup{};startup.cb=sizeof(startup);
-        startup.dwFlags=STARTF_USESTDHANDLES;
-        startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
-        startup.hStdOutput=writePipe;
-        startup.hStdError=writePipe;
-        std::wstring command=quoteWindowsArgument(executable)+L" debugvm "+
-            quoteWindowsArgument(vm)+L" getregisters --cpu=0 all";
-        std::vector<wchar_t> commandLine(command.begin(),command.end());
-        commandLine.push_back(L'\0');
-        PROCESS_INFORMATION process{};
-        BOOL created=CreateProcessW(executable.c_str(),commandLine.data(),nullptr,nullptr,
-                                    TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process);
-        CloseHandle(writePipe);
-        if(!created){
-            DWORD error=GetLastError();CloseHandle(readPipe);
-            trace(L"VBoxManage register query could not be started",HRESULT_FROM_WIN32(error));
-            return cachedMonitorRegisters.empty()?HRESULT_FROM_WIN32(error):S_OK;
-        }
-        const ULONGLONG deadline=GetTickCount64()+10000;
-        std::string registerOutput;
-        bool timedOut=false,readFailed=false;
-        for(;;){
-            DWORD available=0;
-            if(!PeekNamedPipe(readPipe,nullptr,0,nullptr,&available,nullptr)){
-                if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
-                break;
-            }
-            if(available){
-                char buffer[4096];DWORD read=0;
-                DWORD amount=available<sizeof(buffer)?available:static_cast<DWORD>(sizeof(buffer));
-                if(!ReadFile(readPipe,buffer,amount,&read,nullptr)){
-                    if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
-                    break;
-                }
-                if(registerOutput.size()+read>1024*1024){readFailed=true;break;}
-                registerOutput.append(buffer,read);
-                continue;
-            }
-            DWORD state=WaitForSingleObject(process.hProcess,25);
-            if(state==WAIT_OBJECT_0)break;
-            if(state==WAIT_FAILED){readFailed=true;break;}
-            if(GetTickCount64()>=deadline){timedOut=true;break;}
-        }
-        if(timedOut||readFailed)TerminateProcess(process.hProcess,
-                                                  timedOut?ERROR_TIMEOUT:ERROR_READ_FAULT);
-        WaitForSingleObject(process.hProcess,INFINITE);
-        DWORD exitCode=1;GetExitCodeProcess(process.hProcess,&exitCode);
-        CloseHandle(process.hThread);CloseHandle(process.hProcess);CloseHandle(readPipe);
-        if(timedOut||readFailed||exitCode!=0){
-            trace(L"VBoxManage register query failed",timedOut?HRESULT_FROM_WIN32(ERROR_TIMEOUT):E_FAIL);
-            return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
-        }
-        rsp::MonitorRegisters debugvmRegisters;
-        if(!rsp::parseMonitorRegisters(registerOutput,debugvmRegisters)){
-            trace(L"VBoxManage returned no parseable CPU registers",E_NOTIMPL);
-            return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
-        }
-        cachedMonitorRegisters.insert(debugvmRegisters.begin(),debugvmRegisters.end());
-        trace(L"Extended registers loaded through VBoxManage debugvm");
         return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
     }
 public:
