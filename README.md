@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.15 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.16 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -77,9 +77,25 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 `register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
+### Kernel messages in the WinDbg command window
+
+Start classic WinDbg with the ExdiVBox `-kx` command below. The proxy sends text to the debugger output window. Settings are independent of auto-resume. Run the desired command from an elevated prompt, then restart WinDbg.
+
+| Command | Source |
+|---|---|
+| `configure.cmd --debug-output buffer` | Default. Collect the retained kernel print buffer at attach and new bytes at subsequent stops. |
+| `configure.cmd --debug-output "\\.\pipe\ReactOSDebug"` | Live plain-text serial output from a local VirtualBox host pipe. |
+| `configure.cmd --debug-output off` | Disable message forwarding. |
+
+**Buffer mode.** The proxy reads the x86 KdPrint buffer using debugger data or the matching nt symbols. A nonempty batch starts with `[ExdiVBox] KdPrint`. Start the VM, attach, run a workload that emits DbgPrint messages, then press Ctrl+Break. Resume and break again to check for new messages. The proxy reads at most the latest 64 KiB at each stop. A circular buffer can overwrite older text. Filtered messages or builds without a populated KdPrint buffer may produce no text. A failed read leaves the previous position intact for retry. The monitor never pauses the VM to poll its memory.
+
+**Live mode.** With the VM powered off, configure an unused VirtualBox serial port as Host Pipe. Have VirtualBox create the pipe at `\\.\pipe\ReactOSDebug` (leave Connect to existing pipe unchecked). Configure the guest to emit plain-text kernel debug output on that same port. For a ReactOS build with the text serial logger, use the corresponding COM port, for example COM1. Keep the GDB/EXDI connection on its usual TCP port. The proxy connects read-only, retries when disconnected and does not send serial commands. This mode replaces buffer output and does not decode binary KD packets. Do not share the pipe with a serial debugger or another reader.
+
+In either mode, check the EXDI log for `Kernel output monitor enabled`. A command-line startup command such as `-c "g"` disables automatic resume by the proxy but leaves message forwarding enabled.
+
 ### Automatic resume in classic WinDbg
 
-Version 0.3.15 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
+Version 0.3.16 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
 
 ```bat
 windbg.exe -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
@@ -143,6 +159,7 @@ unregister.cmd x64 Release
 | `EXDIVBOX_VM` | automatic by PID | VM name or UUID used to attach through the VirtualBox Main COM API |
 | `EXDIVBOX_REG_LAYOUT` | guest architecture | Optional RSP register layout override |
 | `EXDIVBOX_CACHE` | `0` | Optional halted-memory page cache; leave disabled for initial tests |
+| `EXDIVBOX_DEBUG_OUTPUT` | buffer | Registry only. Use buffer, off, or a local named pipe. |
 | `EXDIVBOX_AUTO_RESUME` | `1` | Registry only. Resume on initial WinDbg attach. Set to `0` to start halted. |
 | `EXDIVBOX_LOG` | unset | UTF-8 diagnostic log path |
 | `EXDIVBOX_RSP_TRACE` | `0` | Enable detailed RSP trace |

@@ -1,5 +1,6 @@
 #include "Rsp.h"
 #include "../src/ProxyStartup.h"
+#include "../src/KernelPrint.h"
 #include "../src/ExdiAddress.h"
 #include "../src/KdVersion.h"
 #include <iostream>
@@ -45,6 +46,7 @@ int main() {
                 L"exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl",L"-c",L"g"};
             CHECK(exdi::isExdiLaunch(4,args));
             CHECK(!exdi::isExdiLaunch(6,args));
+            CHECK(exdi::isExdiLaunch(6,args,true));
             CHECK(!exdi::isExdiLaunch(3,args));
             args[3]=L"exdi:clsid={00000000-0000-0000-0000-000000000000}";
             CHECK(!exdi::isExdiLaunch(4,args));
@@ -66,6 +68,47 @@ int main() {
                 CHECK(!guarded.consume(age,scenario!=4,scenario!=5));
                 CHECK(!guarded.consume(0,true,true));
             }
+        }
+        {
+            const uint32_t base=0x80600000u;
+            std::string ring="abcdefgh", data;
+            exdi::PrintCursor last;
+            bool lost=false;
+            int reads=0;
+            auto read=[&](uint32_t address,char* dest,uint32_t count){
+                ++reads;
+                CHECK(address>=base && (address-base)+count<=ring.size());
+                return ring.copy(dest,count,address-base)==count;
+            };
+            auto collect=[&](uint32_t offset,uint32_t wraps) {
+                return exdi::collectPrint(last,{base,8,base+offset,wraps},read,data,lost);
+            };
+            CHECK(collect(0,0) && !reads && data.empty());
+            CHECK(collect(4,0) && data=="abcd" && !lost);
+            CHECK(collect(4,0) && data.empty() && reads==1);
+            CHECK(collect(7,0) && data=="efg");
+            ring="ijcdefgh";
+            auto failed=[&](uint32_t addr,char* dest,uint32_t count){
+                return addr!=base && read(addr,dest,count);
+            };
+            CHECK(!exdi::collectPrint(last,{base,8,base+2,1},failed,data,lost));
+            CHECK(data.empty() && last.write==base+7);
+            CHECK(collect(2,1) && data=="hij" && !lost);
+            CHECK(collect(2,2) && data=="cdefghij" && !lost);
+            CHECK(collect(3,5) && data=="defghijc" && lost);
+            CHECK(collect(2,0) && data=="ij" && lost);
+            CHECK(!collect(8,0) && last.write==base+2);
+            last={base,8,base+7,UINT32_MAX};
+            CHECK(collect(1,1) && data=="hi" && !lost);
+            last={};
+            CHECK(collect(2,3) && data=="cdefghij");
+            CHECK(!exdi::collectPrint(last,{0xfffffff0u,64,0xfffffff0u,0},read,data,lost));
+            ring.assign(131072,'x');
+            CHECK(exdi::collectPrint(last,{base,131072,base+100000,0},read,data,lost));
+            CHECK(lost && data.size()==65536);
+            std::string text("A\0B\x1b%s\r\n",8);
+            exdi::cleanPrint(text);
+            CHECK(text=="A B %s\r\n");
         }
         uint32_t guestAddress = 0;
         CHECK(exdi::normalizeX86Address(0x00000000802b6067ULL, guestAddress) &&
@@ -669,7 +712,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

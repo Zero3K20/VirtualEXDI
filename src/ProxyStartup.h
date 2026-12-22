@@ -17,11 +17,11 @@ inline bool sameOption(const wchar_t* text, const wchar_t* option, bool prefix=f
     }
     return !*text || (prefix && *text==L',');
 }
-inline bool isExdiLaunch(int count, const wchar_t* const* args) {
+inline bool isExdiLaunch(int count, const wchar_t* const* args, bool allowCommands=false) {
     bool match=false;
     for(int i=1;i<count;++i) {
-        if (sameOption(args[i],L"-c") || sameOption(args[i],L"-cf") ||
-            sameOption(args[i],L"-cfr")) return false;
+        if (!allowCommands && (sameOption(args[i],L"-c") || sameOption(args[i],L"-cf") ||
+            sameOption(args[i],L"-cfr"))) return false;
         if (sameOption(args[i],L"-kx") && i+1<count) {
             match=sameOption(args[++i],
                 L"exdi:clsid={a8dbef92-8f0a-4a29-87f6-ffaa88a8c821}",true);

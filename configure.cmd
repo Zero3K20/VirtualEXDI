@@ -3,6 +3,7 @@ setlocal
 rem Run elevated once for the COM surrogate. Usage: configure.cmd x86 1234 [logfile] ["vm-name"]
 rem Change only the proxy startup behavior: configure.cmd --auto-resume 0 or 1
 set "KEY=HKLM\SOFTWARE\ExdiVBox"
+if /i "%~1"=="--debug-output" goto debugOutput
 if /i "%~1"=="--auto-resume" goto autoResume
 set "ARCH=%~1"
 if not defined ARCH set "ARCH=x86"
@@ -31,6 +32,19 @@ if not defined VM (
 "%VBOXCONFIG%" "%VM%" "%PORT%"
 if errorlevel 1 (echo VirtualBox COM configuration failed.& exit /b 1)
 echo ExdiVBox configured: guest=%ARCH%, GDB port=%PORT%, log=%LOG%, VM=%VM%
+exit /b 0
+
+:debugOutput
+set "SOURCE=%~2"
+if /i "%SOURCE%"=="buffer" goto saveOutput
+if /i "%SOURCE%"=="off" goto saveOutput
+if /i "%SOURCE:~0,9%"=="\\.\pipe\" if not "%SOURCE:~9%"=="" goto saveOutput
+echo Usage: configure.cmd --debug-output buffer, off, or "\\.\pipe\ReactOSDebug"
+exit /b 2
+
+:saveOutput
+call :setSetting EXDIVBOX_DEBUG_OUTPUT "%SOURCE%" || exit /b 1
+echo Restart WinDbg to apply the new kernel output setting.
 exit /b 0
 
 :autoResume

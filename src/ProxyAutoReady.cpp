@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <new>
 #include "ProxyStartup.h"
+#include "KernelOutput.h"
 
 extern "C" HRESULT STDAPICALLTYPE ExdiMidlGetClassObject(REFCLSID, REFIID, void**);
 
@@ -16,7 +17,7 @@ namespace {
 constexpr wchar_t settings[] = L"SOFTWARE\\ExdiVBox";
 LONG started = 0;
 
-bool eligibleHost() {
+bool eligibleHost(bool allowCommands) {
     wchar_t image[MAX_PATH];
     const DWORD length = GetModuleFileNameW(nullptr, image, MAX_PATH);
     if (!length || length >= MAX_PATH) return false;
@@ -26,7 +27,7 @@ bool eligibleHost() {
     int count = 0;
     auto args = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!args) return false;
-    const bool match=exdi::isExdiLaunch(count,args);
+    const bool match=exdi::isExdiLaunch(count,args,allowCommands);
     LocalFree(args);
     return match;
 }
@@ -63,6 +64,8 @@ class StartupEvents final : public DebugBaseEventCallbacks {
     LONG refs=1;
 public:
     exdi::ProxyStartup state;
+    bool ended=false;
+    bool pendingBreak=false;
     STDMETHOD_(ULONG,AddRef)() override { return InterlockedIncrement(&refs); }
     STDMETHOD_(ULONG,Release)() override {
         const LONG left=InterlockedDecrement(&refs);
@@ -75,14 +78,17 @@ public:
         return S_OK;
     }
     STDMETHOD(ChangeEngineState)(ULONG flags, ULONG64 arg) override {
-        if (flags!=DEBUG_CES_ALL && (flags & DEBUG_CES_EXECUTION_STATUS))
+        if (flags!=DEBUG_CES_ALL && (flags & DEBUG_CES_EXECUTION_STATUS)) {
+            if (!(arg & (DEBUG_STATUS_INSIDE_WAIT|DEBUG_STATUS_WAIT_TIMEOUT)))
+                pendingBreak=(arg & DEBUG_STATUS_MASK)==DEBUG_STATUS_BREAK;
             state.execution((arg & DEBUG_STATUS_INSIDE_WAIT)!=0,
                             (arg & DEBUG_STATUS_WAIT_TIMEOUT)!=0,
                             (arg & DEBUG_STATUS_MASK)==DEBUG_STATUS_BREAK);
+        }
         return S_OK;
     }
     STDMETHOD(SessionStatus)(ULONG status) override {
-        if (status!=DEBUG_SESSION_ACTIVE) state.cancel();
+        if (status!=DEBUG_SESSION_ACTIVE) { state.cancel(); ended=true; }
         return DEBUG_STATUS_NO_CHANGE;
     }
     STDMETHOD(Exception)(PEXCEPTION_RECORD64,ULONG) override {
@@ -110,50 +116,9 @@ bool matchingTarget(IDebugClient* client, IDebugControl* control) {
     return hr==S_OK && base!=0;
 }
 
-void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
-    auto events=new(std::nothrow) StartupEvents;
-    if (!events) return;
-    HRESULT hr=client->SetEventCallbacks(events);
-    if (hr!=S_OK) {
-        logResult("Could not subscribe",hr);
-        events->Release();
-        return;
-    }
-    logResult("Waiting for initial EXDI break");
-    // A late subscription must not consume the user's next Ctrl+Break.
-    ULONG initial=DEBUG_STATUS_NO_DEBUGGEE;
-    if (control->GetExecutionStatus(&initial)==S_OK &&
-        initial!=DEBUG_STATUS_NO_DEBUGGEE && initial!=DEBUG_STATUS_BREAK &&
-        matchingTarget(client,control)) events->state.cancel();
-    while (events->state.waiting() && GetTickCount64()-start<exdi::ProxyStartup::timeoutMs) {
-        hr=client->DispatchCallbacks(100);
-        if (FAILED(hr)) { events->state.cancel(); break; }
-    }
-    // The client belongs to this thread. Never execute commands from a callback.
-    const HRESULT removed=client->SetEventCallbacks(nullptr);
-    ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
-    const bool candidate=events->state.ready();
-    const bool target=removed==S_OK && candidate &&
-                      matchingTarget(client,control);
-    const bool stopped=target && control->GetExecutionStatus(&status)==S_OK &&
-                       status==DEBUG_STATUS_BREAK;
-    const bool resume=events->state.consume(GetTickCount64()-start,target,stopped);
-    events->Release();
-    if (removed!=S_OK) {
-        // A retained callback vtable must stay mapped for the engine's lifetime.
-        HMODULE pinned=nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           reinterpret_cast<LPCWSTR>(&started),&pinned);
-        logResult("Unsubscribe failed",removed);
-        return;
-    }
-    if (!resume || !enabled()) {
-        logResult(GetTickCount64()-start>=exdi::ProxyStartup::timeoutMs ?
-                  "Timed out waiting for startup" : !candidate ? "Startup cancelled" :
-                  !target ? "EXDI kernel or nt module unavailable" :
-                  "Target no longer stopped or resume disabled",hr);
-        return;
-    }
+void requestResume(IDebugControl* control) {
+    ULONG status=0;
+    HRESULT hr=S_OK;
     wchar_t name[96];
     _snwprintf_s(name,_countof(name),_TRUNCATE,L"Local\\ExdiVBoxWinDbgReady-%lu",
                  GetCurrentProcessId());
@@ -166,6 +131,71 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     }
     hr=control->SetExecutionStatus(DEBUG_STATUS_GO);
     logResult("Requested DEBUG_STATUS_GO",hr);
+}
+
+void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
+    auto events=new(std::nothrow) StartupEvents;
+    if (!events) return;
+    HRESULT hr=client->SetEventCallbacks(events);
+    if (hr!=S_OK) {
+        logResult("Could not subscribe",hr);
+        events->Release();
+        return;
+    }
+    exdi::KernelOutput output;
+    bool startup=enabled() && eligibleHost(false);
+    bool connected=false, wasStopped=false;
+    if (startup) logResult("Waiting for initial EXDI break");
+    else events->state.cancel();
+    if (output.active()) logResult("Kernel output monitor enabled");
+    while (!events->ended && (startup || output.active())) {
+        hr=client->DispatchCallbacks(100);
+        if (FAILED(hr) || events->ended) break;
+        const auto elapsed=GetTickCount64()-start;
+        ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
+        if (control->GetExecutionStatus(&status)!=S_OK) {
+            if (connected || elapsed>=exdi::ProxyStartup::timeoutMs) break;
+            continue;
+        }
+        if (status==DEBUG_STATUS_NO_DEBUGGEE) {
+            if (connected || elapsed>=exdi::ProxyStartup::timeoutMs) break;
+            continue;
+        }
+        if (!connected) {
+            ULONG kind=0,qualifier=0;
+            if (control->GetDebuggeeType(&kind,&qualifier)!=S_OK ||
+                kind!=DEBUG_CLASS_KERNEL || qualifier!=DEBUG_KERNEL_EXDI_DRIVER) {
+                if (elapsed>=exdi::ProxyStartup::timeoutMs) break;
+                continue;
+            }
+            connected=true;
+        }
+        output.pump(control);
+        const bool stopped=status==DEBUG_STATUS_BREAK;
+        const bool inspect=stopped && (events->pendingBreak || !wasStopped);
+        const bool target=inspect && matchingTarget(client,control);
+        if (target) output.stopped(client,control);
+        events->pendingBreak=false;
+        wasStopped=stopped && (target || wasStopped);
+        if (!startup) continue;
+        if (events->state.waiting() && !stopped && matchingTarget(client,control))
+            events->state.cancel();
+        if (events->state.waiting() && elapsed<exdi::ProxyStartup::timeoutMs) continue;
+        startup=false;
+        if (events->state.consume(GetTickCount64()-start,target,stopped) && enabled())
+            requestResume(control);
+        else logResult("Skipped resume (cancelled, timeout or target mismatch)");
+    }
+    const HRESULT removed=client->SetEventCallbacks(nullptr);
+    events->Release();
+    if (removed!=S_OK) {
+        // A retained callback vtable must stay mapped for the engine's lifetime.
+        HMODULE pinned=nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&started),&pinned);
+        logResult("Unsubscribe failed",removed);
+        return;
+    }
 }
 
 DWORD WINAPI worker(void* context) {
@@ -194,7 +224,8 @@ DWORD WINAPI worker(void* context) {
 // Called by COM after DLL initialization. No worker or debugger code in DllMain.
 extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid,REFIID iid,void** out) {
     const HRESULT hr=ExdiMidlGetClassObject(clsid,iid,out);
-    if (hr!=S_OK || !eligibleHost() || !enabled() ||
+    if (hr!=S_OK || !eligibleHost(true) ||
+        (!exdi::KernelOutput().active() && (!enabled() || !eligibleHost(false))) ||
         InterlockedCompareExchange(&started,1,0)!=0) return hr;
     HMODULE self=nullptr;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
