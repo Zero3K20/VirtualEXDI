@@ -6,6 +6,10 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "iphlpapi.lib")
+#endif
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -35,6 +39,39 @@ public:
         if(started)WSACleanup();
 #endif
     }
+#ifdef _WIN32
+    // Match the server half of this exact connection, including our ephemeral port.
+    DWORD peerPid() const {
+        const SOCKET active = sock.load();
+        sockaddr_in local{}, peer{};
+        int length = sizeof(local);
+        if (active == invalid ||
+            getsockname(active, reinterpret_cast<sockaddr*>(&local), &length) ||
+            getpeername(active, reinterpret_cast<sockaddr*>(&peer), &length)) return 0;
+
+        DWORD bytes = 0;
+        std::vector<DWORD> buffer;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const DWORD status = GetExtendedTcpTable(buffer.empty() ? nullptr : buffer.data(),
+                &bytes, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+            if (status == ERROR_INSUFFICIENT_BUFFER) {
+                buffer.resize(bytes / sizeof(DWORD) + 1);
+                continue;
+            }
+            if (status != NO_ERROR || buffer.empty()) return 0;
+            auto table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.data());
+            for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+                const auto& row = table->table[i];
+                if (row.dwState == MIB_TCP_STATE_ESTAB &&
+                    row.dwLocalAddr == peer.sin_addr.s_addr && row.dwLocalPort == peer.sin_port &&
+                    row.dwRemoteAddr == local.sin_addr.s_addr && row.dwRemotePort == local.sin_port)
+                    return row.dwOwningPid;
+            }
+            break;
+        }
+        return 0;
+    }
+#endif
     bool open(unsigned port){close();pos=end=0;if(!port||port>65535)return false;
 #ifdef _WIN32
         if(!started){WSADATA w;if(WSAStartup(MAKEWORD(2,2),&w))return false;started=true;}

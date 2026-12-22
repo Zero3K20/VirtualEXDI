@@ -112,6 +112,45 @@ int main() {
         CHECK(rsp::coreRegisters(makeRegs(true), true, false, regs) && regs.at("eip") == 16);
         CHECK(!rsp::coreRegisters("0", false, false, regs));
 
+        // 6.1.97 trace: P0=b0603080 got only an ACK and broke subsequent Run.
+        {
+            const char* names[] = {"eax","ebx","ecx","edx","esi","edi","ebp","esp",
+                                   "eip","eflags","cs","ss","ds","es","fs","gs"};
+            const uint64_t values[] = {0x803060b0,0,0,0x3fe,0xeb18,0xe69c,0xe5d8,0xe5d0,
+                                       0x802fafa9,0x200002,8,16,35,35,48,0};
+            rsp::RegisterInfo info[16];
+            rsp::Registers snapshot;
+            std::vector<rsp::PendingRegister> pending;
+            for(unsigned i=0;i<16;++i){
+                info[i]={names[i],32,i};
+                snapshot[names[i]]=values[i];
+                pending.push_back({&info[i],names[i],values[i]});
+            }
+            auto changed=pending;
+            CHECK(rsp::discardUnchanged(pending,snapshot)==16 && pending.empty());
+            Fake wire;
+            rsp::Client session(wire);
+            wire.input="+"+rsp::frame("01000000")+"+";
+            changed[0].value=1;
+            snapshot.erase("gs"); // missing zero must not compare equal
+            size_t completed=rsp::discardUnchanged(changed,snapshot);
+            CHECK(completed==14 && changed.size()==2);
+            int calls=0;
+            CHECK(!rsp::applyRegisterChanges(changed,snapshot,completed,
+                [&](const rsp::PendingRegister&){return ++calls==1;},
+                [&](const rsp::PendingRegister& item,uint64_t& value){
+                    return session.readRegister(item.info->regnum,item.info->bitsize,value);
+                }));
+            CHECK(calls==2 && completed==15 && snapshot.at("eax")==1 && !snapshot.count("gs"));
+            CHECK(session.resume("c"));
+            CHECK(wire.output==rsp::frame("p0")+"+"+rsp::frame("c"));
+            completed=0;
+            CHECK(!rsp::applyRegisterChanges(changed,snapshot,completed,
+                [](const rsp::PendingRegister&){return true;},
+                [](const rsp::PendingRegister&,uint64_t& value){value=2;return true;}));
+            CHECK(completed==0 && snapshot.at("eax")==2);
+        }
+
         // Continue returns after the packet ACK; the stop reply arrives asynchronously.
         Fake running;
         running.input = "+" + rsp::frame("T05thread:01;") +

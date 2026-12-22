@@ -235,6 +235,40 @@ struct RegisterInfo {
     size_t bitsize = 0;
     unsigned regnum = 0;
 };
+struct PendingRegister {
+    const RegisterInfo* info;
+    const char* name;
+    uint64_t value;
+};
+
+// Only compare against values captured at this halt. Unknown is never equal.
+inline size_t discardUnchanged(std::vector<PendingRegister>& pending, const Registers& regs) {
+    const size_t count = pending.size();
+    pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const PendingRegister& item) {
+        const auto it = regs.find(item.name);
+        return it != regs.end() && it->second == item.value;
+    }), pending.end());
+    return count - pending.size();
+}
+
+// Verify through an independent target read, never through the write cache.
+template<class Writer, class Reader>
+inline bool applyRegisterChanges(const std::vector<PendingRegister>& pending, Registers& regs,
+                                 size_t& completed, Writer write, Reader read) {
+    for (const auto& item : pending) {
+        regs.erase(item.name);
+        if (item.info->name == "eflags") regs.erase("rflags");
+        if (!write(item)) return false;
+        uint64_t observed = 0;
+        if (!read(item, observed)) return false;
+        regs[item.name] = observed;
+        if (item.info->name == "eflags") regs["rflags"] = observed;
+        if (observed != item.value) return false;
+        ++completed;
+    }
+    return true;
+}
+
 inline bool xmlAttribute(const std::string& tag, const char* name, std::string& value) {
     const std::string key = std::string(name) + "=";
     size_t p = 0;
@@ -626,8 +660,8 @@ public:
             return false;
         }
 
-        // The VirtualBox GDB stub implements the standard P packet by resolving
-        // the target.xml register number and calling its debug-register setter.
+        // Optional protocol primitive. ExdiVBox avoids P on VirtualBox 6.1.97
+        // because the stub can acknowledge receipt without sending a reply.
         // RSP values are byte strings in target byte order (little-endian here).
         static const char digits[] = "0123456789abcdef";
         const size_t byteCount = bitsize / 8;

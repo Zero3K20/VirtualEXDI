@@ -68,6 +68,14 @@ class GdbBackend {
         for(const auto& event:client.takeTraceLog())
             traceAscii("RSP: "+event);
     }
+    template<class Operation>
+    HRESULT withVmDebugger(Operation operation){
+        const auto vm=env(L"EXDIVBOX_VM");
+        const DWORD pid=stream.peerPid();
+        traceAscii(std::string("VirtualBox COM ")+(vm.empty()?"auto-detect":"configured VM")+
+                   " GDB peer PID="+std::to_string(pid));
+        return vboxapi::withDebugger(vm,pid,operation);
+    }
     HRESULT loadMonitorRegistersLocked(){
         if(monitorRegistersAttempted)
             return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
@@ -85,15 +93,10 @@ class GdbBackend {
             traceAscii("VirtualBox info registers monitor request failed: "+client.lastError(),E_NOTIMPL);
             traceRspLog();
         }
-        const auto vm=env(L"EXDIVBOX_VM");
-        if(vm.empty()){
-            if(!cachedMonitorRegisters.empty())return S_OK;
-            trace(L"Set EXDIVBOX_VM to enable the VirtualBox Main COM API register fallback",E_NOTIMPL);
-            return E_NOTIMPL;
-        }
-
         std::map<std::string,std::string> debuggerRegisters;
-        const HRESULT debuggerHr=vboxapi::readMachineRegisters(vm,0,debuggerRegisters);
+        const HRESULT debuggerHr=withVmDebugger([&](IDispatch* debugger){
+            return vboxapi::getRegisters(debugger,0,debuggerRegisters);
+        });
         if(SUCCEEDED(debuggerHr)){
             cachedMonitorRegisters.insert(debuggerRegisters.begin(),debuggerRegisters.end());
             trace(L"Extended registers loaded through VirtualBox IMachineDebugger COM API");
@@ -120,6 +123,7 @@ public:
         if(attached)return S_OK;
         if(attempted)return E_ABORT;attempted=true;
         auto arch=env(L"EXDIVBOX_ARCH"),layout=env(L"EXDIVBOX_REG_LAYOUT"),port=env(L"EXDIVBOX_PORT");
+        if(arch.empty())arch=L"x86";
         if(arch!=L"x86"&&arch!=L"x64"){trace(L"Set EXDIVBOX_ARCH=x86 or x64",E_INVALIDARG);return E_INVALIDARG;}
         x64=arch==L"x64";if(layout.empty())layout=arch;if(layout!=L"x86"&&layout!=L"x64")return E_INVALIDARG;wire64=layout==L"x64";if(x64&&!wire64)return E_INVALIDARG;
         unsigned long p=1234;if(!port.empty()){wchar_t* end=nullptr;p=wcstoul(port.c_str(),&end,10);if(!end||*end||!p||p>65535)return E_INVALIDARG;}
@@ -213,15 +217,10 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
 
-        struct PendingRegister {
-            const rsp::RegisterInfo* info;
-            const char* name;
-            uint64_t value;
-        };
-        std::vector<PendingRegister> pending;
+        std::vector<rsp::PendingRegister> pending;
         pending.reserve(count);
 
-        // Validate the entire requested context before sending any P packet.
+        // Validate the entire requested context before changing any register.
         // Register numbers and widths must come from the target's XML rather
         // than from an assumed i386 register ordering.
         for(size_t i=0;i<count;i++){
@@ -243,31 +242,38 @@ public:
             pending.push_back({&*info,keys[i],values[i]});
         }
 
-        // A register change can invalidate both cached monitor values and
-        // the optional memory cache (for example after CR3/segment updates).
-        cache.clear();
-        cachedMonitorRegisters.clear();
-        monitorRegistersAttempted=false;
+        *registersWritten=rsp::discardUnchanged(pending,regs);
+        traceAscii("SetContext unchanged="+std::to_string(*registersWritten)+
+                   " changed or unknown="+std::to_string(pending.size()));
+        if(pending.empty())return S_OK;
 
-        for(const auto& item:pending){
-            if(!client.writeRegister(item.info->regnum,item.info->bitsize,item.value)){
-                traceRspLog();
-                traceAscii(std::string("RSP register write failed name=")+item.name+
-                           " regnum="+rsp::hex(item.info->regnum)+": "+client.lastError(),
-                           HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
-                return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-            }
-            regs[item.name]=item.value;
-            if(std::strcmp(item.name,"eflags")==0)regs["rflags"]=item.value;
-            else if(std::strcmp(item.name,"rflags")==0)regs["eflags"]=item.value;
-            if(std::strcmp(item.name,"eip")==0)lastPc=static_cast<uint32_t>(item.value);
-            ++*registersWritten;
-        }
-        traceRspLog();
-        std::ostringstream message;
-        message<<"RSP register context write completed registers="<<*registersWritten;
-        traceAscii(message.str());
-        return S_OK;
+        // VirtualBox 6.1.97 can ACK P without replying. Avoid sending it, even
+        // as a probe. An unsuccessful COM call leaves the RSP stream usable.
+        hr=withVmDebugger([&](IDispatch* debugger)->HRESULT{
+            cache.clear();
+            cachedMonitorRegisters.clear();
+            monitorRegistersAttempted=false;
+            HRESULT writeHr=S_OK;
+            const bool verified=rsp::applyRegisterChanges(pending,regs,*registersWritten,
+                [&](const rsp::PendingRegister& item){
+                    writeHr=vboxapi::setRegister(debugger,item.info->name,item.value);
+                    traceAscii("VirtualBox COM setRegister "+item.info->name,writeHr);
+                    return SUCCEEDED(writeHr);
+                },
+                [&](const rsp::PendingRegister& item,uint64_t& observed){
+                    const bool read=client.readRegister(item.info->regnum,item.info->bitsize,observed);
+                    traceRspLog();
+                    if(read && item.info->name=="eip")lastPc=observed;
+                    if(!read || observed!=item.value)
+                        traceAscii("Register verification failed: "+item.info->name,
+                                   HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
+                    return read;
+                });
+            if(FAILED(writeHr))return writeHr;
+            return verified?S_OK:HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        });
+        if(FAILED(hr))trace(L"VirtualBox COM context update failed",hr);
+        return hr;
     }
     HRESULT monitorRegisters(rsp::MonitorRegisters& registers){
         registers.clear();
