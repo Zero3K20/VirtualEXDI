@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cwctype>
+#include <cctype>
 #include <utility>
 
 namespace vboxapi {
