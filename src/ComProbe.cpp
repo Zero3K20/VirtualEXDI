@@ -24,11 +24,31 @@ public:
 };
 
 static bool probeRunControl(IeXdiServer* server){
+    // Reproduce the WinDbg 6.12 startup sequence before explicitly running.
+    const DWORD setup=0x8665;
+    BYTE output[12]={};
+    DWORD used=0;
+    HRESULT init=server->Ioctl(sizeof(setup),reinterpret_cast<const BYTE*>(&setup),
+                               sizeof(output),&used,output);
+    if(init!=S_OK)return false;
     auto listener=new RunListener;
     DWORD cookie=0;
     HRESULT subscribed=server->StartNotifyingRunChg(listener,&cookie);
     std::printf("StartNotifyingRunChg: 0x%08lX\n",subscribed);
     if(FAILED(subscribed)){listener->Release();return false;}
+    RUN_STATUS_TYPE initial=rsUnknown;
+    HALT_REASON_TYPE initialReason=hrUnknown;
+    ADDRESS_TYPE initialPc=0;
+    DWORD initialCode=0;
+    HRESULT query=server->GetRunStatus(&initial,&initialReason,&initialPc,&initialCode);
+    if(query!=S_OK || initial!=rsHalted || listener->notifications!=0){
+        std::printf("FAIL: expected a halted target before explicit Run()\n");
+        if(query==S_OK && initial==rsRunning)server->Halt();
+        server->StopNotifyingRunChg(cookie);
+        listener->Release();
+        return false;
+    }
+    std::printf("Initial subscribed status: halted (PASS)\n");
     HRESULT run=server->Run();
     std::printf("Run: 0x%08lX\n",run);
     if(run==S_OK)Sleep(1000);

@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/ProxyStartup.h"
 #include "../src/ExdiAddress.h"
 #include "../src/KdVersion.h"
 #include <iostream>
@@ -34,6 +35,38 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            CHECK(exdi::autoResumeEnabled(true,false,nullptr));
+            CHECK(exdi::autoResumeEnabled(false,true,L"1"));
+            CHECK(!exdi::autoResumeEnabled(false,true,L"0"));
+            CHECK(!exdi::autoResumeEnabled(false,true,L"11"));
+            CHECK(!exdi::autoResumeEnabled(false,false,L"1"));
+            const wchar_t* args[]={L"windbg.exe",L"-v",L"-kx",
+                L"exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl",L"-c",L"g"};
+            CHECK(exdi::isExdiLaunch(4,args));
+            CHECK(!exdi::isExdiLaunch(6,args));
+            CHECK(!exdi::isExdiLaunch(3,args));
+            args[3]=L"exdi:clsid={00000000-0000-0000-0000-000000000000}";
+            CHECK(!exdi::isExdiLaunch(4,args));
+            exdi::ProxyStartup startup;
+            startup.execution(true,false,true); // callback still inside WaitForEvent
+            startup.execution(false,true,true); // a timeout is not a stop
+            CHECK(startup.waiting());
+            startup.execution(false,false,true);
+            CHECK(startup.consume(100,true,true));
+            startup.execution(false,false,true);
+            CHECK(!startup.consume(200,true,true)); // later Ctrl+Break
+            for(int scenario=0;scenario<7;++scenario){
+                exdi::ProxyStartup guarded;
+                if(scenario==0)guarded.cancel(); // exception or disconnect
+                if(scenario==1)guarded.execution(false,false,false); // already ran
+                if(scenario!=2)guarded.execution(false,false,true);
+                if(scenario==6)guarded.execution(false,false,false); // resumed meanwhile
+                const unsigned age=scenario==3?exdi::ProxyStartup::timeoutMs:50;
+                CHECK(!guarded.consume(age,scenario!=4,scenario!=5));
+                CHECK(!guarded.consume(0,true,true));
+            }
+        }
         uint32_t guestAddress = 0;
         CHECK(exdi::normalizeX86Address(0x00000000802b6067ULL, guestAddress) &&
               guestAddress == 0x802b6067);
@@ -636,7 +669,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
