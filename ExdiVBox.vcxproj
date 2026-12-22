@@ -56,6 +56,7 @@
     <ClInclude Include="src\KdVersion.h" />
     <ClInclude Include="src\Rsp.h" />
     <ClInclude Include="src\TcpStream.h" />
+    <ClInclude Include="src\VirtualBoxApi.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="src\ExdiVBox.def" />
