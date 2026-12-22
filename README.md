@@ -1,10 +1,10 @@
-# ExdiVBox 0.3.11 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.12 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
 > traffic only. WinDbg 6.12 activation and live VirtualBox 6.1.97 interoperability
 > have not been verified here. In particular, the `0x8665` IOCTL response is
-> experimental, and stepping, breakpoints, physical-memory access,
+> experimental, and breakpoints, physical-memory access,
 > and native x64 guest context are not implemented. Legacy `Kd=Ioctl` provides
 > x86 kernel-version metadata through a validated boot-processor KPCR lookup.
 > Do not assume kernel-symbol or `!process` support.
@@ -22,8 +22,8 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Register and virtual-memory access remains halted-only.
 - Both x86 `SetContext` interfaces validate scalar requests against `target.xml` and skip values already observed at this stop. VirtualBox 6.1.97 can acknowledge a GDB `P` packet without replying, so the backend uses CPU 0's COM `setRegister` for changes and verifies each with a fresh lowercase `p` read. If VM lookup or COM fails, the request fails without sending `P`. Writes are sequential. A failed verification can leave the guest changed. The completed count includes unchanged and verified registers.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
-- Deliberately not implemented: single/multiple/range step, physical-memory access, breakpoints, reboot, x87/SSE register groups, segment-descriptor writes, unavailable debug/system registers, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. Unsupported requests return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Do not issue step or breakpoint commands in WinDbg.
-- The GDB backend connects to the VM's GDB stub and expects the target to be halted when it first attaches. Run and Halt resume execution and interrupt it through RSP; stepping and breakpoint management are not implemented. Virtual-memory writes are sent only while the guest is halted.
+- Deliberately not implemented: multi-instruction and range stepping, physical-memory access, breakpoints, reboot, x87/SSE register groups, segment-descriptor writes, unavailable debug/system registers, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. Unsupported requests return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Avoid breakpoint commands and stepping over calls.
+- The GDB backend connects to the VM's GDB stub and expects the target to be halted when it first attaches. Run and Halt resume execution and interrupt it through RSP; single instructions use the RSP `s` command. Virtual-memory writes are sent only while the guest is halted.
 
 This is a compatibility/bring-up release, not a complete Windows kernel debugger. The COM ABI declarations are based on the cited IDL. This release also includes a reduced MIDL contract and proxy/stub build for COM surrogate activation, plus a small `VBoxConfig.exe` utility for configuring VirtualBox through its COM API. Neither the Visual Studio 2019 build nor WinDbg 6.12 activation can be executed in this environment; the user must build and test on Windows.
 
@@ -77,7 +77,17 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 `register.cmd` registers both the EXDI DLL and its MIDL-generated proxy/stub. The EXDI DLL is registered for COM surrogate activation through `AppID\DllSurrogate`, because the no-`InProc` path used by older debuggers is out-of-process. `configure.cmd` stores the guest architecture, GDB port, and log path under `HKLM\SOFTWARE\ExdiVBox`; on 64-bit Windows it writes both registry views so either bitness of `dllhost.exe` can read the settings. The surrogate does not inherit the launching WinDbg process environment. `launch.cmd` selects the legacy `Kd=Ioctl` mode, which asks the EXDI server for `DBGKD_GET_VERSION64`; the server locates and validates the block through the standard x86 boot-processor KPCR at `0xFFDFF000`. The launcher adds this mode automatically, so no version-block address is needed. WinDbg 6.12 compatibility still requires live validation.
 
-After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Core register writes are available through WinDbg's register editing while the guest is halted; memory writes remain halted-only. Do not use `p`, `t`, or `bp`.
+After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Core register writes are available through WinDbg's register editing while the guest is halted; memory writes remain halted-only. Single-instruction stepping is experimental. Test `t` on a simple instruction in assembly mode. For example, with the guest halted on `pop ebp`, run:
+
+```text
+r
+u @eip L2
+t
+r
+u @eip L2
+```
+
+For a normal x86 `5d` instruction, expect EIP to increase by one and ESP by four. Look for `DoSingleStep entered`, `Step stop=`, and the new PC. The server waits for a stop and a fresh register snapshot before returning. A stub that rejects stepping receives no automatic continue. If the transport fails, reconnect and inspect the guest before retrying. A single instruction can execute even if its reply is lost. WinDbg `p` on a call may require temporary breakpoint support, which this build lacks.
 
 To explicitly exercise the extended register groups through the COM surrogate, keep the guest halted and run:
 

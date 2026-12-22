@@ -502,6 +502,11 @@ public:
         }
         if (!gotAck) return fail("Repeated request NAK");
 
+        // A fast single-step stop may arrive before the command ACK.
+        if (cmd == "s" && stopReply(stopNotification)) {
+            response.swap(stopNotification);
+            return true;
+        }
         if (!earlyReplies.empty()) {
             response = earlyReplies.front();
             earlyReplies.pop_front();
@@ -510,8 +515,8 @@ public:
             for (unsigned i = 0; i < 64; ++i) {
                 if (!packet(first, response)) return false;
                 // A stop notification may race with an ordinary command reply.
-                // The '?' command itself is specifically asking for that reply.
-                if (stopReply(response) && cmd != "?") {
+                // Both '?' and 's' expect the stop itself as their reply.
+                if (stopReply(response) && cmd != "?" && cmd != "s") {
                     stopNotification = response;
                     record("Deferred asynchronous stop notification: " + printable(response));
                     if (!stream.receive(first)) return fail("No response after stop notification");
@@ -539,6 +544,37 @@ public:
             return fail("Too many asynchronous RSP packets");
         }
         return true;
+    }
+
+    enum class StepResult { Stopped, Rejected, Failed };
+    StepResult singleStep(const std::vector<RegisterInfo>& layout, bool wire64, bool guest64,
+                          Registers& fresh, std::string& stop) {
+        // Use the bounded command receive path. Never retry a missing stop
+        // as a continue, since the instruction may already have executed.
+        clearStopNotification();
+        fresh.clear();
+        if (!request("s", stop)) return StepResult::Failed;
+        if (stop.empty() || stop[0] == 'E') {
+            error = "RSP single step rejected: " + printable(stop);
+            return StepResult::Rejected;
+        }
+        if (!stopReply(stop)) {
+            error = "Unexpected single-step reply: " + printable(stop);
+            return StepResult::Failed;
+        }
+        std::string packetData;
+        if (!request("g", packetData)) return StepResult::Failed;
+        clearStopNotification();
+        Registers decoded;
+        const bool valid = layout.empty() ? coreRegisters(packetData, wire64, guest64, decoded)
+                                          : decodeRegisterPacket(packetData, layout, decoded);
+        if (!valid || !decoded.count(guest64 ? "rip" : "eip")) {
+            error = "Missing or invalid instruction pointer after step";
+            return StepResult::Failed;
+        }
+        if (decoded.count("eflags")) decoded["rflags"] = decoded.at("eflags");
+        fresh.swap(decoded);
+        return StepResult::Stopped;
     }
 
     bool resume(const std::string& cmd) {

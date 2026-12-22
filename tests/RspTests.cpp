@@ -151,6 +151,51 @@ int main() {
             CHECK(completed==0 && snapshot.at("eax")==2);
         }
 
+        // The idle-loop POP EBP advances EIP by one and ESP by four.
+        {
+            using Result=rsp::Client::StepResult;
+            std::vector<rsp::RegisterInfo> layout;
+            const char* names[]={"eax","ebx","ecx","edx","esi","edi","ebp","esp",
+                                 "eip","eflags","cs","ss","ds"};
+            for(unsigned i=0;i<13;++i) layout.push_back({names[i],32,i});
+            const std::string after=std::string(56,'0')+"248d6080083b2780860200000800000010000000";
+            for(bool early : {false,true}){
+                Fake wire;
+                const auto reply=rsp::frame("T05thread:01;");
+                wire.input=(early?reply+"+":"+"+reply)+"+"+rsp::frame(after)+
+                    "+"+rsp::frame("S05")+"+"+rsp::frame(makeRegs(false))+"+";
+                rsp::Client session(wire);
+                rsp::Registers fresh={{"ds",35}};
+                std::string stop;
+                CHECK(session.singleStep(layout,false,false,fresh,stop)==Result::Stopped);
+                CHECK(stop=="T05thread:01;" && fresh.at("eip")==0x80273b08);
+                CHECK(fresh.at("esp")==0x80608d24 && !fresh.count("ds"));
+                CHECK(fresh.at("rflags")==0x286);
+                CHECK(wire.output==rsp::frame("s")+"+"+rsp::frame("g")+"+");
+                CHECK(session.singleStep({},false,false,fresh,stop)==Result::Stopped);
+                CHECK(stop=="S05" && fresh.at("eip")==8);
+                CHECK(session.resume("c"));
+            }
+            for(const char* rejection : {"","E01"}){
+                Fake wire;
+                wire.input="+"+rsp::frame(rejection)+"+";
+                rsp::Client session(wire);
+                std::string stop;
+                rsp::Registers fresh;
+                CHECK(session.singleStep(layout,false,false,fresh,stop)==Result::Rejected);
+                CHECK(wire.output==rsp::frame("s")+"+" && session.resume("c"));
+            }
+            for(const std::string& input : {std::string("+"),"+"+rsp::frame("T05")+"+"+rsp::frame("00000000")}){
+                Fake wire;
+                wire.input=input;
+                rsp::Client session(wire);
+                std::string stop;
+                rsp::Registers fresh;
+                CHECK(session.singleStep(layout,false,false,fresh,stop)==Result::Failed);
+                CHECK(fresh.empty() && wire.output.find(rsp::frame("c"))==std::string::npos);
+            }
+        }
+
         // Continue returns after the packet ACK; the stop reply arrives asynchronously.
         Fake running;
         running.input = "+" + rsp::frame("T05thread:01;") +
