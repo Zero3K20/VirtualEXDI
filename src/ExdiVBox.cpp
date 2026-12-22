@@ -80,7 +80,7 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
         if(hr==E_NOTIMPL) mapped=EXDI_E_NOTIMPL;
         else if(hr==E_INVALIDARG) mapped=E_INVALIDARG;
         else if(hr==HRESULT_FROM_WIN32(ERROR_BUSY)) mapped=hr;
-        else if(hr==HRESULT_FROM_WIN32(ERROR_WRITE_FAULT)) mapped=EXDI_E_ACCESSVIOLATION;
+        else if(hr==HRESULT_FROM_WIN32(ERROR_WRITE_FAULT)) mapped=EXDI_E_COMMUNICATION;
         trace(detail,mapped);
         return mapped;
     }
