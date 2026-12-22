@@ -16,5 +16,6 @@ set "DLL=%~dp0out\%PLAT%\Release\ExdiVBox.dll"
 if not exist "%DLL%" (echo Build the Release DLL first.& exit /b 1)
 rem Kd=Ioctl is the legacy dbgeng mode that asks EXDI for DBGKD_GET_VERSION64.
 rem The server discovers the block via the x86 boot-processor KPCR.
-"%~1" -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
+rem Continue once after WinDbg initializes EXDI. Later Ctrl+Break stops stay halted.
+"%~1" -v -c "g" -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
 exit /b %ERRORLEVEL%
