@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/AttachResume.h"
 #include "../src/ExdiAddress.h"
 #include "../src/KdVersion.h"
 #include <iostream>
@@ -34,6 +35,47 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            CHECK(exdi::isAttachTrap("T05thread:01;"));
+            CHECK(exdi::isAttachTrap("S05"));
+            CHECK(!exdi::isAttachTrap("T05thread:01;swbreak:;"));
+            CHECK(!exdi::isAttachTrap("T05watch:abcd;"));
+            CHECK(!exdi::isAttachTrap("T05thread:;"));
+            CHECK(!exdi::isAttachTrap("T0bthread:01;"));
+            exdi::AttachResume probe;
+            CHECK(!probe.take(true,true));
+            exdi::AttachResume cancelled;
+            cancelled.onDebuggerSetup();
+            cancelled.cancel();
+            cancelled.onDebuggerSetup();
+            CHECK(!cancelled.take(true,true));
+            exdi::AttachResume fault;
+            fault.onDebuggerSetup();
+            CHECK(!fault.take(true,false) && !fault.take(true,true));
+
+            exdi::AttachResume attach;
+            attach.onDebuggerSetup();
+            CHECK(!attach.take(false,true));
+            Fake wire;
+            wire.input="+"+rsp::frame("T05thread:01;");
+            rsp::Client session(wire);
+            CHECK(attach.take(true,true) && session.resume("c"));
+            CHECK(!attach.take(true,true));
+            CHECK(session.interrupt());
+            std::string halted;
+            CHECK(session.waitStop(halted) && halted=="T05thread:01;");
+            attach.onDebuggerSetup();
+            CHECK(!attach.take(true,true));
+            CHECK(wire.output==rsp::frame("c")+std::string(1,'\x03')+"+");
+
+            exdi::AttachResume missingAck;
+            missingAck.onDebuggerSetup();
+            Fake timeout;
+            rsp::Client stalled(timeout);
+            CHECK(missingAck.take(true,true) && !stalled.resume("c"));
+            CHECK(!missingAck.take(true,true) && timeout.output==rsp::frame("c"));
+        }
+
         uint32_t guestAddress = 0;
         CHECK(exdi::normalizeX86Address(0x00000000802b6067ULL, guestAddress) &&
               guestAddress == 0x802b6067);

@@ -1,6 +1,7 @@
 #pragma once
 #include "TcpStream.h"  // Winsock2 before windows.h
 #include "VirtualBoxApi.h"
+#include "AttachResume.h"
 #include <windows.h>
 #include <oleauto.h>
 #include <cwchar>
@@ -56,6 +57,7 @@ class GdbBackend {
     std::vector<rsp::RegisterInfo> targetRegisters;
     rsp::MonitorRegisters cachedMonitorRegisters;
     bool monitorRegistersAttempted=false;
+    bool attachTrap=false;
     bool attached=false,attempted=false,x64=false,wire64=false,cacheEnabled=false;
     mutable std::mutex stateMutex;
     std::condition_variable stateChanged;
@@ -117,6 +119,7 @@ public:
         client.cancel();
         if(runThread.joinable())runThread.join();
     }
+    bool initialTrap()const{return attachTrap;}
     bool is64()const{return x64;}
     HRESULT ensure(){
         if(attached)return S_OK;
@@ -162,7 +165,10 @@ public:
         traceRspLog();
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
-        attached=true;trace(L"GDB attached; halted inspection and run control enabled");return S_OK;
+        attachTrap=exdi::isAttachTrap(stop);
+        attached=true;
+        trace(L"GDB attach complete, initial register snapshot loaded");
+        return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

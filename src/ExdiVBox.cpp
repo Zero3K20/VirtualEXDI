@@ -1,4 +1,4 @@
-// ExdiVBox 0.3.12: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.13: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "ExdiLegacyAbi.h"
 #include "KdVersion.h"
@@ -52,6 +52,7 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
     ComRef<IeXdiClientNotifyRunChg> runListener;
     ComRef<IeXdiClientNotifyMemChg> memListener;
     bool x64;
+    exdi::AttachResume attachResume;
     bool haltNotificationPending=false;
     bool stepTrap=false;
     HRESULT ready() {
@@ -110,7 +111,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.12 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.13 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -142,6 +143,21 @@ public:
         bool running=false,failed=false,userStop=false;uint64_t ip=0;
         hr=vbox.runStatus(running,failed,userStop,ip);if(FAILED(hr))return hr;
         if(failed){*status=rsError;*reason=hrUnknown;return S_OK;}
+        // Let WinDbg enter its normal running wait with its callback already
+        // registered. Resuming later from a timer would leave it at a stale prompt.
+        if(attachResume.take(static_cast<bool>(runListener),vbox.initialTrap()) &&
+           !running && userStop){
+            trace(L"Initial WinDbg wait: resuming VirtualBox attach stop");
+            hr=Run();
+            if(FAILED(hr)){
+                *status=rsError;
+                trace(L"Automatic resume failed",hr);
+                return hr;
+            }
+            hr=vbox.runStatus(running,failed,userStop,ip);
+            if(FAILED(hr))return hr;
+            if(failed){*status=rsError;return S_OK;}
+        }
         *status=running?rsRunning:rsHalted;
         *reason=running?hrNone:(userStop?hrUser:(stepTrap?hrStep:hrException));
         *pc=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
@@ -150,11 +166,13 @@ public:
     API GetLastException(EXCEPTION_TYPE* p) override {if(!p)return E_POINTER;ZeroMemory(p,sizeof(*p));return EXDI_E_NOLASTEXCEPTION;
     }
     API Run() override {GUARDED(
+        attachResume.cancel();
         HRESULT hr=ready();if(FAILED(hr))return hr;
         hr=vbox.run();if(hr==S_OK){haltNotificationPending=true;stepTrap=false;}
         trace(L"IeXdiServer::Run",hr);return hr;
     )}
     API Halt() override {GUARDED(
+        attachResume.cancel();
         HRESULT hr=ready();if(FAILED(hr))return hr;
         hr=vbox.halt();trace(L"IeXdiServer::Halt",hr);
         if(FAILED(hr)||!haltNotificationPending)return hr;
@@ -173,6 +191,7 @@ public:
         return hr;
     )}
     API DoSingleStep() override {GUARDED(
+        attachResume.cancel();
         trace(L"IeXdiServer::DoSingleStep entered");
         HRESULT hr=ready();if(FAILED(hr))return hr;
         bool trap=false;uint64_t pc=0;
@@ -342,6 +361,7 @@ public:
         // XP-era dbgeng's Kd=Ioctl mode sends 'VDKG' and expects the complete
         // DBGKD_GET_VERSION64 payload. Discover it through the x86 boot KPCR.
         if(inSize==sizeof(DWORD) && request==kd::EXDI_IOCTL_GET_KD_VERSION){
+            attachResume.cancel(); // Already processing a real halt.
             if(x64)return EXDI_E_NOTIMPL;
             if(outCapacity<kd::KD_VERSION_BLOCK_SIZE)
                 return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
@@ -382,6 +402,7 @@ public:
         // retain the zero-filled output buffer. This is an experiment, not a
         // claim that the complete private IOCTL contract is known.
         if(inSize==sizeof(DWORD) && request==0x8665){
+            attachResume.onDebuggerSetup();
             *outActual=0;
             trace(L"Ioctl 0x8665 accepted experimentally: returnedBytes=0; output remains zero-filled",S_OK);
             return S_OK;
@@ -652,7 +673,7 @@ static LONG setStr(HKEY key,const wchar_t* name,const wchar_t* value){return Reg
 extern "C" API DllRegisterServer(){
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,regPath,0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.12 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.13 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.
