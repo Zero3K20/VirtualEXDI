@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem Run elevated once for the COM surrogate. Usage: configure.cmd x86 1234 [logfile] [vm-name]
+rem Run elevated once for the COM surrogate. Usage: configure.cmd x86 1234 [logfile] "vm-name"
 set "ARCH=%~1"
 if not defined ARCH set "ARCH=x86"
 if /i not "%ARCH%"=="x86" if /i not "%ARCH%"=="x64" (echo Guest architecture must be x86 or x64.& exit /b 2)
