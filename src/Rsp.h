@@ -613,7 +613,10 @@ public:
         return true;
     }
     bool writeRegister(unsigned regnum, size_t bitsize, uint64_t value) {
-        if (!healthy) return false;
+        if (!healthy) {
+            error = "RSP connection is not healthy";
+            return false;
+        }
         if (!bitsize || bitsize > 64 || bitsize % 8) {
             error = "Unsupported RSP register width";
             return false;
