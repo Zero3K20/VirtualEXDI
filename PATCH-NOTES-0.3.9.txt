@@ -1,0 +1,27 @@
+ExdiVBox 0.3.9 — direct VirtualBox Main COM API integration
+
+- Removed the VBoxManage.exe process-launch fallback from extended x86 context.
+  The fallback now attaches to the running VM through the VirtualBox Client
+  COM API and calls IConsole::debugger / IMachineDebugger::getRegisters.
+- Kept the GDB/RSP monitor "info registers" path as the first source. Values
+  returned through the VirtualBox COM API are normalized into the existing
+  monitor-register map and cached for the current halted stop.
+- Added src/VirtualBoxApi.h, a late-bound IDispatch wrapper for the VirtualBox
+  Main API. It avoids requiring an installed VirtualBox SDK header set.
+- Added VBoxConfig.exe / VBoxConfig.vcxproj. It sets the per-VM GDB TCP
+  provider, GDB stub type, GDB port, and GUI debugger command-line setting
+  through IMachine::setExtraData.
+- Updated configure.cmd to invoke VBoxConfig.exe, replacing the documented
+  VBoxManage setextradata setup sequence. The VM name or UUID is now required.
+- Added the new project to ExdiVBox.sln and the ExdiVBox project header list.
+
+Important limitations:
+- This change removes the need to launch VBoxManage.exe from ExdiVBox. It does
+  not replace the GDB/RSP transport or implement a VirtualBox virtual-memory
+  write API; the failed RSP M writes seen in the 0.3.8 log remain a separate
+  issue.
+- The direct COM register fallback is source-integrated but must be verified
+  against VirtualBox 6.1.97 r150532 on Windows. The COM automation signatures,
+  shared-session attachment, and debugger register array marshaling have not
+  been live-tested in this environment.
+- The Visual Studio 2019 build and WinDbg integration have not been tested.
