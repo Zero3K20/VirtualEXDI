@@ -5,6 +5,8 @@
 #include <new>
 #include <cstring>
 #include <cwchar>
+#include <utility>
+#include <vector>
 
 static const CLSID CLSID_ExdiVBox={0xa8dbef92,0x8f0a,0x4a29,{0x87,0xf6,0xff,0xaa,0x88,0xa8,0xc8,0x21}};
 static const wchar_t regPath[]=L"Software\\Classes\\CLSID\\{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}";
