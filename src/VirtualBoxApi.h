@@ -1,0 +1,320 @@
+#pragma once
+
+// Thin late-bound client for the VirtualBox 6.1 Main COM API.
+// Using IDispatch avoids depending on a particular VBox SDK header version.
+#include <windows.h>
+#include <oleauto.h>
+#include <string>
+#include <vector>
+#include <map>
+#include <algorithm>
+#include <cstdint>
+#include <cwctype>
+#include <utility>
+
+namespace vboxapi {
+
+static const CLSID CLSID_VirtualBoxClient =
+    {0xdd3fc71d, 0x26c0, 0x4fe1, {0xbf, 0x6f, 0x67, 0xf6, 0x33, 0x26, 0x5b, 0xba}};
+
+class DispatchRef {
+    IDispatch* value_ = nullptr;
+public:
+    DispatchRef() = default;
+    ~DispatchRef() { reset(); }
+    DispatchRef(const DispatchRef&) = delete;
+    DispatchRef& operator=(const DispatchRef&) = delete;
+    void reset(IDispatch* value = nullptr) {
+        if (value_) value_->Release();
+        value_ = value;
+    }
+    IDispatch* get() const { return value_; }
+    IDispatch* operator->() const { return value_; }
+    explicit operator bool() const { return value_ != nullptr; }
+};
+
+class ComApartment {
+    bool uninitialize_ = false;
+public:
+    HRESULT initialize() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (SUCCEEDED(hr)) {
+            uninitialize_ = true;
+            return S_OK;
+        }
+        // RPC_E_CHANGED_MODE means the caller already initialized this thread
+        // in another apartment. COM is still initialized and usable here.
+        return hr == RPC_E_CHANGED_MODE ? S_OK : hr;
+    }
+    ~ComApartment() { if (uninitialize_) CoUninitialize(); }
+};
+
+inline HRESULT invoke(IDispatch* object, const wchar_t* member, WORD flags,
+                      VARIANT* result, VARIANTARG* arguments = nullptr,
+                      UINT argumentCount = 0) {
+    if (!object || !member) return E_POINTER;
+    LPOLESTR names[1] = { const_cast<LPOLESTR>(member) };
+    DISPID id = DISPID_UNKNOWN;
+    HRESULT hr = object->GetIDsOfNames(IID_NULL, names, 1, LOCALE_USER_DEFAULT, &id);
+    if (FAILED(hr)) return hr;
+
+    DISPPARAMS parameters{};
+    parameters.rgvarg = arguments;
+    parameters.cArgs = argumentCount;
+    EXCEPINFO exception{};
+    UINT argumentError = 0;
+    VARIANT localResult;
+    VARIANT* output = result ? result : &localResult;
+    VariantInit(output);
+    hr = object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &parameters,
+                        output, &exception, &argumentError);
+    if (exception.bstrSource) SysFreeString(exception.bstrSource);
+    if (exception.bstrDescription) SysFreeString(exception.bstrDescription);
+    if (exception.bstrHelpFile) SysFreeString(exception.bstrHelpFile);
+    if (!result) VariantClear(&localResult);
+    return hr;
+}
+
+inline HRESULT dispatchFromVariant(const VARIANT& value, DispatchRef& output) {
+    IDispatch* dispatch = nullptr;
+    HRESULT hr = E_NOINTERFACE;
+    if (value.vt == VT_DISPATCH && value.pdispVal) {
+        dispatch = value.pdispVal;
+        dispatch->AddRef();
+        hr = S_OK;
+    } else if (value.vt == VT_UNKNOWN && value.punkVal) {
+        hr = value.punkVal->QueryInterface(IID_IDispatch,
+                                           reinterpret_cast<void**>(&dispatch));
+    }
+    if (SUCCEEDED(hr)) output.reset(dispatch);
+    return hr;
+}
+
+inline HRESULT getDispatchProperty(IDispatch* object, const wchar_t* name,
+                                   DispatchRef& output) {
+    VARIANT result;
+    HRESULT hr = invoke(object, name, DISPATCH_PROPERTYGET, &result);
+    if (SUCCEEDED(hr)) hr = dispatchFromVariant(result, output);
+    VariantClear(&result);
+    return hr;
+}
+
+inline HRESULT createClient(DispatchRef& client, DispatchRef& virtualBox) {
+    IDispatch* raw = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_VirtualBoxClient, nullptr,
+                                  CLSCTX_INPROC_SERVER, IID_IDispatch,
+                                  reinterpret_cast<void**>(&raw));
+    if (FAILED(hr)) return hr;
+    client.reset(raw);
+    return getDispatchProperty(client.get(), L"virtualBox", virtualBox);
+}
+
+inline HRESULT findMachine(IDispatch* virtualBox, const std::wstring& name,
+                           DispatchRef& machine) {
+    VARIANTARG argument;
+    VariantInit(&argument);
+    argument.vt = VT_BSTR;
+    argument.bstrVal = SysAllocStringLen(name.data(), static_cast<UINT>(name.size()));
+    if (!argument.bstrVal) return E_OUTOFMEMORY;
+    VARIANT result;
+    HRESULT hr = invoke(virtualBox, L"findMachine", DISPATCH_METHOD, &result,
+                        &argument, 1);
+    VariantClear(&argument);
+    if (SUCCEEDED(hr)) hr = dispatchFromVariant(result, machine);
+    VariantClear(&result);
+    return hr;
+}
+
+inline HRESULT setExtraData(IDispatch* machine, const wchar_t* key,
+                            const std::wstring& value) {
+    VARIANTARG arguments[2];
+    VariantInit(&arguments[0]);
+    VariantInit(&arguments[1]);
+    // IDispatch arguments are supplied in reverse declaration order.
+    arguments[0].vt = VT_BSTR;
+    arguments[0].bstrVal = SysAllocStringLen(value.data(),
+                                             static_cast<UINT>(value.size()));
+    arguments[1].vt = VT_BSTR;
+    arguments[1].bstrVal = SysAllocString(key);
+    if (!arguments[0].bstrVal || !arguments[1].bstrVal) {
+        VariantClear(&arguments[0]);
+        VariantClear(&arguments[1]);
+        return E_OUTOFMEMORY;
+    }
+    HRESULT hr = invoke(machine, L"setExtraData", DISPATCH_METHOD, nullptr,
+                        arguments, 2);
+    VariantClear(&arguments[0]);
+    VariantClear(&arguments[1]);
+    return hr;
+}
+
+inline bool toUtf8(BSTR input, std::string& output) {
+    output.clear();
+    if (!input) return false;
+    const UINT length = SysStringLen(input);
+    if (!length) return false;
+    const int required = WideCharToMultiByte(CP_UTF8, 0, input,
+                                              static_cast<int>(length),
+                                              nullptr, 0, nullptr, nullptr);
+    if (required <= 0) return false;
+    output.resize(static_cast<size_t>(required));
+    return WideCharToMultiByte(CP_UTF8, 0, input, static_cast<int>(length),
+                               &output[0], required, nullptr, nullptr) == required;
+}
+
+inline HRESULT getRegisters(IDispatch* debugger, ULONG cpuId,
+                            std::map<std::string, std::string>& registers) {
+    registers.clear();
+    SAFEARRAY* names = nullptr;
+    SAFEARRAY* values = nullptr;
+
+    VARIANTARG arguments[3];
+    for (auto& argument : arguments) VariantInit(&argument);
+    // IMachineDebugger::getRegisters(cpuId, names, values), with reversed
+    // IDispatch argument order and SAFEARRAY** output arguments.
+    arguments[0].vt = VT_ARRAY | VT_BSTR | VT_BYREF;
+    arguments[0].pparray = &values;
+    arguments[1].vt = VT_ARRAY | VT_BSTR | VT_BYREF;
+    arguments[1].pparray = &names;
+    arguments[2].vt = VT_UI4;
+    arguments[2].ulVal = cpuId;
+
+    HRESULT hr = invoke(debugger, L"getRegisters", DISPATCH_METHOD, nullptr,
+                        arguments, 3);
+    for (auto& argument : arguments) VariantClear(&argument);
+    if (FAILED(hr)) {
+        if (names) SafeArrayDestroy(names);
+        if (values) SafeArrayDestroy(values);
+        return hr;
+    }
+    if (!names || !values || SafeArrayGetDim(names) != 1 ||
+        SafeArrayGetDim(values) != 1) {
+        if (names) SafeArrayDestroy(names);
+        if (values) SafeArrayDestroy(values);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    LONG nameLower = 0, nameUpper = -1, valueLower = 0, valueUpper = -1;
+    hr = SafeArrayGetLBound(names, 1, &nameLower);
+    if (SUCCEEDED(hr)) hr = SafeArrayGetUBound(names, 1, &nameUpper);
+    if (SUCCEEDED(hr)) hr = SafeArrayGetLBound(values, 1, &valueLower);
+    if (SUCCEEDED(hr)) hr = SafeArrayGetUBound(values, 1, &valueUpper);
+    if (FAILED(hr) || nameUpper - nameLower != valueUpper - valueLower) {
+        SafeArrayDestroy(names);
+        SafeArrayDestroy(values);
+        return FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    for (LONG offset = 0; offset <= nameUpper - nameLower; ++offset) {
+        LONG nameIndex = nameLower + offset;
+        LONG valueIndex = valueLower + offset;
+        BSTR nameBstr = nullptr, valueBstr = nullptr;
+        HRESULT nameHr = SafeArrayGetElement(names, &nameIndex, &nameBstr);
+        HRESULT valueHr = SafeArrayGetElement(values, &valueIndex, &valueBstr);
+        if (SUCCEEDED(nameHr) && SUCCEEDED(valueHr)) {
+            std::string rawName, rawValue;
+            if (toUtf8(nameBstr, rawName) && toUtf8(valueBstr, rawValue)) {
+                std::string name = rawName;
+                std::transform(name.begin(), name.end(), name.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (name.compare(0, 5, "cpu0.") == 0) name.erase(0, 5);
+
+                const size_t first = rawValue.find_first_not_of(" \t\r\n");
+                const size_t last = rawValue.find_last_not_of(" \t\r\n");
+                if (first != std::string::npos) {
+                    std::string value = rawValue.substr(first, last - first + 1);
+                    if (value.compare(0, 2, "0x") == 0 ||
+                        value.compare(0, 2, "0X") == 0)
+                        value.erase(0, 2);
+                    std::transform(value.begin(), value.end(), value.begin(),
+                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    const bool hexadecimal = !value.empty() && value.size() <= 32 &&
+                        std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                            return (c >= '0' && c <= '9') ||
+                                   (c >= 'a' && c <= 'f');
+                        });
+                    if (hexadecimal && !name.empty()) registers[name] = value;
+                }
+            }
+        }
+        if (nameBstr) SysFreeString(nameBstr);
+        if (valueBstr) SysFreeString(valueBstr);
+        if (FAILED(nameHr)) { hr = nameHr; break; }
+        if (FAILED(valueHr)) { hr = valueHr; break; }
+    }
+    SafeArrayDestroy(names);
+    SafeArrayDestroy(values);
+    if (FAILED(hr)) registers.clear();
+    return SUCCEEDED(hr) && !registers.empty()
+        ? S_OK : (FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+}
+
+inline HRESULT readMachineRegisters(const std::wstring& machineName, ULONG cpuId,
+                                    std::map<std::string, std::string>& registers) {
+    registers.clear();
+    ComApartment apartment;
+    HRESULT hr = apartment.initialize();
+    if (FAILED(hr)) return hr;
+
+    DispatchRef client, virtualBox, machine, session, console, debugger;
+    hr = createClient(client, virtualBox);
+    if (FAILED(hr)) return hr;
+    hr = findMachine(virtualBox.get(), machineName, machine);
+    if (FAILED(hr)) return hr;
+    hr = getDispatchProperty(client.get(), L"session", session);
+    if (FAILED(hr)) return hr;
+
+    VARIANTARG lockArguments[2];
+    VariantInit(&lockArguments[0]);
+    VariantInit(&lockArguments[1]);
+    lockArguments[0].vt = VT_I4;
+    lockArguments[0].lVal = 1; // LockType_Shared: attach to the running VM.
+    lockArguments[1].vt = VT_DISPATCH;
+    lockArguments[1].pdispVal = session.get();
+    session->AddRef();
+    hr = invoke(machine.get(), L"lockMachine", DISPATCH_METHOD, nullptr,
+                lockArguments, 2);
+    VariantClear(&lockArguments[0]);
+    VariantClear(&lockArguments[1]);
+    if (FAILED(hr)) return hr;
+
+    HRESULT result = getDispatchProperty(session.get(), L"console", console);
+    if (SUCCEEDED(result))
+        result = getDispatchProperty(console.get(), L"debugger", debugger);
+    if (SUCCEEDED(result))
+        result = getRegisters(debugger.get(), cpuId, registers);
+
+    const HRESULT unlockHr = invoke(session.get(), L"unlockMachine",
+                                    DISPATCH_METHOD, nullptr);
+    if (FAILED(unlockHr) && SUCCEEDED(result)) result = unlockHr;
+    return result;
+}
+
+inline HRESULT configureMachine(const std::wstring& machineName, ULONG port) {
+    if (machineName.empty() || port == 0 || port > 65535) return E_INVALIDARG;
+    ComApartment apartment;
+    HRESULT hr = apartment.initialize();
+    if (FAILED(hr)) return hr;
+
+    DispatchRef client, virtualBox, machine;
+    hr = createClient(client, virtualBox);
+    if (FAILED(hr)) return hr;
+    hr = findMachine(virtualBox.get(), machineName, machine);
+    if (FAILED(hr)) return hr;
+
+    // These are the VM-specific ExtraData entries equivalent to the old
+    // setextradata setup instructions. GDB settings are consumed at VM startup.
+    const std::pair<const wchar_t*, std::wstring> settings[] = {
+        {L"VBoxInternal/DBGC/gdb/Provider", L"TCP"},
+        {L"VBoxInternal/DBGC/gdb/StubType", L"Gdb"},
+        {L"VBoxInternal/DBGC/gdb/Port", std::to_wstring(port)},
+        {L"GUI/Dbg/Enabled", L"true"}
+    };
+    for (const auto& setting : settings) {
+        hr = setExtraData(machine.get(), setting.first, setting.second);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+
+} // namespace vboxapi
