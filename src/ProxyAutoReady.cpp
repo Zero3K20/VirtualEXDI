@@ -1,0 +1,207 @@
+// The generated class factory still owns all RPC and marshaling behavior.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <dbgeng.h>
+#include <cwchar>
+#include <cstdio>
+#include <new>
+#include "ProxyStartup.h"
+
+extern "C" HRESULT STDAPICALLTYPE ExdiMidlGetClassObject(REFCLSID, REFIID, void**);
+
+namespace {
+constexpr wchar_t settings[] = L"SOFTWARE\\ExdiVBox";
+LONG started = 0;
+
+bool eligibleHost() {
+    wchar_t image[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, image, MAX_PATH);
+    if (!length || length >= MAX_PATH) return false;
+    const auto name = wcsrchr(image, L'\\');
+    if (!name || _wcsicmp(name+1,L"windbg.exe") || !GetModuleHandleW(L"dbgeng.dll"))
+        return false;
+    int count = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return false;
+    const bool match=exdi::isExdiLaunch(count,args);
+    LocalFree(args);
+    return match;
+}
+
+bool enabled() {
+    wchar_t value[8]{};
+    DWORD bytes = sizeof(value);
+    const LONG result = RegGetValueW(HKEY_LOCAL_MACHINE,settings,L"EXDIVBOX_AUTO_RESUME",
+                                     RRF_RT_REG_SZ,nullptr,value,&bytes);
+    return exdi::autoResumeEnabled(result==ERROR_FILE_NOT_FOUND,result==ERROR_SUCCESS,value);
+}
+
+void logResult(const char* message, HRESULT hr=S_OK) {
+    char line[256];
+    const int n = _snprintf_s(line,sizeof(line),_TRUNCATE,
+        "ExdiVBoxProxy [%lu] %s : 0x%08lX\r\n",GetCurrentProcessId(),message,
+        static_cast<unsigned long>(hr));
+    if (n<=0) return;
+    OutputDebugStringA(line);
+    wchar_t path[MAX_PATH]{};
+    DWORD size=sizeof(path);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,settings,L"EXDIVBOX_LOG",RRF_RT_REG_SZ,
+                     nullptr,path,&size)!=ERROR_SUCCESS || !path[0]) return;
+    HANDLE file=CreateFileW(path,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                            nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (file!=INVALID_HANDLE_VALUE) {
+        DWORD written=0;
+        WriteFile(file,line,static_cast<DWORD>(n),&written,nullptr);
+        CloseHandle(file);
+    }
+}
+
+class StartupEvents final : public DebugBaseEventCallbacks {
+    LONG refs=1;
+public:
+    exdi::ProxyStartup state;
+    STDMETHOD_(ULONG,AddRef)() override { return InterlockedIncrement(&refs); }
+    STDMETHOD_(ULONG,Release)() override {
+        const LONG left=InterlockedDecrement(&refs);
+        if (!left) delete this;
+        return static_cast<ULONG>(left);
+    }
+    STDMETHOD(GetInterestMask)(PULONG mask) override {
+        *mask=DEBUG_EVENT_CHANGE_ENGINE_STATE | DEBUG_EVENT_SESSION_STATUS |
+              DEBUG_EVENT_EXCEPTION | DEBUG_EVENT_BREAKPOINT | DEBUG_EVENT_SYSTEM_ERROR;
+        return S_OK;
+    }
+    STDMETHOD(ChangeEngineState)(ULONG flags, ULONG64 arg) override {
+        if (flags!=DEBUG_CES_ALL && (flags & DEBUG_CES_EXECUTION_STATUS))
+            state.execution((arg & DEBUG_STATUS_INSIDE_WAIT)!=0,
+                            (arg & DEBUG_STATUS_WAIT_TIMEOUT)!=0,
+                            (arg & DEBUG_STATUS_MASK)==DEBUG_STATUS_BREAK);
+        return S_OK;
+    }
+    STDMETHOD(SessionStatus)(ULONG status) override {
+        if (status!=DEBUG_SESSION_ACTIVE) state.cancel();
+        return DEBUG_STATUS_NO_CHANGE;
+    }
+    STDMETHOD(Exception)(PEXCEPTION_RECORD64,ULONG) override {
+        state.cancel(); return DEBUG_STATUS_NO_CHANGE;
+    }
+    STDMETHOD(Breakpoint)(PDEBUG_BREAKPOINT) override {
+        state.cancel(); return DEBUG_STATUS_NO_CHANGE;
+    }
+    STDMETHOD(SystemError)(ULONG,ULONG) override {
+        state.cancel(); return DEBUG_STATUS_NO_CHANGE;
+    }
+};
+
+bool matchingTarget(IDebugClient* client, IDebugControl* control) {
+    ULONG kind=0, qualifier=0;
+    if (control->GetDebuggeeType(&kind,&qualifier)!=S_OK ||
+        kind!=DEBUG_CLASS_KERNEL || qualifier!=DEBUG_KERNEL_EXDI_DRIVER) return false;
+    IDebugSymbols* symbols=nullptr;
+    if (client->QueryInterface(__uuidof(IDebugSymbols),reinterpret_cast<void**>(&symbols))!=S_OK)
+        return false;
+    ULONG index=0;
+    ULONG64 base=0;
+    HRESULT hr=symbols->GetModuleByModuleName("nt",0,&index,&base);
+    symbols->Release();
+    return hr==S_OK && base!=0;
+}
+
+void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
+    auto events=new(std::nothrow) StartupEvents;
+    if (!events) return;
+    HRESULT hr=client->SetEventCallbacks(events);
+    if (hr!=S_OK) {
+        logResult("Could not subscribe",hr);
+        events->Release();
+        return;
+    }
+    logResult("Waiting for initial EXDI break");
+    // A late subscription must not consume the user's next Ctrl+Break.
+    ULONG initial=DEBUG_STATUS_NO_DEBUGGEE;
+    if (control->GetExecutionStatus(&initial)==S_OK &&
+        initial!=DEBUG_STATUS_NO_DEBUGGEE && initial!=DEBUG_STATUS_BREAK &&
+        matchingTarget(client,control)) events->state.cancel();
+    while (events->state.waiting() && GetTickCount64()-start<exdi::ProxyStartup::timeoutMs) {
+        hr=client->DispatchCallbacks(100);
+        if (FAILED(hr)) { events->state.cancel(); break; }
+    }
+    // The client belongs to this thread. Never execute commands from a callback.
+    const HRESULT removed=client->SetEventCallbacks(nullptr);
+    ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
+    const bool candidate=events->state.ready();
+    const bool target=removed==S_OK && candidate &&
+                      matchingTarget(client,control);
+    const bool stopped=target && control->GetExecutionStatus(&status)==S_OK &&
+                       status==DEBUG_STATUS_BREAK;
+    const bool resume=events->state.consume(GetTickCount64()-start,target,stopped);
+    events->Release();
+    if (removed!=S_OK) {
+        // A retained callback vtable must stay mapped for the engine's lifetime.
+        HMODULE pinned=nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&started),&pinned);
+        logResult("Unsubscribe failed",removed);
+        return;
+    }
+    if (!resume || !enabled()) {
+        logResult(GetTickCount64()-start>=exdi::ProxyStartup::timeoutMs ?
+                  "Timed out waiting for startup" : !candidate ? "Startup cancelled" :
+                  !target ? "EXDI kernel or nt module unavailable" :
+                  "Target no longer stopped or resume disabled",hr);
+        return;
+    }
+    wchar_t name[96];
+    _snwprintf_s(name,_countof(name),_TRUNCATE,L"Local\\ExdiVBoxWinDbgReady-%lu",
+                 GetCurrentProcessId());
+    HANDLE event=OpenEventW(EVENT_MODIFY_STATE,FALSE,name);
+    if (event) { SetEvent(event); CloseHandle(event); }
+    // Recheck after the optional external notification. Never retry GO.
+    if (control->GetExecutionStatus(&status)!=S_OK || status!=DEBUG_STATUS_BREAK) {
+        logResult("Execution status changed before GO");
+        return;
+    }
+    hr=control->SetExecutionStatus(DEBUG_STATUS_GO);
+    logResult("Requested DEBUG_STATUS_GO",hr);
+}
+
+DWORD WINAPI worker(void* context) {
+    const ULONGLONG start=GetTickCount64();
+    HMODULE engine=nullptr;
+    if (GetModuleHandleExW(0,L"dbgeng.dll",&engine)) {
+        auto create=reinterpret_cast<decltype(&DebugCreate)>(GetProcAddress(engine,"DebugCreate"));
+        IDebugClient* client=nullptr;
+        HRESULT hr=create ? create(__uuidof(IDebugClient),reinterpret_cast<void**>(&client))
+                          : E_NOINTERFACE;
+        if (hr==S_OK && client) {
+            IDebugControl* control=nullptr;
+            hr=client->QueryInterface(__uuidof(IDebugControl),reinterpret_cast<void**>(&control));
+            if (hr==S_OK && control) {
+                watch(client,control,start);
+                control->Release();
+            } else logResult("IDebugControl unavailable",hr);
+            client->Release();
+        } else logResult("DebugCreate failed",hr);
+        FreeLibrary(engine);
+    }
+    FreeLibraryAndExitThread(static_cast<HMODULE>(context),0);
+}
+} // namespace
+
+// Called by COM after DLL initialization. No worker or debugger code in DllMain.
+extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid,REFIID iid,void** out) {
+    const HRESULT hr=ExdiMidlGetClassObject(clsid,iid,out);
+    if (hr!=S_OK || !eligibleHost() || !enabled() ||
+        InterlockedCompareExchange(&started,1,0)!=0) return hr;
+    HMODULE self=nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           reinterpret_cast<LPCWSTR>(&started),&self)) {
+        HANDLE thread=CreateThread(nullptr,0,worker,self,0,nullptr);
+        if (thread) CloseHandle(thread);
+        else FreeLibrary(self);
+    }
+    return hr;
+}

@@ -1,6 +1,9 @@
 @echo off
 setlocal
 rem Run elevated once for the COM surrogate. Usage: configure.cmd x86 1234 [logfile] ["vm-name"]
+rem Change only the proxy startup behavior: configure.cmd --auto-resume 0 or 1
+set "KEY=HKLM\SOFTWARE\ExdiVBox"
+if /i "%~1"=="--auto-resume" goto autoResume
 set "ARCH=%~1"
 if not defined ARCH set "ARCH=x86"
 if /i not "%ARCH%"=="x86" if /i not "%ARCH%"=="x64" (echo Guest architecture must be x86 or x64.& exit /b 2)
@@ -15,7 +18,6 @@ if not defined VM goto settings
 set "VBOXCONFIG=%~dp0out\x64\Release\VBoxConfig.exe"
 if not exist "%VBOXCONFIG%" (echo VBoxConfig.exe not found. Build the solution first.& exit /b 1)
 :settings
-set "KEY=HKLM\SOFTWARE\ExdiVBox"
 call :setSetting EXDIVBOX_ARCH "%ARCH%" || exit /b 1
 call :setSetting EXDIVBOX_PORT "%PORT%" || exit /b 1
 call :setSetting EXDIVBOX_CACHE "0" || exit /b 1
@@ -29,6 +31,12 @@ if not defined VM (
 "%VBOXCONFIG%" "%VM%" "%PORT%"
 if errorlevel 1 (echo VirtualBox COM configuration failed.& exit /b 1)
 echo ExdiVBox configured: guest=%ARCH%, GDB port=%PORT%, log=%LOG%, VM=%VM%
+exit /b 0
+
+:autoResume
+if not "%~2"=="0" if not "%~2"=="1" (echo Usage: configure.cmd --auto-resume 0 or 1& exit /b 2)
+call :setSetting EXDIVBOX_AUTO_RESUME "%~2" || exit /b 1
+echo ExdiVBox WinDbg auto-resume=%~2. Restart WinDbg to apply.
 exit /b 0
 
 :setSetting

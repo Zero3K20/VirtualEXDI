@@ -30,6 +30,8 @@
   </PropertyGroup>
   <ItemGroup>
     <None Include="build-proxy.cmd" />
+    <None Include="src\ProxyAutoReady.cpp" />
+    <ClInclude Include="src\ProxyStartup.h" />
     <None Include="ExdiLegacyProxy.idl" />
     <None Include="ExdiVBoxProxy.def" />
   </ItemGroup>
