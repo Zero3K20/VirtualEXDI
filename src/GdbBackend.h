@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <thread>
 #include <chrono>
+#include "PrintChannel.h"
 
 inline std::wstring env(const wchar_t* key){
     DWORD n=GetEnvironmentVariableW(key,nullptr,0);
@@ -52,6 +53,50 @@ class GdbBackend {
     rsp::TcpStream stream;
     rsp::Client client{stream};
     rsp::PageCache cache;
+    exdi::PrintChannel prints;
+    bool waitWithOutput(std::string& stop) {
+        exdi::PrintFields fields;
+        auto read=[this](uint32_t addr,void* dest,uint32_t n) {
+            std::vector<uint8_t> bytes;
+            while(n) {
+                if(!client.lastStopNotification().empty())return false;
+                uint32_t take=(std::min)(n,4096u-(addr&4095u));
+                if(!client.read(addr,take,bytes) || !client.lastStopNotification().empty())return false;
+                std::memcpy(dest,bytes.data(),take);
+                dest=static_cast<char*>(dest)+take;
+                addr+=take;
+                n-=take;
+            }
+            return true;
+        };
+        // The run worker owns every receive. A stop racing an m reply is
+        // deferred by Client::request and delivered by waitStop below.
+        unsigned failures=0;
+        while(prints.ready() && client.ok() && client.lastStopNotification().empty()
+              && stream.idle(150)) {
+            try {
+                auto cursor=prints.previous();
+                exdi::PrintCursor initial;
+                std::string data;
+                bool lost=false;
+                if((!fields.write && exdi::discoverPrint(read,initial,&fields)) ||
+                   !exdi::samplePrint(fields,read,cursor,data,lost)) {
+                    if(!client.lastStopNotification().empty())break;
+                    fields={};
+                    if(++failures>=3) {
+                        trace(L"Live KdPrint sampling failed three times. Retrying on next continue.");
+                        prints.unavailable();
+                        break;
+                    }
+                    continue;
+                }
+                failures=0;
+                if(!data.empty() || lost)prints.send(cursor,data,lost);
+                while(!prints.ready() && stream.idle(50)) {}
+            } catch(...) { prints.unavailable(); break; }
+        }
+        return client.waitStop(stop);
+    }
     rsp::Registers regs;
     std::vector<rsp::RegisterInfo> targetRegisters;
     rsp::MonitorRegisters cachedMonitorRegisters;
@@ -162,7 +207,8 @@ public:
         traceRspLog();
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
-        attached=true;trace(L"ExdiVBox 0.3.17: initial register snapshot ready for WinDbg");return S_OK;
+        if(!x64)prints.connect(static_cast<unsigned>(p),true);
+        attached=true;trace(L"ExdiVBox 0.3.18: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -435,7 +481,7 @@ public:
         try {
             runThread=std::thread([this]{
                 std::string stop;
-                bool stopped=client.waitStop(stop);
+                bool stopped=waitWithOutput(stop);
                 bool userStop=false;
                 HRESULT result=S_OK;
                 rsp::Registers freshRegisters;

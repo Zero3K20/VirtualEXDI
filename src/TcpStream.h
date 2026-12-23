@@ -16,11 +16,13 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/time.h>
 #include <cerrno>
 #endif
 #include "Rsp.h"
 #include <atomic>
+#include <mutex>
 namespace rsp {
 class TcpStream final:public Stream {
 #ifdef _WIN32
@@ -29,6 +31,7 @@ class TcpStream final:public Stream {
 #else
     using Sock=int; static constexpr Sock invalid=-1;
 #endif
+    std::mutex sendMutex;
     std::atomic<Sock> sock{invalid};
     char buffer[8192];size_t pos=0,end=0;
 public:
@@ -95,7 +98,7 @@ public:
 #endif
         }
     }
-    bool sendAll(const std::string& s) override {Sock active=sock.load();if(active==invalid)return false;size_t sent=0;while(sent<s.size()){
+    bool sendAll(const std::string& s) override {std::lock_guard<std::mutex> lock(sendMutex);Sock active=sock.load();if(active==invalid)return false;size_t sent=0;while(sent<s.size()){
 #ifdef _WIN32
         int n=send(active,s.data()+sent,static_cast<int>(s.size()-sent),0);
 #else
@@ -105,6 +108,17 @@ public:
         sent+=static_cast<size_t>(n);}return true;
     }
     bool receive(char& c) override {Sock active=sock.load();if(active==invalid)return false;if(pos==end){auto n=recv(active,buffer,sizeof(buffer),0);if(n<=0)return false;pos=0;end=static_cast<size_t>(n);}c=buffer[pos++];return true;}
+    bool idle(unsigned ms) {
+        Sock active=sock.load();
+        if(active==invalid || pos!=end)return false;
+#ifdef _WIN32
+        WSAPOLLFD fd{active,POLLRDNORM,0};
+        return WSAPoll(&fd,1,static_cast<int>(ms))==0;
+#else
+        pollfd fd{active,POLLIN,0};
+        return poll(&fd,1,static_cast<int>(ms))==0;
+#endif
+    }
     bool receiveRun(char& c) override {
         for(;;){
             if(receive(c))return true;

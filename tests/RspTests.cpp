@@ -213,6 +213,27 @@ int main() {
             exdi::PrintCursor c;
             CHECK(!exdi::discoverPrint(load,c));
             CHECK(c.base==0x80520000 && c.size==4096 && c.wraps==3 && c.write==0x80520020);
+            exdi::PrintFields fields;
+            CHECK(!exdi::discoverPrint(load,c,&fields));
+            store32(0x80520020,0x64636261);
+            store32(0x80510000,0x80520024);
+            std::string delta;
+            bool dropped=false;
+            CHECK(exdi::samplePrint(fields,load,c,delta,dropped));
+            CHECK(delta=="abcd" && !dropped);
+            CHECK(exdi::samplePrint(fields,load,c,delta,dropped) && delta.empty());
+            store32(0x80520024,0x68676665);
+            store32(0x80510000,0x80520028);
+            auto overwrite=[&](uint32_t addr,void* dst,uint32_t n){
+                if(addr==0x80520024)store32(0x80510004,4);
+                return load(addr,dst,n);
+            };
+            CHECK(!exdi::samplePrint(fields,overwrite,c,delta,dropped));
+            CHECK(c.write==0x80520024 && c.wraps==3);
+            store32(0x80510004,3);
+            exdi::PrintCursor stopped;
+            CHECK(!exdi::discoverPrint(load,stopped));
+            CHECK(exdi::collectPrint(c,stopped,load,delta,dropped) && delta=="efgh");
             store32(block+20,512);
             CHECK(exdi::discoverPrint(load,c)!=nullptr);
             store32(0x80510000,0x80501234);
@@ -456,6 +477,15 @@ int main() {
         CHECK(raceClient.request("qSupported", features));
         CHECK(features == "PacketSize=4000");
         CHECK(raceClient.lastStopNotification() == "T05thread:01;");
+        {
+            Fake sampling;
+            sampling.input="++"+rsp::frame("T05thread:01;")+rsp::frame("4142");
+            rsp::Client poller(sampling);
+            std::vector<uint8_t> data;
+            CHECK(poller.resume("c") && poller.read(0x80520020,2,data));
+            CHECK(poller.waitStop(runStop) && runStop=="T05thread:01;");
+            CHECK(sampling.output==rsp::frame("c")+rsp::frame("m80520020,2")+"++");
+        }
 
         // qXfer target.xml is fetched in bounded chunks and reassembled.
         std::string largeXml = "<target>";

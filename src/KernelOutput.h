@@ -1,5 +1,5 @@
 #pragma once
-#include "KernelPrint.h"
+#include "PrintChannel.h"
 #include <windows.h>
 #include <dbgeng.h>
 #include <cwchar>
@@ -12,6 +12,23 @@ class KernelOutput {
     HANDLE serial=INVALID_HANDLE_VALUE;
     ULONGLONG retryAt=0;
     PrintCursor cursor;
+    PrintChannel channel;
+    unsigned port=1234;
+    bool streaming=false;
+    void drain(IDebugControl* ctl) {
+        if (!streaming) return;
+        try {
+            std::string data;
+            bool lost=false;
+            if (!channel.receive(cursor,data,lost)) {
+                streaming=false;
+                warning(ctl,"Live KdPrint reads unavailable. Collecting at stops.");
+                return;
+            }
+            if (lost) warning(ctl,"Earlier KdPrint output overwritten.");
+            if (!data.empty()) print(ctl,data);
+        } catch (...) { warning(ctl,"Unable to display live KdPrint output."); }
+    }
     bool warned=false;
     bool live() const { return source[0]==L'\\'; }
     static ULONG64 x86(uint32_t addr) { return 0xffffffff00000000ULL|addr; }
@@ -128,6 +145,11 @@ class KernelOutput {
     }
 public:
     KernelOutput() {
+        wchar_t number[16]{};
+        DWORD bytes=sizeof(number);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\ExdiVBox",L"EXDIVBOX_PORT",
+                         RRF_RT_REG_SZ,nullptr,number,&bytes)==ERROR_SUCCESS)
+            port=wcstoul(number,nullptr,10);
         DWORD size=sizeof(source);
         LONG rc=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\ExdiVBox",L"EXDIVBOX_DEBUG_OUTPUT",
                              RRF_RT_REG_SZ,nullptr,source,&size);
@@ -141,6 +163,7 @@ public:
     bool active() const { return source[0]!=0; }
     void stopped(IDebugClient* client,IDebugControl* ctl) {
         if (!active() || live()) return;
+        drain(ctl);
         IDebugDataSpaces* mem=nullptr;
         if (client->QueryInterface(__uuidof(IDebugDataSpaces),reinterpret_cast<void**>(&mem))!=S_OK)
             return;
@@ -150,9 +173,13 @@ public:
         catch (...) { warning(ctl,"Unable to collect kernel messages."); }
         if (symbols) symbols->Release();
         mem->Release();
+        streaming=channel.connect(port,false);
+        if (streaming) channel.start(cursor);
+        else warning(ctl,"Live KdPrint channel unavailable. Collecting at stops.");
     }
     void pump(IDebugControl* ctl) {
-        if (!live() || GetTickCount64()<retryAt) return;
+        if (!live()) { drain(ctl); return; }
+        if (GetTickCount64()<retryAt) return;
         if (serial==INVALID_HANDLE_VALUE) {
             serial=CreateFileW(source,GENERIC_READ,0,nullptr,OPEN_EXISTING,
                                SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
