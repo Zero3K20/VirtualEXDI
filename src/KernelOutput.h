@@ -171,7 +171,13 @@ public:
         channel.connect(port,false);
         return channel.attachStop();
     }
-    void recordPath(ResumePath path) { channel.recordPath(path); }
+    bool identifyDebugger() {
+        return channel.connect(port,false) && channel.publishDebugger(GetCurrentProcessId());
+    }
+    void recordPath(ResumePath path) {
+        if (path!=ResumePath::None) identifyDebugger();
+        channel.recordPath(path);
+    }
     uint32_t kernelBase() const { return channel.kernelBase(); }
     void prepareRunning() {
         // Start with an empty cursor so the run worker collects the retained

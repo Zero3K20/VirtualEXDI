@@ -201,7 +201,8 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     bool connected=false, wasStopped=false, signalled=false, awaitingRun=false;
     if (startup) logResult("Waiting for EXDI kernel image event");
     if (output.active()) logResult("Kernel output monitor enabled");
-    while (!events->ended && (startup || output.active())) {
+    bool identified=false;
+    while (!events->ended && (startup || output.active() || !identified)) {
         hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? 5 : 100);
         if (FAILED(hr) || events->ended) break;
         const auto elapsed=GetTickCount64()-start;
@@ -227,6 +228,10 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
                 continue;
             }
             connected=true;
+        }
+        if (!identified) {
+            identified=output.identifyDebugger();
+            if (!identified && elapsed>=exdi::ProxyStartup::timeoutMs) identified=true;
         }
         output.pump(control,client);
         const bool stopped=status==DEBUG_STATUS_BREAK;
@@ -321,7 +326,6 @@ DWORD WINAPI worker(void* context) {
 extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid,REFIID iid,void** out) {
     const HRESULT hr=ExdiMidlGetClassObject(clsid,iid,out);
     if (hr!=S_OK || !eligibleHost(true) ||
-        (!exdi::KernelOutput().active() && (!enabled() || !eligibleHost(false))) ||
         InterlockedCompareExchange(&started,1,0)!=0) return hr;
     HMODULE self=nullptr;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,

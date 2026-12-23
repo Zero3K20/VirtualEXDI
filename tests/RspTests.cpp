@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/SurrogateLifetime.h"
 #include "../src/ProxyStartup.h"
 #include "../src/KernelPrint.h"
 #include "../src/ExdiAddress.h"
@@ -7,6 +8,12 @@
 #include <deque>
 #include <stdexcept>
 #include <sstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "../src/PrintChannel.h"
+#endif
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 
@@ -36,6 +43,48 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+#ifdef _WIN32
+        {
+            // Use a key outside the TCP port range to avoid live sessions.
+            const unsigned key=0x80000000u | GetCurrentProcessId();
+            exdi::PrintChannel server,proxy,watcher;
+            CHECK(server.connect(key,true) && proxy.connect(key,false));
+            CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
+            server.publishKernel(0x80800000);
+            CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
+            CHECK(proxy.publishDebugger(GetCurrentProcessId()));
+            CHECK(!proxy.publishDebugger(GetCurrentProcessId()+1));
+            CHECK(watcher.debuggerPid()==GetCurrentProcessId());
+            watcher.releaseView();
+            CHECK(server.debuggerPid()==GetCurrentProcessId());
+        }
+#endif
+        {
+            CHECK(exdi::imageNamed(L"C:\\Windows\\System32\\DllHost.exe",L"dllhost.exe"));
+            CHECK(exdi::imageNamed(L"WinDbg.EXE",L"windbg.exe"));
+            CHECK(!exdi::imageNamed(L"OtherWinDbg.exe",L"windbg.exe"));
+            CHECK(!exdi::imageNamed(L"windbg.exe.bak",L"windbg.exe"));
+            CHECK(!exdi::imageNamed(L"ComProbe.exe",L"windbg.exe"));
+            exdi::SurrogateLifetime host;
+            exdi::SurrogateLifetime::Client first,second,probe;
+            CHECK(host.enter(first));
+            CHECK(!host.beginShutdown());
+            host.leave(first); // COM release before debugger exit
+            CHECK(host.enter(second)); // reconnect during grace period
+            host.leave(first); // watcher must not decrement twice
+            CHECK(!host.beginShutdown());
+            CHECK(host.enter(probe));
+            host.leave(second); // process exit precedes COM release
+            CHECK(!host.beginShutdown());
+            host.leave(second);
+            CHECK(host.lockServer(true));
+            host.leave(probe);
+            CHECK(host.locked() && !host.beginShutdown());
+            CHECK(host.lockServer(false) && host.beginShutdown());
+            CHECK(!host.beginShutdown() && !host.enter(second) && !host.lockServer(true));
+            host.failedShutdown();
+            CHECK(host.enter(second));
+        }
         {
             CHECK(exdi::autoResumeEnabled(true,false,nullptr));
             CHECK(exdi::autoResumeEnabled(false,true,L"1"));
