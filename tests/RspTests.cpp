@@ -1,5 +1,6 @@
 #include "Rsp.h"
 #include "../src/ProxyStartup.h"
+#include "../src/KernelPrint.h"
 #include "../src/ExdiAddress.h"
 #include "../src/KdVersion.h"
 #include <iostream>
@@ -45,27 +46,118 @@ int main() {
                 L"exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl",L"-c",L"g"};
             CHECK(exdi::isExdiLaunch(4,args));
             CHECK(!exdi::isExdiLaunch(6,args));
+            CHECK(exdi::isExdiLaunch(6,args,true));
             CHECK(!exdi::isExdiLaunch(3,args));
             args[3]=L"exdi:clsid={00000000-0000-0000-0000-000000000000}";
             CHECK(!exdi::isExdiLaunch(4,args));
+            using Stop=exdi::AttachStop;
+            CHECK(exdi::plainAttachTrap("T05thread:01;"));
+            CHECK(exdi::plainAttachTrap("S05"));
+            CHECK(!exdi::plainAttachTrap("T05thread:;"));
+            CHECK(!exdi::plainAttachTrap("T05thread:01;swbreak:;"));
+            CHECK(!exdi::plainAttachTrap("T05watch:ab;"));
+            CHECK(!exdi::plainAttachTrap("T0bthread:01;"));
+            constexpr uint32_t nt=0x80400000;
+            exdi::ProxyStartup image;
+            CHECK(!image.kernelEvent(1,Stop::Initial,0,nt)); // before VDKG
+            CHECK(!image.kernelEvent(2,Stop::Initial,nt,0x80300000));
+            CHECK(!image.kernelEvent(3,Stop::Unknown,nt,nt));
+            CHECK(!image.kernelEvent(4,Stop::Initial,nt,0x1234567880400000ULL));
+            image.execution(true,false,true);
+            CHECK(image.kernelEvent(5,Stop::Initial,nt,0xffffffff80400000ULL));
+            CHECK(!image.kernelEvent(6,Stop::Initial,nt,nt));
+            CHECK(!image.poll(200,Stop::Initial,true,true));
+            CHECK(!image.poll(400,Stop::Initial,true,true));
+            for(int i=0;i<4;++i) {
+                exdi::ProxyStartup guarded;
+                if(i==0) guarded.cancel();
+                if(i==1) guarded.execution(false,false,true);
+                CHECK(!guarded.kernelEvent(i==2?60000:100,i==3?Stop::Retired:Stop::Initial,nt,nt));
+            }
+            // exdivbox(8).log: plain trap, VDKG 80400000 and no image
+            // decision. Skip both nt byte probes on a completed wait.
+            exdi::ProxyStartup wait;
+            wait.execution(true,false,true);
+            wait.execution(false,true,true);
+            CHECK(!wait.completedWait(1,Stop::Initial,nt,true));
+            wait.execution(false,false,true);
+            CHECK(!wait.completedWait(2,Stop::Initial,0,true));
+            CHECK(!wait.completedWait(2,Stop::Unknown,nt,true));
+            CHECK(!wait.completedWait(2,Stop::Retired,nt,true));
+            CHECK(!wait.completedWait(2,Stop::Initial,nt,false));
+            CHECK(!wait.completedWait(60000,Stop::Initial,nt,true));
+            CHECK(wait.completedWait(2,Stop::Initial,nt,true));
+            wait.cancel();
+            CHECK(!wait.completedWait(3,Stop::Initial,nt,true));
             exdi::ProxyStartup startup;
-            startup.execution(true,false,true); // callback still inside WaitForEvent
+            startup.execution(true,false,true); // inside WaitForEvent
             startup.execution(false,true,true); // a timeout is not a stop
-            CHECK(startup.waiting());
+            CHECK(!startup.poll(10,Stop::Unknown,true,true));
+            CHECK(!startup.poll(120,Stop::Unknown,true,true));
             startup.execution(false,false,true);
-            CHECK(startup.consume(100,true,true));
+            CHECK(!startup.poll(130,Stop::Initial,true,false)); // E_UNEXPECTED
+            CHECK(!startup.poll(230,Stop::Initial,true,true));
+            startup.execution(false,false,true); // duplicate BREAK
+            CHECK(startup.poll(330,Stop::Initial,true,true));
+            CHECK(startup.poll(430,Stop::Initial,true,true)); // rejected GO
+            startup.cancel(); // accepted GO
             startup.execution(false,false,true);
-            CHECK(!startup.consume(200,true,true)); // later Ctrl+Break
-            for(int scenario=0;scenario<7;++scenario){
+            CHECK(!startup.poll(550,Stop::Initial,true,true));
+            exdi::ProxyStartup missed;
+            CHECK(!missed.poll(20,Stop::Initial,true,true));
+            CHECK(missed.poll(120,Stop::Initial,true,true)); // callbacks missed
+            CHECK(!missed.poll(220,Stop::Retired,true,true)); // manual break
+            for(int scenario=0;scenario<6;++scenario) {
                 exdi::ProxyStartup guarded;
                 if(scenario==0)guarded.cancel(); // exception or disconnect
-                if(scenario==1)guarded.execution(false,false,false); // already ran
-                if(scenario!=2)guarded.execution(false,false,true);
-                if(scenario==6)guarded.execution(false,false,false); // resumed meanwhile
-                const unsigned age=scenario==3?exdi::ProxyStartup::timeoutMs:50;
-                CHECK(!guarded.consume(age,scenario!=4,scenario!=5));
-                CHECK(!guarded.consume(0,true,true));
+                if(scenario==1)guarded.execution(false,false,false);
+                guarded.execution(false,false,true);
+                CHECK(!guarded.poll(50,Stop::Unknown,true,true));
+                if(scenario==2)guarded.execution(false,false,false);
+                const unsigned age=scenario==3?exdi::ProxyStartup::timeoutMs:250;
+                CHECK(!guarded.poll(age,Stop::Unknown,scenario!=4,scenario!=5));
             }
+        }
+        {
+            const uint32_t base=0x80600000u;
+            std::string ring="abcdefgh", data;
+            exdi::PrintCursor last;
+            bool lost=false;
+            int reads=0;
+            auto read=[&](uint32_t address,char* dest,uint32_t count){
+                ++reads;
+                CHECK(address>=base && (address-base)+count<=ring.size());
+                return ring.copy(dest,count,address-base)==count;
+            };
+            auto collect=[&](uint32_t offset,uint32_t wraps) {
+                return exdi::collectPrint(last,{base,8,base+offset,wraps},read,data,lost);
+            };
+            CHECK(collect(0,0) && !reads && data.empty());
+            CHECK(collect(4,0) && data=="abcd" && !lost);
+            CHECK(collect(4,0) && data.empty() && reads==1);
+            CHECK(collect(7,0) && data=="efg");
+            ring="ijcdefgh";
+            auto failed=[&](uint32_t addr,char* dest,uint32_t count){
+                return addr!=base && read(addr,dest,count);
+            };
+            CHECK(!exdi::collectPrint(last,{base,8,base+2,1},failed,data,lost));
+            CHECK(data.empty() && last.write==base+7);
+            CHECK(collect(2,1) && data=="hij" && !lost);
+            CHECK(collect(2,2) && data=="cdefghij" && !lost);
+            CHECK(collect(3,5) && data=="defghijc" && lost);
+            CHECK(collect(2,0) && data=="ij" && lost);
+            CHECK(!collect(8,0) && last.write==base+2);
+            last={base,8,base+7,UINT32_MAX};
+            CHECK(collect(1,1) && data=="hi" && !lost);
+            last={};
+            CHECK(collect(2,3) && data=="cdefghij");
+            CHECK(!exdi::collectPrint(last,{0xfffffff0u,64,0xfffffff0u,0},read,data,lost));
+            ring.assign(131072,'x');
+            CHECK(exdi::collectPrint(last,{base,131072,base+100000,0},read,data,lost));
+            CHECK(lost && data.size()==65536);
+            std::string text("A\0B\x1b%s\r\n",8);
+            exdi::cleanPrint(text);
+            CHECK(text=="A B %s\r\n");
         }
         uint32_t guestAddress = 0;
         CHECK(exdi::normalizeX86Address(0x00000000802b6067ULL, guestAddress) &&
@@ -130,6 +222,119 @@ int main() {
                 return false;
             }, version, discoveredBytes));
         CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
+
+        // KPCR, version, list, signature and size from the x86 ReactOS
+        // 2f40c31 trace. Print fields are synthetic (the log truncates KDBG).
+        {
+            std::map<uint32_t,uint8_t> memory;
+            auto store32=[&](uint32_t addr,uint32_t value) {
+                for(unsigned i=0;i<4;i++) memory[addr+i]=static_cast<uint8_t>(value>>(i*8));
+            };
+            auto load=[&](uint32_t addr,void* dest,uint32_t count) {
+                for(uint32_t i=0;i<count;i++) {
+                    auto item=memory.find(addr+i);
+                    if(item==memory.end())return false;
+                    static_cast<uint8_t*>(dest)[i]=item->second;
+                }
+                return true;
+            };
+            const uint32_t block=0x806014c8;
+            store32(0xffdff034,0x806014a0);
+            std::vector<uint8_t> recorded;
+            CHECK(rsp::decodeHex("0C00CE0E060002004C010C033100000000004080FFFFFFFF00E56080FFFFFFFFB0C86180FFFFFFFF",recorded));
+            for(uint32_t i=0;i<recorded.size();++i)memory[0x806014a0+i]=recorded[i];
+            store32(0x8061c8b0,block);
+            for(unsigned i=0;i<0x318;i++)memory[block+i]=0;
+            store32(block+16,0x4742444b);
+            store32(block+20,0x318);
+            store32(block+24,0x80400000);
+            store32(block+480,0x80500000);
+            store32(block+488,0x80508000);
+            store32(block+496,0x80510000);
+            store32(block+500,0xffffffff);
+            store32(block+504,0x80510004);
+            store32(block+712,0x80510008);
+            store32(block+720,0x8051000c);
+            store32(0x80510000,0x80520020);
+            store32(0x80510004,3);
+            store32(0x80510008,0x80520000);
+            store32(0x8051000c,4096);
+            exdi::PrintCursor c;
+            CHECK(!exdi::discoverPrint(load,c));
+            CHECK(c.base==0x80520000 && c.size==4096 && c.wraps==3 && c.write==0x80520020);
+            exdi::PrintFields fields;
+            CHECK(!exdi::discoverPrint(load,c,&fields));
+            store32(0x80520020,0x64636261);
+            store32(0x80510000,0x80520024);
+            std::string delta;
+            bool dropped=false;
+            CHECK(exdi::samplePrint(fields,load,c,delta,dropped));
+            CHECK(delta=="abcd" && !dropped);
+            CHECK(exdi::samplePrint(fields,load,c,delta,dropped) && delta.empty());
+            store32(0x80520024,0x68676665);
+            store32(0x80510000,0x80520028);
+            auto overwrite=[&](uint32_t addr,void* dst,uint32_t n){
+                if(addr==0x80520024)store32(0x80510004,4);
+                return load(addr,dst,n);
+            };
+            CHECK(!exdi::samplePrint(fields,overwrite,c,delta,dropped));
+            CHECK(c.write==0x80520024 && c.wraps==3);
+            store32(0x80510004,3);
+            exdi::PrintCursor stopped;
+            CHECK(!exdi::discoverPrint(load,stopped));
+            CHECK(exdi::collectPrint(c,stopped,load,delta,dropped) && delta=="efgh");
+            // Reboot with the same buffer and cursor. Memory reads fail
+            // for longer than the old three-attempt cutoff.
+            exdi::PrintPoller poller;
+            using Poll=exdi::PrintPoller::Result;
+            store32(0x80510004,0);
+            store32(0x80510000,0x80520004);
+            store32(0x80520000,0x74736574);
+            exdi::PrintCursor live;
+            CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="test");
+            unsigned reads=0;
+            auto countReads=[&](uint32_t addr,void* dst,uint32_t n){
+                ++reads;
+                return load(addr,dst,n);
+            };
+            CHECK(poller.poll(countReads,live,delta,dropped)==Poll::Idle && reads==1);
+            auto down=[](uint32_t,void*,uint32_t){return false;};
+            for(unsigned attempt=0;attempt<10;++attempt)
+                CHECK(poller.poll(down,live,delta,dropped)==Poll::Retry);
+            CHECK(poller.kernelMissing && poller.delay==250);
+            store32(0x80520000,0x746f6f62);
+            CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="boot");
+            CHECK(!poller.kernelMissing && poller.delay==2);
+            CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle && delta.empty());
+            // Writer advances two bytes during a full ring snapshot.
+            store32(0x8051000c,8);
+            store32(0x80510000,0x80520000);
+            store32(0x80510004,1);
+            store32(0x80520004,0x64636261);
+            auto advance=[&](uint32_t addr,void* dst,uint32_t n){
+                if(addr==0x80520000)store32(0x80510000,0x80520002);
+                return load(addr,dst,n);
+            };
+            live={};
+            CHECK(poller.poll(advance,live,delta,dropped)==Poll::Publish);
+            CHECK(dropped && delta=="otabcd");
+            store32(0x8051000c,4096);
+            store32(0x80510004,3);
+            store32(0x80510000,0x80520028);
+            store32(block+20,512);
+            CHECK(exdi::discoverPrint(load,c)!=nullptr);
+            store32(0x80510000,0x80501234);
+            CHECK(!exdi::discoverPrint(load,c));
+            CHECK(c.base==0x80500000 && c.size==32768 && c.write==0x80501234);
+            store32(block+16,0);
+            CHECK(exdi::discoverPrint(load,c)!=nullptr);
+            store32(block+16,0x4742444b);
+            store32(block+24,0x80000000);
+            CHECK(exdi::discoverPrint(load,c)!=nullptr);
+            store32(block+24,0x80400000);
+            memory.erase(0x80510004);
+            CHECK(std::string(exdi::discoverPrint(load,c))=="KdPrintRolloverCount");
+        }
 
         auto makeRegs = [](bool x64) {
             std::string s;
@@ -359,6 +564,15 @@ int main() {
         CHECK(raceClient.request("qSupported", features));
         CHECK(features == "PacketSize=4000");
         CHECK(raceClient.lastStopNotification() == "T05thread:01;");
+        {
+            Fake sampling;
+            sampling.input="++"+rsp::frame("T05thread:01;")+rsp::frame("4142");
+            rsp::Client poller(sampling);
+            std::vector<uint8_t> data;
+            CHECK(poller.resume("c") && poller.read(0x80520020,2,data));
+            CHECK(poller.waitStop(runStop) && runStop=="T05thread:01;");
+            CHECK(sampling.output==rsp::frame("c")+rsp::frame("m80520020,2")+"++");
+        }
 
         // qXfer target.xml is fetched in bounded chunks and reassembled.
         std::string largeXml = "<target>";
@@ -669,7 +883,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <thread>
 #include <chrono>
+#include "PrintChannel.h"
 
 inline std::wstring env(const wchar_t* key){
     DWORD n=GetEnvironmentVariableW(key,nullptr,0);
@@ -52,6 +53,44 @@ class GdbBackend {
     rsp::TcpStream stream;
     rsp::Client client{stream};
     rsp::PageCache cache;
+    exdi::PrintChannel prints;
+    bool waitWithOutput(std::string& stop) {
+        exdi::PrintPoller poller;
+        auto read=[this](uint32_t addr,void* dest,uint32_t n) {
+            std::vector<uint8_t> bytes;
+            while(n) {
+                if(!client.lastStopNotification().empty())return false;
+                uint32_t take=(std::min)(n,4096u-(addr&4095u));
+                if(!client.read(addr,take,bytes) || !client.lastStopNotification().empty())return false;
+                std::memcpy(dest,bytes.data(),take);
+                dest=static_cast<char*>(dest)+take;
+                addr+=take;
+                n-=take;
+            }
+            return true;
+        };
+        // The run worker owns every receive. A stop racing an m reply is
+        // deferred by Client::request and delivered by waitStop below.
+        while(prints.ready() && client.ok() && client.lastStopNotification().empty()
+              && stream.idle(poller.delay)) {
+            try {
+                auto cursor=prints.previous();
+                std::string data;
+                bool lost=false;
+                const bool missing=poller.kernelMissing;
+                const auto result=poller.poll(read,cursor,data,lost);
+                if(!client.ok() || !client.lastStopNotification().empty())break;
+                if(missing!=poller.kernelMissing)
+                    trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
+                                               L"KdPrint guest kernel rediscovered");
+                if(result==exdi::PrintPoller::Result::Publish) {
+                    prints.send(cursor,data,lost);
+                    while(!prints.ready() && stream.idle(2)) {}
+                }
+            } catch(...) { prints.unavailable(); break; }
+        }
+        return client.waitStop(stop);
+    }
     rsp::Registers regs;
     std::vector<rsp::RegisterInfo> targetRegisters;
     rsp::MonitorRegisters cachedMonitorRegisters;
@@ -117,6 +156,7 @@ public:
         client.cancel();
         if(runThread.joinable())runThread.join();
     }
+    void publishKernel(uint32_t base){prints.publishKernel(base);}
     bool is64()const{return x64;}
     HRESULT ensure(){
         if(attached)return S_OK;
@@ -162,7 +202,9 @@ public:
         traceRspLog();
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
-        attached=true;trace(L"ExdiVBox 0.3.15: initial register snapshot ready for WinDbg");return S_OK;
+        if(!x64 && prints.connect(static_cast<unsigned>(p),true) && !exdi::plainAttachTrap(stop))
+            prints.retireAttach();
+        attached=true;trace(L"ExdiVBox 0.3.22: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -381,6 +423,7 @@ public:
         if(runError)return runResult;
         rsp::Registers fresh;
         std::string stop;
+        prints.retireAttach();
         const auto result=client.singleStep(targetRegisters,wire64,x64,fresh,stop);
         traceRspLog();
         if(result==rsp::Client::StepResult::Rejected){
@@ -422,6 +465,15 @@ public:
         cachedMonitorRegisters.clear();
         monitorRegistersAttempted=false;
         userStopRequested=false;
+        if(prints.attachStop()==exdi::AttachStop::Initial) {
+            switch(prints.takePath()) {
+            case exdi::ResumePath::Image: trace(L"Attach resume request: kernel image event"); break;
+            case exdi::ResumePath::CompletedWait: trace(L"Attach resume request: completed wait"); break;
+            case exdi::ResumePath::Poll: trace(L"Attach resume request: polling fallback"); break;
+            default: trace(L"Attach Run without a recorded proxy request"); break;
+            }
+        }
+        prints.retireAttach();
         if(!client.resume("c")){
             traceAscii(client.lastError());traceRspLog();
             runError=true;
@@ -435,7 +487,7 @@ public:
         try {
             runThread=std::thread([this]{
                 std::string stop;
-                bool stopped=client.waitStop(stop);
+                bool stopped=waitWithOutput(stop);
                 bool userStop=false;
                 HRESULT result=S_OK;
                 rsp::Registers freshRegisters;

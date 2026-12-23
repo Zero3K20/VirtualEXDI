@@ -32,6 +32,8 @@
     <None Include="build-proxy.cmd" />
     <None Include="src\ProxyAutoReady.cpp" />
     <ClInclude Include="src\ProxyStartup.h" />
+    <ClInclude Include="src\KernelPrint.h" />
+    <ClInclude Include="src\KernelOutput.h" />
     <None Include="ExdiLegacyProxy.idl" />
     <None Include="ExdiVBoxProxy.def" />
   </ItemGroup>

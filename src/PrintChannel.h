@@ -1,0 +1,100 @@
+#pragma once
+#include "KernelPrint.h"
+#include "ProxyStartup.h"
+#include <windows.h>
+#include <cwchar>
+#include <cstring>
+
+namespace exdi {
+// One mailbox per local GDB connection. Only the server creates it.
+// The proxy acknowledges a batch after copying it into private storage.
+class PrintChannel {
+    struct Box {
+        volatile LONG state; // 0 unconnected, 1 ready, 2 data, 3 unavailable
+        volatile LONG retired; // independent of print configuration and acknowledgements
+        volatile LONG resumePath; // diagnostic only, never controls execution
+        volatile LONG kernel; // published only after successful VDKG
+        PrintCursor cursor;
+        uint32_t length, lost;
+        char bytes[65536];
+    };
+    HANDLE handle=nullptr;
+    Box* box=nullptr;
+    LONG state() const { return box?InterlockedCompareExchange(&box->state,0,0):0; }
+public:
+    PrintChannel()=default;
+    PrintChannel(const PrintChannel&)=delete;
+    PrintChannel& operator=(const PrintChannel&)=delete;
+    ~PrintChannel() {
+        if (box) UnmapViewOfFile(box);
+        if (handle) CloseHandle(handle);
+    }
+    bool connect(unsigned port,bool server) {
+        if (box) return true;
+        wchar_t name[80];
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v4.%u",port);
+        if (server) {
+            handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
+            if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
+                CloseHandle(handle);
+                handle=nullptr;
+            }
+        } else handle=OpenFileMappingW(FILE_MAP_WRITE,FALSE,name);
+        if (!handle) return false;
+        box=static_cast<Box*>(MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(Box)));
+        if (!box) { CloseHandle(handle); handle=nullptr; }
+        return box!=nullptr;
+    }
+    // Called only at a debugger stop, with the run worker quiescent.
+    void start(PrintCursor cursor) {
+        if (!box) return;
+        box->cursor=cursor;
+        InterlockedExchange(&box->state,1);
+    }
+    void recordPath(ResumePath path) {
+        if (box) InterlockedExchange(&box->resumePath,static_cast<LONG>(path));
+    }
+    ResumePath takePath() {
+        return box?static_cast<ResumePath>(InterlockedExchange(&box->resumePath,0)):ResumePath::None;
+    }
+    void publishKernel(uint32_t base) {
+        if (box) InterlockedExchange(&box->kernel,static_cast<LONG>(base));
+    }
+    uint32_t kernelBase() const {
+        return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->kernel,0,0)):0;
+    }
+    void retireAttach() {
+        if (box) InterlockedExchange(&box->retired,1);
+    }
+    AttachStop attachStop() const {
+        if (!box) return AttachStop::Unknown;
+        return InterlockedCompareExchange(&box->retired,0,0)
+            ?AttachStop::Retired:AttachStop::Initial;
+    }
+    bool ready() const { return state()==1; }
+    PrintCursor previous() const { return box->cursor; }
+    void unavailable() { InterlockedExchange(&box->state,3); }
+    void send(PrintCursor cursor,const std::string& data,bool lost) {
+        if (data.size()>sizeof(box->bytes)) return;
+        std::memcpy(box->bytes,data.data(),data.size());
+        box->length=static_cast<uint32_t>(data.size());
+        box->lost=lost;
+        box->cursor=cursor;
+        InterlockedExchange(&box->state,2);
+    }
+    bool receive(PrintCursor& cursor,std::string& data,bool& lost) {
+        LONG status=state();
+        if (status==3) return false;
+        if (status==2) {
+            const uint32_t n=box->length;
+            const PrintCursor next=box->cursor;
+            if (n>sizeof(box->bytes) || !next.valid()) return false;
+            data.assign(box->bytes,n);
+            cursor=next;
+            lost=box->lost!=0;
+            InterlockedExchange(&box->state,1);
+        }
+        return true;
+    }
+};
+}
