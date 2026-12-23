@@ -51,7 +51,7 @@ For a new VM, build the solution, then configure the VM through the VirtualBox M
 configure.cmd x86 1234 "%CD%\\exdivbox.log" "Windows Server 2003"
 ```
 
-`configure.cmd` calls the included `VBoxConfig.exe`, which writes the GDB provider, stub type, port, and GUI debugger setting through `IMachine::setExtraData`. No `VBoxManage` command is required. Run this before starting the VM; the GDB stub settings take effect on the next VM start. Then start the VM and confirm that the listener is available on TCP port 1234. Keep the port firewalled/loopback-only. The supplied release reports prior testing of the RSP transport against VirtualBox 6.1.97 r150532; this does not verify the full EXDI server or WinDbg integration.
+`configure.cmd` calls the included `VBoxConfig.exe`, which writes the GDB provider, stub type, port, and GUI debugger setting through `IMachine::setExtraData`. It takes a shared lock, writes through the session machine and unlocks before returning. If the helper fails, check the reported operation, key and VirtualBox exception details. The script leaves existing ExdiVBox registry settings unchanged on helper failure, though earlier VM keys may already have been written. No `VBoxManage` command is required. Run this before starting the VM; the GDB stub settings take effect on the next VM start. Then start the VM and confirm that the listener is available on TCP port 1234. Keep the port firewalled/loopback-only. The supplied release reports prior testing of the RSP transport against VirtualBox 6.1.97 r150532; this does not verify the full EXDI server or WinDbg integration.
 
 ## Register and test
 
