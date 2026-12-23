@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.20 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.21 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -101,7 +101,7 @@ In either mode, check the EXDI log for `Kernel output monitor enabled`. A comman
 
 ### Automatic resume in classic WinDbg
 
-Version 0.3.20 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
+Version 0.3.21 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
 
 ```bat
 windbg.exe -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
@@ -109,13 +109,15 @@ windbg.exe -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
 
 Automatic resume is enabled by default for this command line. Close WinDbg before replacing the proxy DLL. To disable the feature, run `configure.cmd --auto-resume 0` elevated. To re-enable it, run `configure.cmd --auto-resume 1`. The switch changes only `EXDIVBOX_AUTO_RESUME` (REG_SZ) in the machine settings. Restart WinDbg after changing it. Remove any `-c "g"` from the shortcut to test the proxy. Existing `-c`, `-cf` and `-cfr` commands take precedence.
 
-The proxy starts one worker after its generated class factory succeeds in windbg.exe. It requires the ExdiVBox CLSID in the direct -kx argument. Attaching through the GUI after launching WinDbg, other debuggers, the surrogate and the probe utilities retain manual control. No DbgEng import library is required. The worker waits up to 60 seconds for a stable EXDI break with a readable nt image. It checks memory independently of print capture, so a missing KdPrint buffer does not prevent resume. Duplicate break callbacks during attach are harmless. The x86 server records the first run or single step in shared memory. This lets the proxy recognize the initial stop even if it missed a callback. Rebuild and register both DLLs together.
+The proxy starts one worker after its generated class factory succeeds in windbg.exe. It requires the ExdiVBox CLSID in the direct -kx argument. Attaching through the GUI after launching WinDbg, other debuggers, the surrogate and the probe utilities retain manual control. No DbgEng import library is required. Rebuild and register both DLLs together.
 
-The worker retries a rejected E_UNEXPECTED request only while the server still reports the initial stop. It stops after one accepted GO. A breakpoint, exception, session end, timeout or previous execution can leave the guest stopped. Later Ctrl+Break stops stay under manual control. Start a fresh WinDbg process for a new automatic attach.
+**Experimental event handling in 0.3.21.** VirtualBox still halts on GDB attach. The server reports that halt so WinDbg can request VDKG and read the kernel. After VDKG succeeds, the proxy can return DEBUG_STATUS_GO from the first matching kernel image event while WinDbg processes it. This lets the engine issue Run before displaying a prompt. The proxy arms KdPrint collection before returning, including when no stopped inspection occurs. The event must match the validated x86 kernel base and an unused plain attach trap.
+
+If the engine never sends a matching event, the previous stopped-state fallback remains available for up to 60 seconds. It checks that the nt image is readable before asking for GO. Once the image callback requests continuation, the fallback is disabled so a debugger stop cannot trigger a second continue. Later Ctrl+Break stops stay under manual control. Start a fresh WinDbg process for a new automatic attach.
 
 An optional external observer can create a Windows event named `Local\ExdiVBoxWinDbgReady-<PID>` using the decimal WinDbg process ID. The proxy signals an existing event before requesting GO. This signals readiness only. It does not confirm execution. The observer should not send a second continue.
 
-With registry logging enabled, look for `ExdiVBoxProxy` entries in the existing EXDI log or debugger output. The first status should be halted. Check for `Ioctl VDKG` before `IeXdiServer::Run`. A successful `Requested DEBUG_STATUS_GO` records the request. Confirm actual resume with `IeXdiServer::Run` and running status. Press Ctrl+Break twice with a manual `g` between stops and verify each stays stopped. Repeat with automatic resume disabled to check the initial prompt. The `--run-control` probe checks the server independently and does not test WinDbg callbacks.
+With registry logging enabled, look for `ExdiVBoxProxy` entries in the existing EXDI log or debugger output. The first status should be halted. Check for `Ioctl VDKG` before `IeXdiServer::Run`. Look for `Initial EXDI kernel image event returned DEBUG_STATUS_GO` on the early path or `No eligible kernel image event, using stopped attach fallback` on the older path. Confirm actual resume with `IeXdiServer::Run` and running status. Press Ctrl+Break twice with a manual `g` between stops and verify each stays stopped. Repeat with automatic resume disabled to check the initial prompt. The `--run-control` probe checks the server independently and does not test WinDbg callbacks.
 
 After connection, test register display, disassembly, memory reads, and resume/interrupt (for example `r`, `u @eip`, `db @eip L10`, `g`, and Ctrl+Break). Core register writes are available through WinDbg's register editing while the guest is halted; memory writes remain halted-only. Single-instruction stepping is experimental. Test `t` on a simple instruction in assembly mode. For example, with the guest halted on `pop ebp`, run:
 

@@ -12,6 +12,7 @@ class PrintChannel {
     struct Box {
         volatile LONG state; // 0 unconnected, 1 ready, 2 data, 3 unavailable
         volatile LONG retired; // independent of print configuration and acknowledgements
+        volatile LONG kernel; // published only after successful VDKG
         PrintCursor cursor;
         uint32_t length, lost;
         char bytes[65536];
@@ -30,7 +31,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v2.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v3.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -48,6 +49,12 @@ public:
         if (!box) return;
         box->cursor=cursor;
         InterlockedExchange(&box->state,1);
+    }
+    void publishKernel(uint32_t base) {
+        if (box) InterlockedExchange(&box->kernel,static_cast<LONG>(base));
+    }
+    uint32_t kernelBase() const {
+        return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->kernel,0,0)):0;
     }
     void retireAttach() {
         if (box) InterlockedExchange(&box->retired,1);

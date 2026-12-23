@@ -156,6 +156,7 @@ public:
         client.cancel();
         if(runThread.joinable())runThread.join();
     }
+    void publishKernel(uint32_t base){prints.publishKernel(base);}
     bool is64()const{return x64;}
     HRESULT ensure(){
         if(attached)return S_OK;
@@ -201,8 +202,9 @@ public:
         traceRspLog();
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
-        if(!x64)prints.connect(static_cast<unsigned>(p),true);
-        attached=true;trace(L"ExdiVBox 0.3.20: initial register snapshot ready for WinDbg");return S_OK;
+        if(!x64 && prints.connect(static_cast<unsigned>(p),true) && !exdi::plainAttachTrap(stop))
+            prints.retireAttach();
+        attached=true;trace(L"ExdiVBox 0.3.21: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

@@ -51,6 +51,29 @@ int main() {
             args[3]=L"exdi:clsid={00000000-0000-0000-0000-000000000000}";
             CHECK(!exdi::isExdiLaunch(4,args));
             using Stop=exdi::AttachStop;
+            CHECK(exdi::plainAttachTrap("T05thread:01;"));
+            CHECK(exdi::plainAttachTrap("S05"));
+            CHECK(!exdi::plainAttachTrap("T05thread:;"));
+            CHECK(!exdi::plainAttachTrap("T05thread:01;swbreak:;"));
+            CHECK(!exdi::plainAttachTrap("T05watch:ab;"));
+            CHECK(!exdi::plainAttachTrap("T0bthread:01;"));
+            constexpr uint32_t nt=0x80400000;
+            exdi::ProxyStartup image;
+            CHECK(!image.kernelEvent(1,Stop::Initial,0,nt)); // before VDKG
+            CHECK(!image.kernelEvent(2,Stop::Initial,nt,0x80300000));
+            CHECK(!image.kernelEvent(3,Stop::Unknown,nt,nt));
+            CHECK(!image.kernelEvent(4,Stop::Initial,nt,0x1234567880400000ULL));
+            image.execution(true,false,true);
+            CHECK(image.kernelEvent(5,Stop::Initial,nt,0xffffffff80400000ULL));
+            CHECK(!image.kernelEvent(6,Stop::Initial,nt,nt));
+            CHECK(!image.poll(200,Stop::Initial,true,true));
+            CHECK(!image.poll(400,Stop::Initial,true,true));
+            for(int i=0;i<4;++i) {
+                exdi::ProxyStartup guarded;
+                if(i==0) guarded.cancel();
+                if(i==1) guarded.execution(false,false,true);
+                CHECK(!guarded.kernelEvent(i==2?60000:100,i==3?Stop::Retired:Stop::Initial,nt,nt));
+            }
             exdi::ProxyStartup startup;
             startup.execution(true,false,true); // inside WaitForEvent
             startup.execution(false,true,true); // a timeout is not a stop

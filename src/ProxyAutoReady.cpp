@@ -60,10 +60,35 @@ void logResult(const char* message, HRESULT hr=S_OK) {
     }
 }
 
+void signalReady() {
+    wchar_t name[96];
+    _snwprintf_s(name,_countof(name),_TRUNCATE,L"Local\\ExdiVBoxWinDbgReady-%lu",
+                 GetCurrentProcessId());
+    HANDLE event=OpenEventW(EVENT_MODIFY_STATE,FALSE,name);
+    if (event) { SetEvent(event); CloseHandle(event); }
+}
+
 class StartupEvents final : public DebugBaseEventCallbacks {
     LONG refs=1;
+    ULONGLONG start;
+    HRESULT imageEvent(ULONG64 base) {
+        if (state.finished() || ended || !enabled()) return DEBUG_STATUS_NO_CHANGE;
+        const auto server=output.attachStop();
+        if (!state.kernelEvent(GetTickCount64()-start,server,output.kernelBase(),base))
+            return DEBUG_STATUS_NO_CHANGE;
+        // Give the decision to DbgEng while it still owns the event. It can
+        // finish initialization and call Run without a second command.
+        output.prepareRunning();
+        early=true;
+        signalReady();
+        logResult("Initial EXDI kernel image event returned DEBUG_STATUS_GO");
+        return DEBUG_STATUS_GO;
+    }
 public:
+    explicit StartupEvents(ULONGLONG tick):start(tick) {}
+    exdi::KernelOutput output;
     exdi::ProxyStartup state;
+    bool early=false;
     bool ended=false;
     bool pendingBreak=false;
     STDMETHOD_(ULONG,AddRef)() override { return InterlockedIncrement(&refs); }
@@ -74,8 +99,16 @@ public:
     }
     STDMETHOD(GetInterestMask)(PULONG mask) override {
         *mask=DEBUG_EVENT_CHANGE_ENGINE_STATE | DEBUG_EVENT_SESSION_STATUS |
-              DEBUG_EVENT_EXCEPTION | DEBUG_EVENT_BREAKPOINT | DEBUG_EVENT_SYSTEM_ERROR;
+              DEBUG_EVENT_EXCEPTION | DEBUG_EVENT_BREAKPOINT | DEBUG_EVENT_SYSTEM_ERROR |
+              DEBUG_EVENT_CREATE_PROCESS | DEBUG_EVENT_LOAD_MODULE;
         return S_OK;
+    }
+    STDMETHOD(LoadModule)(ULONG64,ULONG64 base,ULONG,PCSTR,PCSTR,ULONG,ULONG) override {
+        return imageEvent(base);
+    }
+    STDMETHOD(CreateProcess)(ULONG64,ULONG64,ULONG64 base,ULONG,PCSTR,PCSTR,
+                             ULONG,ULONG,ULONG64,ULONG64,ULONG64) override {
+        return imageEvent(base);
     }
     STDMETHOD(ChangeEngineState)(ULONG flags, ULONG64 arg) override {
         if (flags!=DEBUG_CES_ALL && (flags & DEBUG_CES_EXECUTION_STATUS)) {
@@ -135,11 +168,7 @@ bool matchingTarget(IDebugClient* client, IDebugControl* control, bool checkMemo
 HRESULT requestResume(IDebugControl* control,exdi::KernelOutput& output,bool signal) {
     ULONG status=0;
     HRESULT hr=S_OK;
-    wchar_t name[96];
-    _snwprintf_s(name,_countof(name),_TRUNCATE,L"Local\\ExdiVBoxWinDbgReady-%lu",
-                 GetCurrentProcessId());
-    HANDLE event=signal?OpenEventW(EVENT_MODIFY_STATE,FALSE,name):nullptr;
-    if (event) { SetEvent(event); CloseHandle(event); }
+    if (signal) signalReady();
     // Recheck after the optional external notification and buffer reads.
     hr=control->GetExecutionStatus(&status);
     if (hr!=S_OK) {
@@ -157,35 +186,36 @@ HRESULT requestResume(IDebugControl* control,exdi::KernelOutput& output,bool sig
 }
 
 void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
-    auto events=new(std::nothrow) StartupEvents;
+    auto events=new(std::nothrow) StartupEvents(start);
     if (!events) return;
+    auto& output=events->output;
+    bool startup=enabled() && eligibleHost(false);
+    if (!startup) events->state.cancel();
     HRESULT hr=client->SetEventCallbacks(events);
     if (hr!=S_OK) {
         logResult("Could not subscribe",hr);
         events->Release();
         return;
     }
-    exdi::KernelOutput output;
-    bool startup=enabled() && eligibleHost(false);
-    bool connected=false, wasStopped=false, signalled=false;
-    if (startup) logResult("Waiting for initial EXDI break");
-    else events->state.cancel();
+    bool connected=false, wasStopped=false, signalled=false, awaitingRun=false;
+    if (startup) logResult("Waiting for EXDI kernel image event");
     if (output.active()) logResult("Kernel output monitor enabled");
     while (!events->ended && (startup || output.active())) {
         hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? 5 : 100);
         if (FAILED(hr) || events->ended) break;
         const auto elapsed=GetTickCount64()-start;
         if (startup && (events->state.finished() || elapsed>=exdi::ProxyStartup::timeoutMs)) {
-            logResult(events->state.finished()?"Attach resume cancelled by debugger event":"Attach resume timed out");
+            if (events->early) awaitingRun=true;
+            else logResult(events->state.finished()?"Attach resume cancelled by debugger event":"Attach resume timed out");
             startup=false;
         }
         ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
         if (control->GetExecutionStatus(&status)!=S_OK) {
-            if ((connected && !startup) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
+            if ((connected && !startup && !awaitingRun) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
             continue;
         }
         if (status==DEBUG_STATUS_NO_DEBUGGEE) {
-            if ((connected && !startup) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
+            if ((connected && !startup && !awaitingRun) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
             continue;
         }
         if (!connected) {
@@ -199,6 +229,18 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         }
         output.pump(control,client);
         const bool stopped=status==DEBUG_STATUS_BREAK;
+        if (awaitingRun) {
+            // The image callback can return while the engine is still
+            // constructing its first event. Leave the live cursor alone.
+            if (output.attachStop()==exdi::AttachStop::Retired) {
+                logResult("EXDI execution observed after kernel image event");
+                awaitingRun=false;
+                if (stopped && !events->pendingBreak) continue;
+            } else if (events->pendingBreak || elapsed>=exdi::ProxyStartup::timeoutMs) {
+                logResult("Kernel image event did not start execution, preserving debugger stop");
+                awaitingRun=false;
+            } else continue;
+        }
         if (startup) {
             const auto server=output.attachStop();
             const bool accessible=stopped && matchingTarget(client,control,true);
@@ -217,6 +259,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         wasStopped=stopped && (target || wasStopped);
         if (!startup || !target || events->state.finished() || events->ended) continue;
         if (GetTickCount64()-start>=exdi::ProxyStartup::timeoutMs) continue;
+        if (!signalled) logResult("No eligible kernel image event, using stopped attach fallback");
         const HRESULT result=requestResume(control,output,!signalled);
         signalled=true;
         // E_UNEXPECTED means the engine may still be initializing. Only

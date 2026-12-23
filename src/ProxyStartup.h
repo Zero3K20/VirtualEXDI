@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cwchar>
+#include <string>
 
 namespace exdi {
 inline bool autoResumeEnabled(bool missing, bool readable, const wchar_t* value) {
@@ -30,6 +31,17 @@ inline bool isExdiLaunch(int count, const wchar_t* const* args, bool allowComman
     return match;
 }
 
+// Only plain VirtualBox attach traps are candidates. Preserve extended
+// stop reasons such as watchpoints, swbreak and hwbreak.
+inline bool plainAttachTrap(const std::string& stop) {
+    if (stop=="S05" || stop=="T05") return true;
+    constexpr char prefix[]="T05thread:";
+    constexpr size_t first=sizeof(prefix)-1;
+    if (stop.compare(0,first,prefix)!=0) return false;
+    const auto end=stop.find_first_not_of("0123456789abcdefABCDEF",first);
+    return end!=std::string::npos && end>first && end+1==stop.size() && stop[end]==';';
+}
+
 // The server permanently retires the attach stop on Run or DoSingleStep.
 // Without that evidence require a completed BREAK callback.
 enum class AttachStop { Unknown, Initial, Retired };
@@ -40,6 +52,15 @@ public:
     static constexpr unsigned timeoutMs=60000;
     void cancel() { done=true; }
     bool finished() const { return done; }
+    // Only decide during the original image event. Never let a later
+    // .reload or a higher-priority stop trigger a second continue.
+    bool kernelEvent(uint64_t elapsed,AttachStop server,uint32_t kernel,uint64_t image) {
+        if (done || notified || settling || elapsed>=timeoutMs ||
+            server!=AttachStop::Initial || kernel<0x80000000u) return false;
+        if (image!=kernel && image!=(0xffffffff00000000ULL|kernel)) return false;
+        done=true;
+        return true;
+    }
     void execution(bool insideWait, bool timedOut, bool stopped) {
         if (done || insideWait || timedOut) return;
         if (stopped) notified=true; // duplicate BREAK describes the same stop

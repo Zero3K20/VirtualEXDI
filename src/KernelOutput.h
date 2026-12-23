@@ -171,6 +171,15 @@ public:
         channel.connect(port,false);
         return channel.attachStop();
     }
+    uint32_t kernelBase() const { return channel.kernelBase(); }
+    void prepareRunning() {
+        // Start with an empty cursor so the run worker collects the retained
+        // ring even if WinDbg never enters the stopped inspection path.
+        if (active() && !live() && !streaming && channel.connect(port,false)) {
+            channel.start(cursor);
+            streaming=true;
+        }
+    }
     bool active() const { return source[0]!=0; }
     void stopped(IDebugClient* client,IDebugControl* ctl) {
         if (!active() || live()) return;
