@@ -55,7 +55,7 @@ class GdbBackend {
     rsp::PageCache cache;
     exdi::PrintChannel prints;
     bool waitWithOutput(std::string& stop) {
-        exdi::PrintFields fields;
+        exdi::PrintPoller poller;
         auto read=[this](uint32_t addr,void* dest,uint32_t n) {
             std::vector<uint8_t> bytes;
             while(n) {
@@ -71,28 +71,22 @@ class GdbBackend {
         };
         // The run worker owns every receive. A stop racing an m reply is
         // deferred by Client::request and delivered by waitStop below.
-        unsigned failures=0;
         while(prints.ready() && client.ok() && client.lastStopNotification().empty()
-              && stream.idle(150)) {
+              && stream.idle(poller.delay)) {
             try {
                 auto cursor=prints.previous();
-                exdi::PrintCursor initial;
                 std::string data;
                 bool lost=false;
-                if((!fields.write && exdi::discoverPrint(read,initial,&fields)) ||
-                   !exdi::samplePrint(fields,read,cursor,data,lost)) {
-                    if(!client.lastStopNotification().empty())break;
-                    fields={};
-                    if(++failures>=3) {
-                        trace(L"Live KdPrint sampling failed three times. Retrying on next continue.");
-                        prints.unavailable();
-                        break;
-                    }
-                    continue;
+                const bool missing=poller.kernelMissing;
+                const auto result=poller.poll(read,cursor,data,lost);
+                if(!client.ok() || !client.lastStopNotification().empty())break;
+                if(missing!=poller.kernelMissing)
+                    trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
+                                               L"KdPrint guest kernel rediscovered");
+                if(result==exdi::PrintPoller::Result::Publish) {
+                    prints.send(cursor,data,lost);
+                    while(!prints.ready() && stream.idle(2)) {}
                 }
-                failures=0;
-                if(!data.empty() || lost)prints.send(cursor,data,lost);
-                while(!prints.ready() && stream.idle(50)) {}
             } catch(...) { prints.unavailable(); break; }
         }
         return client.waitStop(stop);
@@ -208,7 +202,7 @@ public:
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
         if(!x64)prints.connect(static_cast<unsigned>(p),true);
-        attached=true;trace(L"ExdiVBox 0.3.18: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.19: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

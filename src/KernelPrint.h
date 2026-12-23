@@ -20,6 +20,20 @@ struct PrintFields {
     template<class Reader>
     bool sample(Reader read,PrintCursor& c) const {
         c=fixed;
+        // Often all four variables fit in one small RSP read.
+        if (base) {
+            const auto first=(std::min)({base,size,write,wraps});
+            const auto last=(std::max)({base,size,write,wraps});
+            if (last-first<=124 && (first>>12)==(last>>12)) {
+                unsigned char span[128];
+                if (!read(first,span,last-first+4)) return false;
+                std::memcpy(&c.base,span+(base-first),4);
+                std::memcpy(&c.size,span+(size-first),4);
+                std::memcpy(&c.write,span+(write-first),4);
+                std::memcpy(&c.wraps,span+(wraps-first),4);
+                return c.valid();
+            }
+        }
         if (base && (!read(base,&c.base,4) || !read(size,&c.size,4))) return false;
         // Read the cursor pair together when both variables share a small span.
         uint32_t lo=(std::min)(write,wraps), hi=(std::max)(write,wraps);
@@ -36,7 +50,8 @@ struct PrintFields {
 // KDBG uses 64-bit slots even for x86. The legacy base and end are
 // addresses, while the dynamic slots and both cursor slots are pointers.
 template<class Reader>
-const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=nullptr) {
+const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=nullptr,
+                          bool* versionFound=nullptr) {
     kd::VersionBlock version;
     std::vector<uint8_t> block;
     auto bytes=[&](uint64_t address,size_t n,std::vector<uint8_t>& out) {
@@ -44,7 +59,9 @@ const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=
         out.resize(n);
         return read(static_cast<uint32_t>(address),out.data(),static_cast<uint32_t>(n));
     };
-    if (!kd::discoverX86VersionBlock(bytes,version,block)) return "KPCR/KD version";
+    const bool found=kd::discoverX86VersionBlock(bytes,version,block);
+    if (versionFound) *versionFound=found;
+    if (!found) return "KPCR/KD version";
     uint32_t kdbg=0;
     if (!read(version.debuggerDataList,&kdbg,4) || kdbg<0x80000000u ||
         (kdbg&3) || !bytes(kdbg,32,block)) return "KDBG list/header";
@@ -130,11 +147,46 @@ bool samplePrint(const PrintFields& fields,Reader read,PrintCursor& cursor,
         const uint32_t turns=after.wraps-now.wraps;
         if (turns>1) return false;
         uint64_t end=uint64_t(turns)*now.size+after.write;
-        if (end<now.write || end-now.write>now.size-data.size()) return false;
+        if (end<now.write || end-now.write>=now.size) return false;
+        // A busy writer can advance during every full-ring copy. Keep the
+        // suffix that still belongs to this snapshot instead of starving.
+        const auto safe=static_cast<size_t>(now.size-(end-now.write));
+        if (data.size()>safe) {
+            data.erase(0,data.size()-safe);
+            lost=true;
+        }
     }
     cursor=next;
     return true;
 }
+
+// A reboot temporarily removes the boot KPCR. Retire the old cursor even
+// when the new kernel reuses exactly the same buffer and write address.
+struct PrintPoller {
+    PrintFields fields;
+    unsigned delay=5;
+    bool kernelMissing=false;
+    enum class Result { Retry, Idle, Publish };
+    template<class Reader>
+    Result poll(Reader read,PrintCursor& cursor,std::string& data,bool& lost) {
+        bool versionFound=true;
+        PrintCursor initial;
+        const bool discoveryFailed=!fields.write &&
+            discoverPrint(read,initial,&fields,&versionFound);
+        PrintCursor next=kernelMissing?PrintCursor{}:cursor;
+        if (discoveryFailed || !samplePrint(fields,read,next,data,lost)) {
+            if (!versionFound) kernelMissing=true;
+            fields={};
+            delay=(std::min)(delay*2,250u);
+            return Result::Retry;
+        }
+        cursor=next;
+        const bool publish=kernelMissing || !data.empty() || lost;
+        kernelMissing=false;
+        delay=data.empty()?(std::min)(delay+5,30u):2u;
+        return publish?Result::Publish:Result::Idle;
+    }
+};
 
 // Guest data is plain text, never a debugger command or a format string.
 inline void cleanPrint(std::string& text) {

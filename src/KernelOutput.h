@@ -15,7 +15,7 @@ class KernelOutput {
     PrintChannel channel;
     unsigned port=1234;
     bool streaming=false;
-    void drain(IDebugControl* ctl) {
+    void drain(IDebugControl* ctl,IDebugClient* client=nullptr) {
         if (!streaming) return;
         try {
             std::string data;
@@ -26,7 +26,7 @@ class KernelOutput {
                 return;
             }
             if (lost) warning(ctl,"Earlier KdPrint output overwritten.");
-            if (!data.empty()) print(ctl,data);
+            if (!data.empty()) print(ctl,data,client);
         } catch (...) { warning(ctl,"Unable to display live KdPrint output."); }
     }
     bool warned=false;
@@ -81,14 +81,21 @@ class KernelOutput {
             return "wrap count";
         return c.valid()?nullptr:"invalid cursor";
     }
-    static void print(IDebugControl* ctl,std::string& data) {
+    static void print(IDebugControl* ctl,std::string& data,IDebugClient* client=nullptr) {
         cleanPrint(data);
-        for (size_t pos=0;pos<data.size();pos+=512) {
+        for (size_t pos=0;pos<data.size();) {
             char chunk[513];
-            const size_t n=(std::min)(data.size()-pos,sizeof(chunk)-1);
+            size_t n=(std::min)(data.size()-pos,sizeof(chunk)-1);
+            // Forward complete lines immediately and preserve partial lines
+            // verbatim, including prints without a terminating newline.
+            const auto start=data.data()+pos;
+            const auto lf=static_cast<const char*>(std::memchr(start,'\n',n));
+            if (lf) n=static_cast<size_t>(lf-start)+1;
             std::memcpy(chunk,data.data()+pos,n);
             chunk[n]=0;
+            pos+=n;
             ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"%s",chunk);
+            if (client && (lf || pos==data.size())) client->FlushCallbacks();
         }
     }
     void warning(IDebugControl* ctl,const char* message) {
@@ -177,8 +184,9 @@ public:
         if (streaming) channel.start(cursor);
         else warning(ctl,"Live KdPrint channel unavailable. Collecting at stops.");
     }
-    void pump(IDebugControl* ctl) {
-        if (!live()) { drain(ctl); return; }
+    bool polling() const { return streaming; }
+    void pump(IDebugControl* ctl,IDebugClient* client=nullptr) {
+        if (!live()) { drain(ctl,client); return; }
         if (GetTickCount64()<retryAt) return;
         if (serial==INVALID_HANDLE_VALUE) {
             serial=CreateFileW(source,GENERIC_READ,0,nullptr,OPEN_EXISTING,

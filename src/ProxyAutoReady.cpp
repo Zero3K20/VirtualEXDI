@@ -149,7 +149,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     else events->state.cancel();
     if (output.active()) logResult("Kernel output monitor enabled");
     while (!events->ended && (startup || output.active())) {
-        hr=client->DispatchCallbacks(100);
+        hr=client->DispatchCallbacks(output.polling() && !wasStopped ? 5 : 100);
         if (FAILED(hr) || events->ended) break;
         const auto elapsed=GetTickCount64()-start;
         ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
@@ -170,7 +170,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             }
             connected=true;
         }
-        output.pump(control);
+        output.pump(control,client);
         const bool stopped=status==DEBUG_STATUS_BREAK;
         const bool inspect=stopped && (events->pendingBreak || !wasStopped);
         const bool target=inspect && matchingTarget(client,control);

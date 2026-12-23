@@ -234,6 +234,44 @@ int main() {
             exdi::PrintCursor stopped;
             CHECK(!exdi::discoverPrint(load,stopped));
             CHECK(exdi::collectPrint(c,stopped,load,delta,dropped) && delta=="efgh");
+            // Reboot with the same buffer and cursor. Memory reads fail
+            // for longer than the old three-attempt cutoff.
+            exdi::PrintPoller poller;
+            using Poll=exdi::PrintPoller::Result;
+            store32(0x80510004,0);
+            store32(0x80510000,0x80520004);
+            store32(0x80520000,0x74736574);
+            exdi::PrintCursor live;
+            CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="test");
+            unsigned reads=0;
+            auto countReads=[&](uint32_t addr,void* dst,uint32_t n){
+                ++reads;
+                return load(addr,dst,n);
+            };
+            CHECK(poller.poll(countReads,live,delta,dropped)==Poll::Idle && reads==1);
+            auto down=[](uint32_t,void*,uint32_t){return false;};
+            for(unsigned attempt=0;attempt<10;++attempt)
+                CHECK(poller.poll(down,live,delta,dropped)==Poll::Retry);
+            CHECK(poller.kernelMissing && poller.delay==250);
+            store32(0x80520000,0x746f6f62);
+            CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="boot");
+            CHECK(!poller.kernelMissing && poller.delay==2);
+            CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle && delta.empty());
+            // Writer advances two bytes during a full ring snapshot.
+            store32(0x8051000c,8);
+            store32(0x80510000,0x80520000);
+            store32(0x80510004,1);
+            store32(0x80520004,0x64636261);
+            auto advance=[&](uint32_t addr,void* dst,uint32_t n){
+                if(addr==0x80520000)store32(0x80510000,0x80520002);
+                return load(addr,dst,n);
+            };
+            live={};
+            CHECK(poller.poll(advance,live,delta,dropped)==Poll::Publish);
+            CHECK(dropped && delta=="otabcd");
+            store32(0x8051000c,4096);
+            store32(0x80510004,3);
+            store32(0x80510000,0x80520028);
             store32(block+20,512);
             CHECK(exdi::discoverPrint(load,c)!=nullptr);
             store32(0x80510000,0x80501234);

@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.18 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.19 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -89,9 +89,11 @@ Start classic WinDbg with the ExdiVBox `-kx` command below. The proxy sends text
 
 **Buffer mode.** Rebuild and register both DLLs together. No VirtualBox serial port, named pipe or launcher change is required. Start the VM and attach. While the guest runs, trigger a known kernel print and verify that it appears before pressing Ctrl+Break. Resume and check that previous messages are not repeated.
 
-After 150 ms of idle time the run worker uses the existing VirtualBox GDB connection to read the x86 KDBG print fields and new buffer bytes. It sends no polling interrupts or extra continue commands. The proxy receives batches through a session-local, memory-backed mapping keyed by the configured GDB port. With multiple VMs use distinct ports. Polling adds GDB traffic and latency depends on the stub and message volume.
+The run worker uses the existing VirtualBox GDB connection to read the x86 KDBG print fields and new buffer bytes. It requests a 2 ms delay after activity and backs off to 30 ms when quiet. The proxy checks for output every 5 ms while running and flushes lines and trailing fragments to WinDbg. These delays exclude VirtualBox memory reads, Windows scheduling and debugger rendering. Multiple prints can arrive together. No extra interrupts or continue commands are sent. The session-local shared memory uses the configured port, so use distinct ports for multiple VMs.
 
-At stops the proxy also tries debugger data and matching nt symbols. If the live KDBG lookup fails or the stub returns read errors repeatedly, the proxy warns and continues collecting at stops. It retries live capture on the next run. A stub that ignores memory requests entirely can time out the debug connection. Use `--debug-output off` to disable polling. Each batch is limited to the newest 64 KiB. A busy guest can overwrite messages between polls. Filtered messages and output that the guest never writes to KdPrint cannot be recovered.
+**Guest restart.** Leave WinDbg running and restart ReactOS from inside the VM. While kernel memory is unavailable the worker retries discovery with delays capped at 250 ms. When the boot KPCR disappears and returns, the worker resets its cursor, even if the new kernel uses the same addresses. Verify new boot messages appear before Ctrl+Break. The EXDI log can show `KdPrint waiting for guest kernel initialization` and `KdPrint guest kernel rediscovered`. This recovers print capture while the GDB connection stays open. Reattach if the VM process exits or the transport disconnects.
+
+At stops the proxy also tries debugger data and matching nt symbols. A stub that ignores memory requests entirely can time out the debug connection. Use `--debug-output off` to disable polling. Each batch is limited to the newest 64 KiB. A busy guest can overwrite messages between polls. Filtered messages and output that the guest never writes to KdPrint cannot be recovered.
 
 **Optional serial mode.** With the VM powered off, configure an unused VirtualBox serial port as Host Pipe. Have VirtualBox create the pipe at `\\.\pipe\ReactOSDebug` (leave Connect to existing pipe unchecked). Configure the guest to emit plain-text kernel debug output on that same port. For a ReactOS build with the text serial logger, use the corresponding COM port, for example COM1. Keep the GDB/EXDI connection on its usual TCP port. The proxy connects read-only, retries when disconnected and does not send serial commands. This mode replaces buffer output and does not decode binary KD packets. Do not share the pipe with a serial debugger or another reader.
 
@@ -99,7 +101,7 @@ In either mode, check the EXDI log for `Kernel output monitor enabled`. A comman
 
 ### Automatic resume in classic WinDbg
 
-Version 0.3.18 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
+Version 0.3.19 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
 
 ```bat
 windbg.exe -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
