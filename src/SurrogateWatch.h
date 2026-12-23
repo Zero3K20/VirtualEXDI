@@ -1,5 +1,6 @@
 #pragma once
 #include "SurrogateLifetime.h"
+#include "PrintChannel.h"
 #include <rpc.h>
 #include <rpcasync.h>
 #include <shellapi.h>
@@ -35,13 +36,52 @@ struct DebuggerWait {
     std::shared_ptr<SurrogateLifetime::Client> client;
     HANDLE debugger;
     HMODULE module;
+    PrintChannel channel;
 };
+
+HANDLE openDebugger(DWORD pid) {
+    HANDLE process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if (!process) {
+        trace(L"Cannot watch EXDI caller",HRESULT_FROM_WIN32(GetLastError()));
+        return nullptr;
+    }
+    wchar_t path[MAX_PATH];
+    DWORD length=_countof(path);
+    if (!QueryFullProcessImageNameW(process,0,path,&length) || !imageNamed(path,L"windbg.exe")) {
+        CloseHandle(process);
+        return nullptr;
+    }
+    return process;
+}
 
 DWORD WINAPI waitForDebugger(void* context) {
     auto wait=static_cast<DebuggerWait*>(context);
     HMODULE self=wait->module;
-    const DWORD result=WaitForSingleObject(wait->debugger,INFINITE);
-    CloseHandle(wait->debugger);
+    if (!wait->debugger) {
+        for (unsigned i=0;i<1200;++i) {
+            const DWORD pid=wait->channel.debuggerPid();
+            if (pid) {
+                wait->debugger=openDebugger(pid);
+                break;
+            }
+            {
+                LifetimeGuard guard;
+                if (!wait->client->active) break;
+            }
+            Sleep(50);
+        }
+        wait->channel.releaseView();
+        if (!wait->debugger) trace(L"No verified WinDbg process from EXDI proxy");
+    }
+    DWORD result=WAIT_FAILED;
+    if (wait->debugger) {
+        wchar_t line[96];
+        _snwprintf_s(line,_countof(line),_TRUNCATE,L"Watching connected WinDbg PID %lu for exit",
+                     GetProcessId(wait->debugger));
+        trace(line);
+        result=WaitForSingleObject(wait->debugger,INFINITE);
+        CloseHandle(wait->debugger);
+    }
     if (result==WAIT_OBJECT_0) {
         // Let COM finish its normal disconnect first. Never scan for or
         // terminate other processes. The only fallback target is this host.
@@ -50,6 +90,12 @@ DWORD WINAPI waitForDebugger(void* context) {
         {
             LifetimeGuard guard;
             lifetime.leave(*wait->client);
+            close=lifetime.beginShutdown();
+        }
+        // COM can release the final factory lock just after the grace period.
+        for (unsigned i=0;!close && i<20;++i) {
+            Sleep(250);
+            LifetimeGuard guard;
             close=lifetime.beginShutdown();
         }
         if (close) {
@@ -86,7 +132,7 @@ public:
 
     // Called from a successful EXDI request on the RPC dispatch thread.
     // Resolve the caller once and hold its process handle across PID reuse.
-    void observe() noexcept {
+    void observe(const PrintChannel* channel=nullptr) noexcept {
         if (watching) return;
         if (!dedicatedSurrogate()) {
             trace(L"Exit watcher skipped outside the dedicated ExdiVBox surrogate");
@@ -96,42 +142,36 @@ public:
         attrs.Version=2;
         attrs.Flags=RPC_QUERY_CLIENT_PID;
         const RPC_STATUS status=RpcServerInqCallAttributesW(nullptr,&attrs);
-        if (status!=RPC_S_OK || !attrs.ClientPID) {
-            trace(L"WinDbg caller PID unavailable",HRESULT_FROM_WIN32(status?status:ERROR_NOT_FOUND));
-            return;
-        }
-        const DWORD pid=HandleToULong(attrs.ClientPID);
-        HANDLE process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
-        if (!process) {
-            trace(L"Cannot watch EXDI caller",HRESULT_FROM_WIN32(GetLastError()));
-            return;
-        }
-        wchar_t path[MAX_PATH];
-        DWORD length=_countof(path);
-        if (!QueryFullProcessImageNameW(process,0,path,&length) || !imageNamed(path,L"windbg.exe")) {
-            CloseHandle(process);
-            return;
-        }
+        const DWORD pid=status==RPC_S_OK?HandleToULong(attrs.ClientPID):0;
+        if (!pid && !channel) return; // retry at successful VDKG
+        HANDLE process=pid?openDebugger(pid):nullptr;
+        if (!process && (!channel || pid)) return;
         HMODULE self=nullptr;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(&lifetimeLock),&self)) {
-            CloseHandle(process);
+            if (process) CloseHandle(process);
             return;
         }
-        auto wait=new(std::nothrow) DebuggerWait{client,process,self};
+        auto wait=new(std::nothrow) DebuggerWait{client,process,self,{}};
+        if (wait && !process) {
+            if (!channel->shareWith(wait->channel)) {
+                trace(L"WinDbg exit watcher cannot access session channel");
+                delete wait;
+                FreeLibrary(self);
+                return;
+            }
+            trace(L"RPC caller unavailable, awaiting WinDbg PID from EXDI proxy");
+        }
         HANDLE thread=wait?CreateThread(nullptr,0,waitForDebugger,wait,0,nullptr):nullptr;
         if (!thread) {
             delete wait;
             FreeLibrary(self);
-            CloseHandle(process);
+            if (process) CloseHandle(process);
             trace(L"Could not start WinDbg exit watcher");
             return;
         }
         watching=true;
         CloseHandle(thread);
-        wchar_t line[96];
-        _snwprintf_s(line,_countof(line),_TRUNCATE,L"Watching connected WinDbg PID %lu for exit",pid);
-        trace(line);
     }
 };
 } // namespace

@@ -8,6 +8,12 @@
 #include <deque>
 #include <stdexcept>
 #include <sstream>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "../src/PrintChannel.h"
+#endif
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 
@@ -37,6 +43,22 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+#ifdef _WIN32
+        {
+            // Use a key outside the TCP port range to avoid live sessions.
+            const unsigned key=0x80000000u | GetCurrentProcessId();
+            exdi::PrintChannel server,proxy,watcher;
+            CHECK(server.connect(key,true) && proxy.connect(key,false));
+            CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
+            server.publishKernel(0x80800000);
+            CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
+            CHECK(proxy.publishDebugger(GetCurrentProcessId()));
+            CHECK(!proxy.publishDebugger(GetCurrentProcessId()+1));
+            CHECK(watcher.debuggerPid()==GetCurrentProcessId());
+            watcher.releaseView();
+            CHECK(server.debuggerPid()==GetCurrentProcessId());
+        }
+#endif
         {
             CHECK(exdi::imageNamed(L"C:\\Windows\\System32\\DllHost.exe",L"dllhost.exe"));
             CHECK(exdi::imageNamed(L"WinDbg.EXE",L"windbg.exe"));

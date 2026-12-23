@@ -13,6 +13,7 @@ class PrintChannel {
         volatile LONG state; // 0 unconnected, 1 ready, 2 data, 3 unavailable
         volatile LONG retired; // independent of print configuration and acknowledgements
         volatile LONG resumePath; // diagnostic only, never controls execution
+        volatile LONG debuggerPid; // WinDbg claims this connection once
         volatile LONG kernel; // published only after successful VDKG
         PrintCursor cursor;
         uint32_t length, lost;
@@ -26,13 +27,17 @@ public:
     PrintChannel(const PrintChannel&)=delete;
     PrintChannel& operator=(const PrintChannel&)=delete;
     ~PrintChannel() {
-        if (box) UnmapViewOfFile(box);
+        releaseView();
         if (handle) CloseHandle(handle);
+    }
+    void releaseView() {
+        if (box) UnmapViewOfFile(box);
+        box=nullptr;
     }
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v4.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v5.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -50,6 +55,21 @@ public:
         if (!box) return;
         box->cursor=cursor;
         InterlockedExchange(&box->state,1);
+    }
+    bool publishDebugger(DWORD pid) {
+        if (!box || !pid || !kernelBase()) return false;
+        const auto prior=InterlockedCompareExchange(&box->debuggerPid,static_cast<LONG>(pid),0);
+        return !prior || static_cast<DWORD>(prior)==pid;
+    }
+    DWORD debuggerPid() const {
+        return box?static_cast<DWORD>(InterlockedCompareExchange(&box->debuggerPid,0,0)):0;
+    }
+    // A separate view keeps the original session alive during the handshake.
+    // Never reopen by port after a disconnect or follow a replacement VM.
+    bool shareWith(PrintChannel& other) const {
+        if (!box || !handle || other.box) return false;
+        other.box=static_cast<Box*>(MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(Box)));
+        return other.box!=nullptr;
     }
     void recordPath(ResumePath path) {
         if (box) InterlockedExchange(&box->resumePath,static_cast<LONG>(path));
