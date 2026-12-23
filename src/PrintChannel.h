@@ -43,11 +43,12 @@ public:
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
                 CloseHandle(handle);
                 handle=nullptr;
+                SetLastError(ERROR_ALREADY_EXISTS);
             }
         } else handle=OpenFileMappingW(FILE_MAP_WRITE,FALSE,name);
         if (!handle) return false;
         box=static_cast<Box*>(MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(Box)));
-        if (!box) { CloseHandle(handle); handle=nullptr; }
+        if (!box) { DWORD error=GetLastError(); CloseHandle(handle); handle=nullptr; SetLastError(error); }
         return box!=nullptr;
     }
     // Called only at a debugger stop, with the run worker quiescent.

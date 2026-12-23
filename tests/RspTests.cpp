@@ -721,6 +721,32 @@ int main() {
             }
             return rsp::frame(payload);
         };
+        {
+            std::string guest="Guest CPUM (VCPU 0) state:\neip=80364f91 esp=0000e5d0\n"
+                "cs={0008 base=0000000000000000 limit=ffffffff flags=0000c09b} dr0=00000000 dr1=00000000\n";
+            for(std::string name:{"ds","es","fs","gs","ss"})
+                guest+=name+"={0010 base=00000000 limit=ffffffff flags=0000c093}\n";
+            guest+="gdtr=0000000080a96000:03ff idtr=0000000080a96400:07ff\n"
+                   "ldtr={0000 base=00000000 limit=00000000 flags=00000000}\n"
+                   "tr  ={0028 base=80a93000 limit=000020ab flags=0000008b}\n"
+                   "SysEnter={cs=0008 eip=00000000 esp=00000000}\n";
+            Fake packets;
+            packets.input="+";
+            for(size_t pos=0;pos<guest.size();pos+=4)
+                packets.input+=consolePacket(guest.substr(pos,4));
+            packets.input+=rsp::frame("OK")+"+"+rsp::frame("12");
+            rsp::Client cpu(packets);
+            std::string response;
+            CHECK(cpu.monitorCommand("info cpumguest verbose",response));
+            rsp::MonitorRegisters recovered;
+            CHECK(rsp::parseGuestContext(response,0x80364f91,recovered));
+            CHECK(recovered.at("cs_attr")=="0000c09b" && recovered.at("tr")=="0028");
+            CHECK(recovered.at("gdtr_lim")=="03ff" && recovered.at("idtr_base")=="0000000080a96400");
+            CHECK(!rsp::parseGuestContext(response,0x4f91,recovered));
+            CHECK(!rsp::parseGuestContext(response.substr(0,response.find("tr  =")),0x80364f91,recovered));
+            CHECK(!rsp::parseGuestContext("error: VERR_FILE_NOT_FOUND",0x80364f91,recovered));
+            CHECK(cpu.request("m1000,1",response) && response=="12");
+        }
         Fake monitor;
         monitor.input = "+" + consolePacket(monitorText.substr(0, 24)) +
             consolePacket(monitorText.substr(24)) + rsp::frame("OK");

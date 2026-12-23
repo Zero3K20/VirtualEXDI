@@ -275,10 +275,11 @@ inline HRESULT getRegisters(IDispatch* debugger, ULONG cpuId,
         ? S_OK : (FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
 }
 
-inline bool ownsConnection(IDispatch* machine, DWORD pid) {
+inline bool ownsConnection(IDispatch* machine, DWORD pid, DWORD* observed=nullptr) {
     VARIANT value{};
     HRESULT hr = invoke(machine, L"sessionPID", DISPATCH_PROPERTYGET, &value);
     if (SUCCEEDED(hr)) hr = VariantChangeType(&value, &value, 0, VT_UI4);
+    if (observed) *observed=SUCCEEDED(hr)?value.ulVal:0;
     const bool match = SUCCEEDED(hr) && pid && value.ulVal == pid;
     VariantClear(&value);
     return match;
@@ -355,7 +356,8 @@ inline HRESULT lockShared(IDispatch* machine, IDispatch* session, ConfigError* e
 }
 
 template<class Operation>
-inline HRESULT withDebugger(const std::wstring& machineName, DWORD pid, Operation operation) {
+inline HRESULT withDebugger(const std::wstring& machineName, DWORD pid, Operation operation,
+                            DWORD* mismatch=nullptr) {
     if (!pid) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     ComApartment apartment;
     HRESULT hr = apartment.initialize();
@@ -366,7 +368,11 @@ inline HRESULT withDebugger(const std::wstring& machineName, DWORD pid, Operatio
     if (FAILED(hr)) return hr;
     hr = machineName.empty() ? machineByPid(virtualBox.get(), pid, machine)
                              : findMachine(virtualBox.get(), machineName, machine);
-    if (SUCCEEDED(hr) && !ownsConnection(machine.get(), pid)) return E_ACCESSDENIED;
+    DWORD observed=0;
+    if (SUCCEEDED(hr) && !ownsConnection(machine.get(), pid, &observed)) {
+        if (mismatch) *mismatch=observed;
+        return E_ACCESSDENIED;
+    }
     if (FAILED(hr)) return hr;
     hr = getDispatchProperty(client.get(), L"session", session);
     if (FAILED(hr)) return hr;

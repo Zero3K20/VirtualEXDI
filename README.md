@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.24 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.25 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -43,7 +43,7 @@ For an AMD64 WinDbg process, build `x64`. The solution also retains Win32 config
 
 For an existing x86 VM already exposing GDB on port 1234, rebuild and register the DLL. No environment variables or VM name are needed. For a different port or log path, run elevated `configure.cmd x86 1234 "%CD%\exdivbox.log"` with the desired values. Omitting the fourth argument clears the registry VM selection and leaves the VM settings alone. An explicit environment override still takes precedence.
 
-ExdiVBox matches the server side of the active loopback TCP connection to the VirtualBox session PID. Automatic selection requires exactly one matching VM. A named VM must also match the connection. Run the debugger under the same Windows user as VirtualBox. A TCP forwarding process prevents direct PID matching.
+ExdiVBox matches the server side of the active loopback TCP connection to the VirtualBox session PID. Automatic selection requires exactly one matching VM. A named VM must match the connection for register writes. On a session PID mismatch, extended reads can retry using the unique owner of the active GDB connection. Run the debugger under the same Windows user as VirtualBox. A TCP forwarding process prevents direct PID matching.
 
 For a new VM, build the solution, then configure the VM through the VirtualBox Main COM API (replace the VM name):
 
@@ -81,7 +81,7 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 After a successful local EXDI connection, the ExdiVBox surrogate watches the calling `windbg.exe` process. No launcher or registry change is needed. The watcher checks the host executable and ExdiVBox AppID and holds a handle to the original debugger process. Detaching while leaving WinDbg open does not trigger the watcher.
 
-Rebuild **both DLLs** for 0.3.24. If RPC cannot identify the client (for example 0x800706BD), the proxy in classic WinDbg publishes its PID through the same session mapping used for attach decisions. This requires the direct ExdiVBox `-kx` invocation and successful VDKG discovery. The server waits up to 60 seconds for the PID and checks the process image before monitoring it. This works independently of auto-resume and print output.
+Rebuild **both DLLs** for 0.3.25. If RPC cannot identify the client (for example 0x800706BD), the proxy in classic WinDbg publishes its PID through the same session mapping used for attach decisions. This requires the direct ExdiVBox `-kx` invocation and successful VDKG discovery. The server waits up to 60 seconds for the PID and checks the process image before monitoring it. This works independently of auto-resume and print output.
 
 After WinDbg exits, COM has 1.5 seconds to close the host normally. If the dedicated host is still running and no other ExdiVBox object or server lock needs it, the host terminates itself. This last step bypasses normal DLL cleanup. If busy, the watcher retries for up to five more seconds. If the caller or surrogate cannot be verified, normal COM lifetime rules apply. Keep the registered AppID exclusive to ExdiVBox.
 
@@ -111,7 +111,7 @@ In either mode, check the EXDI log for `Kernel output monitor enabled`. A comman
 
 ### Automatic resume in classic WinDbg
 
-Version 0.3.24 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
+Version 0.3.25 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
 
 ```bat
 windbg.exe -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
@@ -121,7 +121,7 @@ Automatic resume is enabled by default for this command line. Close WinDbg befor
 
 The proxy starts one worker after its generated class factory succeeds in windbg.exe. It requires the ExdiVBox CLSID in the direct -kx argument. Attaching through the GUI after launching WinDbg, other debuggers, the surrogate and the probe utilities retain manual control. No DbgEng import library is required. Rebuild and register both DLLs together.
 
-**Experimental event handling in 0.3.24.** VirtualBox still halts on GDB attach. The server reports that halt so WinDbg can request VDKG and read the kernel. After VDKG succeeds, the proxy can return DEBUG_STATUS_GO from the first matching kernel image event while WinDbg processes it. This lets the engine issue Run before displaying a prompt. The proxy arms KdPrint collection before returning, including when no stopped inspection occurs. The event must match the validated x86 kernel base and an unused plain attach trap.
+**Experimental event handling in 0.3.25.** VirtualBox still halts on GDB attach. The server reports that halt so WinDbg can request VDKG and read the kernel. After VDKG succeeds, the proxy can return DEBUG_STATUS_GO from the first matching kernel image event while WinDbg processes it. This lets the engine issue Run before displaying a prompt. The proxy arms KdPrint collection before returning, including when no stopped inspection occurs. The event must match the validated x86 kernel base and an unused plain attach trap.
 
 If the image event is missed but WinDbg reports a completed break, the proxy checks the server’s validated kernel base and unused attach stop. It requests GO immediately after dispatch, without the two nt memory probes or a stopped KdPrint read. If the callback is missing, the polling fallback checks nt readability for up to 60 seconds. Once the image callback requests continuation, the fallback is disabled so a debugger stop cannot trigger a second continue. Later Ctrl+Break stops stay under manual control. Start a fresh WinDbg process for a new automatic attach.
 
@@ -192,6 +192,10 @@ For an RSP trace from the COM surrogate, enable it in both registry views before
 reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:64
 reg add "HKLM\SOFTWARE\ExdiVBox" /v EXDIVBOX_RSP_TRACE /t REG_SZ /d 1 /f /reg:32
 ```
+
+If WinDbg displays `16.kd>` with a truncated instruction address, compare the logged EIP with the disassembly address. Check for a VM session PID mismatch. For an existing GDB-enabled VM on port 1234, running `configure.cmd x86 1234` elevated clears a stale VM selection and restores the default log and trace settings. Restart the debugger and surrogate after changing configuration.
+
+On x86, if COM fails and the monitor lacks CS attributes, the server requests `info cpumguest verbose`. It checks the guest instruction pointer against the halted RSP snapshot before using the segment descriptors. This read-only fallback cannot authorize a register write. The log lists pending register changes before attempting COM updates.
 
 The extended context first tries the GDB monitor `info registers`; if that command is unsupported or omits registers, the backend attaches to the already-running VM through the VirtualBox Client COM API, obtains `IConsole::debugger`, and calls `IMachineDebugger::getRegisters` for CPU 0. Optional `EXDIVBOX_VM` is the exact VM name or UUID supplied as the fourth argument to `configure.cmd`; it is stored in the ExdiVBox registry settings so the COM surrogate can use it. Register values are cached until resume. If the COM call fails or particular values are not supplied by the monitor/API, EXDI still returns the basic context and marks unsupported optional groups unavailable.
 

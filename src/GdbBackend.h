@@ -107,12 +107,22 @@ class GdbBackend {
             traceAscii("RSP: "+event);
     }
     template<class Operation>
-    HRESULT withVmDebugger(Operation operation){
+    HRESULT withVmDebugger(Operation operation,bool readOnly=false){
         const auto vm=env(L"EXDIVBOX_VM");
         const DWORD pid=stream.peerPid();
         traceAscii(std::string("VirtualBox COM ")+(vm.empty()?"auto-detect":"configured VM")+
                    " GDB peer PID="+std::to_string(pid));
-        return vboxapi::withDebugger(vm,pid,operation);
+        DWORD mismatch=pid; // changed only on a failed session ownership check
+        const HRESULT hr=vboxapi::withDebugger(vm,pid,operation,&mismatch);
+        if(hr==E_ACCESSDENIED && !vm.empty() && mismatch!=pid){
+            traceAscii("VM session PID="+std::to_string(mismatch)+
+                " does not own GDB connection. Check EXDIVBOX_VM or use automatic detection.",hr);
+            if(readOnly && pid && stream.peerPid()==pid){
+                trace(L"Retrying register read by verified GDB peer PID");
+                return vboxapi::withDebugger(L"",pid,operation);
+            }
+        }
+        return hr;
     }
     HRESULT loadMonitorRegistersLocked(){
         if(monitorRegistersAttempted)
@@ -133,8 +143,9 @@ class GdbBackend {
         }
         std::map<std::string,std::string> debuggerRegisters;
         const HRESULT debuggerHr=withVmDebugger([&](IDispatch* debugger){
+            debuggerRegisters.clear();
             return vboxapi::getRegisters(debugger,0,debuggerRegisters);
-        });
+        },true);
         if(SUCCEEDED(debuggerHr)){
             cachedMonitorRegisters.insert(debuggerRegisters.begin(),debuggerRegisters.end());
             trace(L"Extended registers loaded through VirtualBox IMachineDebugger COM API");
@@ -144,6 +155,16 @@ class GdbBackend {
                 L"VirtualBox IMachineDebugger::getRegisters failed (0x%08lX)",
                 static_cast<unsigned long>(debuggerHr));
             trace(message,debuggerHr);
+            if(!x64 && !cachedMonitorRegisters.count("cs_attr") && client.ok()){
+                rsp::MonitorRegisters guest;
+                std::string dump;
+                const bool received=client.monitorCommand("info cpumguest verbose",dump);
+                traceRspLog();
+                if(received && rsp::parseGuestContext(dump,lastPc,guest)){
+                    cachedMonitorRegisters.swap(guest);
+                    trace(L"Recovered extended x86 context through cpumguest");
+                }else trace(L"No matching x86 cpumguest snapshot",E_FAIL);
+            }
         }
         return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
     }
@@ -203,9 +224,12 @@ public:
         traceRspLog();
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
-        if(!x64 && prints.connect(static_cast<unsigned>(p),true) && !exdi::plainAttachTrap(stop))
-            prints.retireAttach();
-        attached=true;trace(L"ExdiVBox 0.3.24: initial register snapshot ready for WinDbg");return S_OK;
+        if(!x64){
+            if(!prints.connect(static_cast<unsigned>(p),true))
+                trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
+            else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
+        }
+        attached=true;trace(L"ExdiVBox 0.3.25: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -288,6 +312,12 @@ public:
         traceAscii("SetContext unchanged="+std::to_string(*registersWritten)+
                    " changed or unknown="+std::to_string(pending.size()));
         if(pending.empty())return S_OK;
+        for(const auto& change:pending){
+            const auto previous=regs.find(change.name);
+            traceAscii(std::string("Pending context register ")+change.name+
+                       " old="+(previous==regs.end()?"unknown":"0x"+rsp::hex(previous->second))+
+                       " new=0x"+rsp::hex(change.value));
+        }
 
         // VirtualBox 6.1.97 can ACK P without replying. Avoid sending it, even
         // as a probe. An unsuccessful COM call leaves the RSP stream usable.
