@@ -74,6 +74,21 @@ int main() {
                 if(i==1) guarded.execution(false,false,true);
                 CHECK(!guarded.kernelEvent(i==2?60000:100,i==3?Stop::Retired:Stop::Initial,nt,nt));
             }
+            // exdivbox(8).log: plain trap, VDKG 80400000 and no image
+            // decision. Skip both nt byte probes on a completed wait.
+            exdi::ProxyStartup wait;
+            wait.execution(true,false,true);
+            wait.execution(false,true,true);
+            CHECK(!wait.completedWait(1,Stop::Initial,nt,true));
+            wait.execution(false,false,true);
+            CHECK(!wait.completedWait(2,Stop::Initial,0,true));
+            CHECK(!wait.completedWait(2,Stop::Unknown,nt,true));
+            CHECK(!wait.completedWait(2,Stop::Retired,nt,true));
+            CHECK(!wait.completedWait(2,Stop::Initial,nt,false));
+            CHECK(!wait.completedWait(60000,Stop::Initial,nt,true));
+            CHECK(wait.completedWait(2,Stop::Initial,nt,true));
+            wait.cancel();
+            CHECK(!wait.completedWait(3,Stop::Initial,nt,true));
             exdi::ProxyStartup startup;
             startup.execution(true,false,true); // inside WaitForEvent
             startup.execution(false,true,true); // a timeout is not a stop

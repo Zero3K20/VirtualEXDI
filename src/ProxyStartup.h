@@ -44,6 +44,7 @@ inline bool plainAttachTrap(const std::string& stop) {
 
 // The server permanently retires the attach stop on Run or DoSingleStep.
 // Without that evidence require a completed BREAK callback.
+enum class ResumePath { None, Image, CompletedWait, Poll };
 enum class AttachStop { Unknown, Initial, Retired };
 class ProxyStartup {
     bool notified=false, done=false, settling=false, sawRunning=false;
@@ -69,6 +70,12 @@ public:
             if (notified || settling) cancel();
             settling=false;
         }
+    }
+    // VDKG proves the server has already read the kernel. Only a completed
+    // wait can skip the polling probes, never a transitional BREAK status.
+    bool completedWait(uint64_t elapsed,AttachStop server,uint32_t kernel,bool stopped) const {
+        return !done && notified && stopped && elapsed<timeoutMs &&
+               server==AttachStop::Initial && kernel>=0x80000000u;
     }
     bool poll(uint64_t elapsed,AttachStop server,bool stopped,bool accessible) {
         if (elapsed>=timeoutMs || server==AttachStop::Retired) cancel();

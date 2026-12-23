@@ -79,6 +79,7 @@ class StartupEvents final : public DebugBaseEventCallbacks {
         // Give the decision to DbgEng while it still owns the event. It can
         // finish initialization and call Run without a second command.
         output.prepareRunning();
+        output.recordPath(exdi::ResumePath::Image);
         early=true;
         signalReady();
         logResult("Initial EXDI kernel image event returned DEBUG_STATUS_GO");
@@ -237,14 +238,19 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
                 awaitingRun=false;
                 if (stopped && !events->pendingBreak) continue;
             } else if (events->pendingBreak || elapsed>=exdi::ProxyStartup::timeoutMs) {
+                output.recordPath(exdi::ResumePath::None);
                 logResult("Kernel image event did not start execution, preserving debugger stop");
                 awaitingRun=false;
             } else continue;
         }
+        bool completed=false;
         if (startup) {
             const auto server=output.attachStop();
-            const bool accessible=stopped && matchingTarget(client,control,true);
-            const bool ready=events->state.poll(elapsed,server,stopped,accessible);
+            completed=events->state.completedWait(elapsed,server,output.kernelBase(),stopped);
+            // DispatchCallbacks has returned. Do not call SetExecutionStatus
+            // reentrantly from ChangeEngineState or wait for the disassembly.
+            const bool ready=completed || events->state.poll(elapsed,server,stopped,
+                stopped && matchingTarget(client,control,true));
             if (events->state.finished()) {
                 logResult("Initial stop already retired");
                 startup=false;
@@ -253,14 +259,18 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             }
         }
         const bool inspect=stopped && (events->pendingBreak || !wasStopped);
-        const bool target=inspect && matchingTarget(client,control);
-        if (target) output.stopped(client,control);
+        const bool target=completed || (inspect && matchingTarget(client,control));
+        if (target && !startup) output.stopped(client,control);
         events->pendingBreak=false;
         wasStopped=stopped && (target || wasStopped);
         if (!startup || !target || events->state.finished() || events->ended) continue;
         if (GetTickCount64()-start>=exdi::ProxyStartup::timeoutMs) continue;
-        if (!signalled) logResult("No eligible kernel image event, using stopped attach fallback");
+        // Arm KdPrint before Run. The live reader collects retained data,
+        // avoiding a separate stopped-state buffer walk on the startup path.
+        output.prepareRunning();
+        output.recordPath(completed?exdi::ResumePath::CompletedWait:exdi::ResumePath::Poll);
         const HRESULT result=requestResume(control,output,!signalled);
+        if (result!=S_OK) output.recordPath(exdi::ResumePath::None);
         signalled=true;
         // E_UNEXPECTED means the engine may still be initializing. Only
         // retry a rejected request while the server confirms no execution.
@@ -268,6 +278,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             wasStopped=false;
             continue;
         }
+        if (result!=S_OK) wasStopped=false;
         events->state.cancel();
         startup=false;
     }

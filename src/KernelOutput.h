@@ -171,6 +171,7 @@ public:
         channel.connect(port,false);
         return channel.attachStop();
     }
+    void recordPath(ResumePath path) { channel.recordPath(path); }
     uint32_t kernelBase() const { return channel.kernelBase(); }
     void prepareRunning() {
         // Start with an empty cursor so the run worker collects the retained
