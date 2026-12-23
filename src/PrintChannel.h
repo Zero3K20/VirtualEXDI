@@ -1,5 +1,6 @@
 #pragma once
 #include "KernelPrint.h"
+#include "ProxyStartup.h"
 #include <windows.h>
 #include <cwchar>
 #include <cstring>
@@ -10,6 +11,7 @@ namespace exdi {
 class PrintChannel {
     struct Box {
         volatile LONG state; // 0 unconnected, 1 ready, 2 data, 3 unavailable
+        volatile LONG retired; // independent of print configuration and acknowledgements
         PrintCursor cursor;
         uint32_t length, lost;
         char bytes[65536];
@@ -28,7 +30,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v1.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v2.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -46,6 +48,14 @@ public:
         if (!box) return;
         box->cursor=cursor;
         InterlockedExchange(&box->state,1);
+    }
+    void retireAttach() {
+        if (box) InterlockedExchange(&box->retired,1);
+    }
+    AttachStop attachStop() const {
+        if (!box) return AttachStop::Unknown;
+        return InterlockedCompareExchange(&box->retired,0,0)
+            ?AttachStop::Retired:AttachStop::Initial;
     }
     bool ready() const { return state()==1; }
     PrintCursor previous() const { return box->cursor; }

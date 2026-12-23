@@ -167,6 +167,10 @@ public:
     ~KernelOutput() { disconnect(); }
     KernelOutput(const KernelOutput&)=delete;
     KernelOutput& operator=(const KernelOutput&)=delete;
+    AttachStop attachStop() {
+        channel.connect(port,false);
+        return channel.attachStop();
+    }
     bool active() const { return source[0]!=0; }
     void stopped(IDebugClient* client,IDebugControl* ctl) {
         if (!active() || live()) return;

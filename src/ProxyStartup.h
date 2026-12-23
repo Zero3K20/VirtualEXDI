@@ -30,25 +30,37 @@ inline bool isExdiLaunch(int count, const wchar_t* const* args, bool allowComman
     return match;
 }
 
-// Only the first completed wait is eligible. A missed startup callback
-// must never turn a subsequent manual break into a continue.
+// The server permanently retires the attach stop on Run or DoSingleStep.
+// Without that evidence require a completed BREAK callback.
+enum class AttachStop { Unknown, Initial, Retired };
 class ProxyStartup {
-    enum class Phase { Waiting, Ready, Done };
-    Phase phase = Phase::Waiting;
+    bool notified=false, done=false, settling=false, sawRunning=false;
+    uint64_t since=0;
 public:
-    static constexpr unsigned timeoutMs = 60000;
-    void cancel() { phase = Phase::Done; }
-    bool ready() const { return phase == Phase::Ready; }
-    bool waiting() const { return phase == Phase::Waiting; }
+    static constexpr unsigned timeoutMs=60000;
+    void cancel() { done=true; }
+    bool finished() const { return done; }
     void execution(bool insideWait, bool timedOut, bool stopped) {
-        if (phase == Phase::Done || insideWait || timedOut) return;
-        phase = (waiting() && stopped) ? Phase::Ready : Phase::Done;
+        if (done || insideWait || timedOut) return;
+        if (stopped) notified=true; // duplicate BREAK describes the same stop
+        else {
+            sawRunning=true;
+            if (notified || settling) cancel();
+            settling=false;
+        }
     }
-    bool consume(uint64_t elapsed, bool matchingTarget, bool stillStopped) {
-        const bool resume = phase == Phase::Ready && elapsed < timeoutMs &&
-                            matchingTarget && stillStopped;
-        cancel();
-        return resume;
+    bool poll(uint64_t elapsed,AttachStop server,bool stopped,bool accessible) {
+        if (elapsed>=timeoutMs || server==AttachStop::Retired) cancel();
+        if (!stopped) sawRunning=true;
+        if (sawRunning && server==AttachStop::Unknown) cancel();
+        if (done) return false;
+        if (!stopped || !accessible || (!notified && server!=AttachStop::Initial)) {
+            settling=false;
+            return false;
+        }
+        // Dispatch pending callbacks before acting on the first usable stop.
+        if (!settling) { settling=true; since=elapsed; return false; }
+        return elapsed-since>=100;
     }
 };
 } // namespace exdi

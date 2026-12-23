@@ -50,23 +50,34 @@ int main() {
             CHECK(!exdi::isExdiLaunch(3,args));
             args[3]=L"exdi:clsid={00000000-0000-0000-0000-000000000000}";
             CHECK(!exdi::isExdiLaunch(4,args));
+            using Stop=exdi::AttachStop;
             exdi::ProxyStartup startup;
-            startup.execution(true,false,true); // callback still inside WaitForEvent
+            startup.execution(true,false,true); // inside WaitForEvent
             startup.execution(false,true,true); // a timeout is not a stop
-            CHECK(startup.waiting());
+            CHECK(!startup.poll(10,Stop::Unknown,true,true));
+            CHECK(!startup.poll(120,Stop::Unknown,true,true));
             startup.execution(false,false,true);
-            CHECK(startup.consume(100,true,true));
+            CHECK(!startup.poll(130,Stop::Initial,true,false)); // E_UNEXPECTED
+            CHECK(!startup.poll(230,Stop::Initial,true,true));
+            startup.execution(false,false,true); // duplicate BREAK
+            CHECK(startup.poll(330,Stop::Initial,true,true));
+            CHECK(startup.poll(430,Stop::Initial,true,true)); // rejected GO
+            startup.cancel(); // accepted GO
             startup.execution(false,false,true);
-            CHECK(!startup.consume(200,true,true)); // later Ctrl+Break
-            for(int scenario=0;scenario<7;++scenario){
+            CHECK(!startup.poll(550,Stop::Initial,true,true));
+            exdi::ProxyStartup missed;
+            CHECK(!missed.poll(20,Stop::Initial,true,true));
+            CHECK(missed.poll(120,Stop::Initial,true,true)); // callbacks missed
+            CHECK(!missed.poll(220,Stop::Retired,true,true)); // manual break
+            for(int scenario=0;scenario<6;++scenario) {
                 exdi::ProxyStartup guarded;
                 if(scenario==0)guarded.cancel(); // exception or disconnect
-                if(scenario==1)guarded.execution(false,false,false); // already ran
-                if(scenario!=2)guarded.execution(false,false,true);
-                if(scenario==6)guarded.execution(false,false,false); // resumed meanwhile
-                const unsigned age=scenario==3?exdi::ProxyStartup::timeoutMs:50;
-                CHECK(!guarded.consume(age,scenario!=4,scenario!=5));
-                CHECK(!guarded.consume(0,true,true));
+                if(scenario==1)guarded.execution(false,false,false);
+                guarded.execution(false,false,true);
+                CHECK(!guarded.poll(50,Stop::Unknown,true,true));
+                if(scenario==2)guarded.execution(false,false,false);
+                const unsigned age=scenario==3?exdi::ProxyStartup::timeoutMs:250;
+                CHECK(!guarded.poll(age,Stop::Unknown,scenario!=4,scenario!=5));
             }
         }
         {

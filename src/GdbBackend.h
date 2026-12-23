@@ -202,7 +202,7 @@ public:
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
         if(!x64)prints.connect(static_cast<unsigned>(p),true);
-        attached=true;trace(L"ExdiVBox 0.3.19: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.20: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -421,6 +421,7 @@ public:
         if(runError)return runResult;
         rsp::Registers fresh;
         std::string stop;
+        prints.retireAttach();
         const auto result=client.singleStep(targetRegisters,wire64,x64,fresh,stop);
         traceRspLog();
         if(result==rsp::Client::StepResult::Rejected){
@@ -462,6 +463,7 @@ public:
         cachedMonitorRegisters.clear();
         monitorRegistersAttempted=false;
         userStopRequested=false;
+        prints.retireAttach();
         if(!client.resume("c")){
             traceAscii(client.lastError());traceRspLog();
             runError=true;
