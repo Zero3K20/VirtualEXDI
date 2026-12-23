@@ -18,6 +18,8 @@ set "VM=%~4"
 if not defined VM goto settings
 set "VBOXCONFIG=%~dp0out\x64\Release\VBoxConfig.exe"
 if not exist "%VBOXCONFIG%" (echo VBoxConfig.exe not found. Build the solution first.& exit /b 1)
+"%VBOXCONFIG%" "%VM%" "%PORT%"
+if errorlevel 1 exit /b 1
 :settings
 call :setSetting EXDIVBOX_ARCH "%ARCH%" || exit /b 1
 call :setSetting EXDIVBOX_PORT "%PORT%" || exit /b 1
@@ -29,8 +31,6 @@ if not defined VM (
     echo Using automatic VM detection. Existing VirtualBox GDB settings left unchanged.
     exit /b 0
 )
-"%VBOXCONFIG%" "%VM%" "%PORT%"
-if errorlevel 1 (echo VirtualBox COM configuration failed.& exit /b 1)
 echo ExdiVBox configured: guest=%ARCH%, GDB port=%PORT%, log=%LOG%, VM=%VM%
 exit /b 0
 

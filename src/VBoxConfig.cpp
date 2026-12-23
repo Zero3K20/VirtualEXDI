@@ -21,15 +21,21 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
 
-    const HRESULT hr = vboxapi::configureMachine(argv[1], static_cast<ULONG>(port));
+    vboxapi::ConfigError error;
+    const HRESULT hr = vboxapi::configureMachine(argv[1], static_cast<ULONG>(port), &error);
     if (FAILED(hr)) {
         std::fwprintf(stderr,
             L"VirtualBox COM configuration failed for VM '%ls' (HRESULT 0x%08lX).\n",
             argv[1], static_cast<unsigned long>(hr));
+        std::fwprintf(stderr, L"Operation: %ls\n", error.operation);
+        if (error.key) std::fwprintf(stderr, L"Key: %ls\n", error.key);
+        if (FAILED(error.code))
+            std::fwprintf(stderr, L"VirtualBox error: 0x%08lX\n", static_cast<unsigned long>(error.code));
+        if (error.description) std::fwprintf(stderr, L"%ls\n", error.description);
         return 1;
     }
 
-    std::wprintf(L"Configured VirtualBox VM '%s' through the Main COM API:\n", argv[1]);
+    std::wprintf(L"Configured VirtualBox VM '%ls' through the Main COM API:\n", argv[1]);
     std::wprintf(L"  GDB provider: TCP\n");
     std::wprintf(L"  GDB stub: Gdb\n");
     std::wprintf(L"  GDB port: %lu\n", port);

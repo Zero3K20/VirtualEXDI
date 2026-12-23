@@ -50,9 +50,22 @@ public:
     ~ComApartment() { if (uninitialize_) CoUninitialize(); }
 };
 
+// Retain the first Automation error across unlock and COM teardown.
+struct ConfigError {
+    const wchar_t* operation = L"initialize COM";
+    const wchar_t* key = nullptr;
+    HRESULT code = S_OK;
+    BSTR description = nullptr;
+    ConfigError() = default;
+    ConfigError(const ConfigError&) = delete;
+    ConfigError& operator=(const ConfigError&) = delete;
+    ~ConfigError() { SysFreeString(description); }
+};
+
 inline HRESULT invoke(IDispatch* object, const wchar_t* member, WORD flags,
                       VARIANT* result, VARIANTARG* arguments = nullptr,
-                      UINT argumentCount = 0) {
+                      UINT argumentCount = 0, ConfigError* error = nullptr) {
+    if (error) error->operation = member;
     if (!object || !member) return E_POINTER;
     LPOLESTR names[1] = { const_cast<LPOLESTR>(member) };
     DISPID id = DISPID_UNKNOWN;
@@ -69,6 +82,12 @@ inline HRESULT invoke(IDispatch* object, const wchar_t* member, WORD flags,
     VariantInit(output);
     hr = object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &parameters,
                         output, &exception, &argumentError);
+    if (error && hr == DISP_E_EXCEPTION) {
+        if (exception.pfnDeferredFillIn) exception.pfnDeferredFillIn(&exception);
+        error->code = exception.scode;
+        error->description = exception.bstrDescription;
+        exception.bstrDescription = nullptr;
+    }
     if (exception.bstrSource) SysFreeString(exception.bstrSource);
     if (exception.bstrDescription) SysFreeString(exception.bstrDescription);
     if (exception.bstrHelpFile) SysFreeString(exception.bstrHelpFile);
@@ -92,26 +111,28 @@ inline HRESULT dispatchFromVariant(const VARIANT& value, DispatchRef& output) {
 }
 
 inline HRESULT getDispatchProperty(IDispatch* object, const wchar_t* name,
-                                   DispatchRef& output) {
+                                   DispatchRef& output, ConfigError* error = nullptr) {
     VARIANT result{};
-    HRESULT hr = invoke(object, name, DISPATCH_PROPERTYGET, &result);
+    HRESULT hr = invoke(object, name, DISPATCH_PROPERTYGET, &result, nullptr, 0, error);
     if (SUCCEEDED(hr)) hr = dispatchFromVariant(result, output);
     VariantClear(&result);
     return hr;
 }
 
-inline HRESULT createClient(DispatchRef& client, DispatchRef& virtualBox) {
+inline HRESULT createClient(DispatchRef& client, DispatchRef& virtualBox,
+                            ConfigError* error = nullptr) {
+    if (error) error->operation = L"create VirtualBoxClient";
     IDispatch* raw = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_VirtualBoxClient, nullptr,
                                   CLSCTX_INPROC_SERVER, IID_IDispatch,
                                   reinterpret_cast<void**>(&raw));
     if (FAILED(hr)) return hr;
     client.reset(raw);
-    return getDispatchProperty(client.get(), L"virtualBox", virtualBox);
+    return getDispatchProperty(client.get(), L"virtualBox", virtualBox, error);
 }
 
 inline HRESULT findMachine(IDispatch* virtualBox, const std::wstring& name,
-                           DispatchRef& machine) {
+                           DispatchRef& machine, ConfigError* error = nullptr) {
     VARIANTARG argument;
     VariantInit(&argument);
     argument.vt = VT_BSTR;
@@ -119,7 +140,7 @@ inline HRESULT findMachine(IDispatch* virtualBox, const std::wstring& name,
     if (!argument.bstrVal) return E_OUTOFMEMORY;
     VARIANT result{};
     HRESULT hr = invoke(virtualBox, L"findMachine", DISPATCH_METHOD, &result,
-                        &argument, 1);
+                        &argument, 1, error);
     VariantClear(&argument);
     if (SUCCEEDED(hr)) hr = dispatchFromVariant(result, machine);
     VariantClear(&result);
@@ -127,7 +148,7 @@ inline HRESULT findMachine(IDispatch* virtualBox, const std::wstring& name,
 }
 
 inline HRESULT setExtraData(IDispatch* machine, const wchar_t* key,
-                            const std::wstring& value) {
+                            const std::wstring& value, ConfigError* error = nullptr) {
     VARIANTARG arguments[2];
     VariantInit(&arguments[0]);
     VariantInit(&arguments[1]);
@@ -143,7 +164,7 @@ inline HRESULT setExtraData(IDispatch* machine, const wchar_t* key,
         return E_OUTOFMEMORY;
     }
     HRESULT hr = invoke(machine, L"setExtraData", DISPATCH_METHOD, nullptr,
-                        arguments, 2);
+                        arguments, 2, error);
     VariantClear(&arguments[0]);
     VariantClear(&arguments[1]);
     return hr;
@@ -317,6 +338,22 @@ inline HRESULT setRegister(IDispatch* debugger, const std::string& name, uint64_
     return hr;
 }
 
+inline HRESULT lockShared(IDispatch* machine, IDispatch* session, ConfigError* error = nullptr) {
+    VARIANTARG lockArguments[2];
+    VariantInit(&lockArguments[0]);
+    VariantInit(&lockArguments[1]);
+    lockArguments[0].vt = VT_I4;
+    lockArguments[0].lVal = 1; // LockType_Shared: also valid for powered-off VMs.
+    lockArguments[1].vt = VT_DISPATCH;
+    lockArguments[1].pdispVal = session;
+    session->AddRef();
+    HRESULT hr = invoke(machine, L"lockMachine", DISPATCH_METHOD, nullptr,
+                lockArguments, 2, error);
+    VariantClear(&lockArguments[0]);
+    VariantClear(&lockArguments[1]);
+    return hr;
+}
+
 template<class Operation>
 inline HRESULT withDebugger(const std::wstring& machineName, DWORD pid, Operation operation) {
     if (!pid) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
@@ -334,18 +371,7 @@ inline HRESULT withDebugger(const std::wstring& machineName, DWORD pid, Operatio
     hr = getDispatchProperty(client.get(), L"session", session);
     if (FAILED(hr)) return hr;
 
-    VARIANTARG lockArguments[2];
-    VariantInit(&lockArguments[0]);
-    VariantInit(&lockArguments[1]);
-    lockArguments[0].vt = VT_I4;
-    lockArguments[0].lVal = 1; // LockType_Shared: attach to the running VM.
-    lockArguments[1].vt = VT_DISPATCH;
-    lockArguments[1].pdispVal = session.get();
-    session->AddRef();
-    hr = invoke(machine.get(), L"lockMachine", DISPATCH_METHOD, nullptr,
-                lockArguments, 2);
-    VariantClear(&lockArguments[0]);
-    VariantClear(&lockArguments[1]);
+    hr = lockShared(machine.get(), session.get());
     if (FAILED(hr)) return hr;
 
     HRESULT result = getDispatchProperty(session.get(), L"console", console);
@@ -365,16 +391,17 @@ inline HRESULT withDebugger(const std::wstring& machineName, DWORD pid, Operatio
     return result;
 }
 
-inline HRESULT configureMachine(const std::wstring& machineName, ULONG port) {
+inline HRESULT configureMachine(const std::wstring& machineName, ULONG port,
+                                ConfigError* error = nullptr) {
     if (machineName.empty() || port == 0 || port > 65535) return E_INVALIDARG;
     ComApartment apartment;
     HRESULT hr = apartment.initialize();
     if (FAILED(hr)) return hr;
 
-    DispatchRef client, virtualBox, machine;
-    hr = createClient(client, virtualBox);
+    DispatchRef client, virtualBox, machine, session, writable;
+    hr = createClient(client, virtualBox, error);
     if (FAILED(hr)) return hr;
-    hr = findMachine(virtualBox.get(), machineName, machine);
+    hr = findMachine(virtualBox.get(), machineName, machine, error);
     if (FAILED(hr)) return hr;
 
     // These are the VM-specific ExtraData entries equivalent to the old
@@ -385,11 +412,26 @@ inline HRESULT configureMachine(const std::wstring& machineName, ULONG port) {
         {L"VBoxInternal/DBGC/gdb/Port", std::to_wstring(port)},
         {L"GUI/Dbg/Enabled", L"true"}
     };
-    for (const auto& setting : settings) {
-        hr = setExtraData(machine.get(), setting.first, setting.second);
-        if (FAILED(hr)) return hr;
+    // findMachine returns the immutable registered machine. VBoxManage
+    // setextradata uses the session machine obtained after a shared lock.
+    hr = getDispatchProperty(client.get(), L"session", session, error);
+    if (FAILED(hr)) return hr;
+    hr = lockShared(machine.get(), session.get(), error);
+    if (FAILED(hr)) return hr;
+
+    hr = getDispatchProperty(session.get(), L"machine", writable, error);
+    if (SUCCEEDED(hr)) {
+        for (const auto& setting : settings) {
+            if (error) error->key = setting.first;
+            hr = setExtraData(writable.get(), setting.first, setting.second, error);
+            if (FAILED(hr)) break;
+            if (error) error->key = nullptr;
+        }
     }
-    return S_OK;
+    writable.reset();
+    const HRESULT unlock = invoke(session.get(), L"unlockMachine", DISPATCH_METHOD,
+                                  nullptr, nullptr, 0, SUCCEEDED(hr) ? error : nullptr);
+    return FAILED(hr) ? hr : unlock;
 }
 
 } // namespace vboxapi
