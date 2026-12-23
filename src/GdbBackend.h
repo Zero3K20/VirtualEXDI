@@ -204,7 +204,7 @@ public:
         if(ip!=regs.end())lastPc=ip->second;
         if(!x64 && prints.connect(static_cast<unsigned>(p),true) && !exdi::plainAttachTrap(stop))
             prints.retireAttach();
-        attached=true;trace(L"ExdiVBox 0.3.22: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.23: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

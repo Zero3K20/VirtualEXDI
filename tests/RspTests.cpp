@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/SurrogateLifetime.h"
 #include "../src/ProxyStartup.h"
 #include "../src/KernelPrint.h"
 #include "../src/ExdiAddress.h"
@@ -36,6 +37,32 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            CHECK(exdi::imageNamed(L"C:\\Windows\\System32\\DllHost.exe",L"dllhost.exe"));
+            CHECK(exdi::imageNamed(L"WinDbg.EXE",L"windbg.exe"));
+            CHECK(!exdi::imageNamed(L"OtherWinDbg.exe",L"windbg.exe"));
+            CHECK(!exdi::imageNamed(L"windbg.exe.bak",L"windbg.exe"));
+            CHECK(!exdi::imageNamed(L"ComProbe.exe",L"windbg.exe"));
+            exdi::SurrogateLifetime host;
+            exdi::SurrogateLifetime::Client first,second,probe;
+            CHECK(host.enter(first));
+            CHECK(!host.beginShutdown());
+            host.leave(first); // COM release before debugger exit
+            CHECK(host.enter(second)); // reconnect during grace period
+            host.leave(first); // watcher must not decrement twice
+            CHECK(!host.beginShutdown());
+            CHECK(host.enter(probe));
+            host.leave(second); // process exit precedes COM release
+            CHECK(!host.beginShutdown());
+            host.leave(second);
+            CHECK(host.lockServer(true));
+            host.leave(probe);
+            CHECK(host.locked() && !host.beginShutdown());
+            CHECK(host.lockServer(false) && host.beginShutdown());
+            CHECK(!host.beginShutdown() && !host.enter(second) && !host.lockServer(true));
+            host.failedShutdown();
+            CHECK(host.enter(second));
+        }
         {
             CHECK(exdi::autoResumeEnabled(true,false,nullptr));
             CHECK(exdi::autoResumeEnabled(false,true,L"1"));

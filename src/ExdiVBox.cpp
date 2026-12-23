@@ -1,5 +1,6 @@
-// ExdiVBox 0.3.22: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.23: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
+#include "SurrogateWatch.h"
 #include "ExdiLegacyAbi.h"
 #include "KdVersion.h"
 #include "ExdiAddress.h"
@@ -12,7 +13,7 @@
 static const CLSID CLSID_ExdiVBox={0xa8dbef92,0x8f0a,0x4a29,{0x87,0xf6,0xff,0xaa,0x88,0xa8,0xc8,0x21}};
 static const wchar_t regPath[]=L"Software\\Classes\\CLSID\\{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}";
 static HMODULE module=nullptr;
-static volatile LONG objects=0,locks=0;
+static volatile LONG objects=0;
 #define API HRESULT STDMETHODCALLTYPE
 #define GUARDED(...) try { __VA_ARGS__ } catch(const std::bad_alloc&) { return E_OUTOFMEMORY; } catch(...) { trace(L"Unhandled C++ exception",E_FAIL); return E_FAIL; }
 
@@ -48,6 +49,7 @@ static HRESULT exdiReadFailure(HRESULT hr) {
 
 class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86ExContext {
     volatile LONG refs=1;
+    exdi::ServerLifetime lifetime;
     GdbBackend vbox;
     ComRef<IeXdiClientNotifyRunChg> runListener;
     ComRef<IeXdiClientNotifyMemChg> memListener;
@@ -90,7 +92,7 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
     }
 public:
     explicit Server(bool a):x64(a){InterlockedIncrement(&objects);}
-    ~Server(){InterlockedDecrement(&objects);}
+    bool accepted()const{return lifetime.accepted();}
     API QueryInterface(REFIID iid,void** out) override {
         if(!out)return E_POINTER; *out=nullptr;
         if(iid==IID_IUnknown || iid==__uuidof(IeXdiServer)) *out=static_cast<IeXdiServer*>(this);
@@ -101,16 +103,17 @@ public:
         if(*out)AddRef(); return hr;
     }
     ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
-    ULONG STDMETHODCALLTYPE Release() override {LONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
+    ULONG STDMETHODCALLTYPE Release() override {LONG n=InterlockedDecrement(&refs);if(!n){delete this;InterlockedDecrement(&objects);}return n;}
 
     API GetTargetInfo(GLOBAL_TARGET_INFO_STRUCT* p) override {GUARDED(
         trace(L"IeXdiServer::GetTargetInfo entered");
         if(!p)return E_POINTER; ZeroMemory(p,sizeof(*p));
         HRESULT hr=ready(); if(FAILED(hr))return hr;
+        lifetime.observe();
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.22 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.23 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -365,6 +368,7 @@ public:
                 return failure;
             }
             memcpy(outBuffer,versionBytes.data(),kd::KD_VERSION_BLOCK_SIZE);
+            lifetime.observe();
             vbox.publishKernel(version.kernelBase);
             *outActual=static_cast<DWORD>(kd::KD_VERSION_BLOCK_SIZE);
             wchar_t message[192];
@@ -644,18 +648,26 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {LONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}
     API CreateInstance(IUnknown* outer,REFIID iid,void** out) override {GUARDED(
         if(!out)return E_POINTER;*out=nullptr;if(outer)return CLASS_E_NOAGGREGATION;
-        auto s=new(std::nothrow) Server(env(L"EXDIVBOX_ARCH")==L"x64");if(!s)return E_OUTOFMEMORY;HRESULT hr=s->QueryInterface(iid,out);s->Release();return hr;
+        auto s=new(std::nothrow) Server(env(L"EXDIVBOX_ARCH")==L"x64");if(!s)return E_OUTOFMEMORY;
+        if(!s->accepted()){s->Release();return CO_E_SERVER_STOPPING;}
+        HRESULT hr=s->QueryInterface(iid,out);s->Release();return hr;
     )}
-    API LockServer(BOOL lock) override {if(lock)InterlockedIncrement(&locks);else InterlockedDecrement(&locks);return S_OK;}
+    API LockServer(BOOL lock) override {
+        exdi::LifetimeGuard guard;
+        return exdi::lifetime.lockServer(lock!=FALSE)?S_OK:CO_E_SERVER_STOPPING;
+    }
 };
 BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH)module=h;return TRUE;}
 extern "C" API DllGetClassObject(REFCLSID clsid,REFIID iid,void** out){if(!out)return E_POINTER;*out=nullptr;if(clsid!=CLSID_ExdiVBox)return CLASS_E_CLASSNOTAVAILABLE;auto f=new(std::nothrow)Factory;if(!f)return E_OUTOFMEMORY;HRESULT hr=f->QueryInterface(iid,out);f->Release();return hr;}
-extern "C" API DllCanUnloadNow(){return objects==0&&locks==0?S_OK:S_FALSE;}
+extern "C" API DllCanUnloadNow(){
+    exdi::LifetimeGuard guard;
+    return objects==0 && !exdi::lifetime.locked()?S_OK:S_FALSE;
+}
 static LONG setStr(HKEY key,const wchar_t* name,const wchar_t* value){return RegSetValueExW(key,name,0,REG_SZ,reinterpret_cast<const BYTE*>(value),static_cast<DWORD>((wcslen(value)+1)*sizeof(wchar_t)));}
 extern "C" API DllRegisterServer(){
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,regPath,0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.22 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.23 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.
