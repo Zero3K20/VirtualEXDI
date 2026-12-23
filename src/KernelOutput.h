@@ -4,6 +4,7 @@
 #include <dbgeng.h>
 #include <cwchar>
 #include <cstring>
+#include <cstdio>
 
 namespace exdi {
 class KernelOutput {
@@ -14,21 +15,54 @@ class KernelOutput {
     bool warned=false;
     bool live() const { return source[0]==L'\\'; }
     static ULONG64 x86(uint32_t addr) { return 0xffffffff00000000ULL|addr; }
-    static bool read(IDebugDataSpaces* mem,uint32_t addr,void* data,ULONG count) {
-        ULONG done=0;
-        return addr>=0x80000000u && uint64_t(addr)+count<=0x100000000ULL &&
-            mem->ReadVirtualUncached(x86(addr),data,count,&done)==S_OK && done==count;
+    uint32_t failedAddress=0;
+    HRESULT lastHr=S_OK;
+    ULONG transferred=0,requested=0;
+    bool read(IDebugDataSpaces* mem,uint32_t addr,void* data,ULONG count) {
+        if (addr<0x80000000u || uint64_t(addr)+count>0x100000000ULL) return false;
+        auto dest=static_cast<unsigned char*>(data);
+        while (count) {
+            const ULONG chunk=(std::min)(count,static_cast<ULONG>(4096-(addr&4095u)));
+            ULONG done=0;
+            HRESULT hr=mem->ReadVirtualUncached(x86(addr),dest,chunk,&done);
+            if (hr!=S_OK || done!=chunk) {
+                done=0;
+                hr=mem->ReadVirtual(x86(addr),dest,chunk,&done);
+            }
+            if (hr!=S_OK || done!=chunk) {
+                lastHr=hr;
+                failedAddress=addr;
+                transferred=done;
+                requested=chunk;
+                return false;
+            }
+            dest+=chunk;
+            addr+=chunk;
+            count-=chunk;
+        }
+        return true;
     }
-    static bool field(IDebugDataSpaces* mem,IDebugSymbols* symbols,ULONG index,
-                      const char* name,uint32_t& value) {
+    bool field(IDebugDataSpaces* mem,IDebugSymbols* symbols,ULONG index,
+               const char* name,uint32_t& value,bool byName) {
         ULONG64 addr=0;
         ULONG done=0;
-        if (mem->ReadDebuggerData(index,&addr,sizeof(addr),&done)==S_OK &&
-            (done==4 || done==8) && ((addr>>32)==0 || (addr>>32)==0xffffffffu) &&
-            read(mem,static_cast<uint32_t>(addr),&value,sizeof(value))) return true;
-        return symbols && symbols->GetOffsetByName(name,&addr)==S_OK &&
-               ((addr>>32)==0 || (addr>>32)==0xffffffffu) &&
+        if (byName) {
+            if (!symbols || symbols->GetOffsetByName(name,&addr)!=S_OK) return false;
+        } else if (mem->ReadDebuggerData(index,&addr,sizeof(addr),&done)!=S_OK ||
+                   (done!=4 && done!=8)) return false;
+        return ((addr>>32)==0 || (addr>>32)==0xffffffffu) &&
                read(mem,static_cast<uint32_t>(addr),&value,sizeof(value));
+    }
+    const char* lookup(IDebugDataSpaces* mem,IDebugSymbols* symbols,PrintCursor& c,bool byName) {
+        if (!field(mem,symbols,DEBUG_DATA_KdPrintCircularBufferPtrAddr,"nt!KdPrintCircularBuffer",c.base,byName))
+            return "base";
+        if (!field(mem,symbols,DEBUG_DATA_KdPrintBufferSizeAddr,"nt!KdPrintBufferSize",c.size,byName))
+            return "size";
+        if (!field(mem,symbols,DEBUG_DATA_KdPrintWritePointerAddr,"nt!KdPrintWritePointer",c.write,byName))
+            return "write pointer";
+        if (!field(mem,symbols,DEBUG_DATA_KdPrintRolloverCountAddr,"nt!KdPrintRolloverCount",c.wraps,byName))
+            return "wrap count";
+        return c.valid()?nullptr:"invalid cursor";
     }
     static void print(IDebugControl* ctl,std::string& data) {
         cleanPrint(data);
@@ -50,17 +84,35 @@ class KernelOutput {
         PrintCursor now;
         std::string data;
         bool lost=false;
-        if (!field(mem,symbols,DEBUG_DATA_KdPrintCircularBufferPtrAddr,"nt!KdPrintCircularBuffer",now.base) ||
-            !field(mem,symbols,DEBUG_DATA_KdPrintBufferSizeAddr,"nt!KdPrintBufferSize",now.size) ||
-            !field(mem,symbols,DEBUG_DATA_KdPrintWritePointerAddr,"nt!KdPrintWritePointer",now.write) ||
-            !field(mem,symbols,DEBUG_DATA_KdPrintRolloverCountAddr,"nt!KdPrintRolloverCount",now.wraps) ||
-            !collectPrint(cursor,now,[mem](uint32_t addr,char* dest,uint32_t n){
-                return read(mem,addr,dest,n);
-            },data,lost)) {
-            warning(ctl,"KdPrint buffer unavailable. Check nt symbols or configure a serial pipe.");
+        failedAddress=0;
+        auto reader=[this,mem](uint32_t address,void* dest,uint32_t length){
+            return read(mem,address,dest,length);
+        };
+        const char* api=lookup(mem,symbols,now,false);
+        const char* pdb=api?lookup(mem,symbols,now,true):nullptr;
+        const char* raw=pdb?discoverPrint(reader,now):nullptr;
+        const bool first=!cursor.valid();
+        if (raw || !collectPrint(cursor,now,reader,data,lost)) {
+            char detail[320];
+            if (raw)
+                std::snprintf(detail,sizeof(detail),"KdPrint lookup failed (DbgEng: %s, PDB: %s, direct: %s).",api,pdb,raw);
+            else
+                std::snprintf(detail,sizeof(detail),"KdPrint data read failed (base=%08X size=%X write=%08X).",
+                              now.base,now.size,now.write);
+            if (failedAddress) {
+                const size_t used=std::strlen(detail);
+                std::snprintf(detail+used,sizeof(detail)-used,
+                              " Last read at %08X returned 0x%08lX (%lu/%lu bytes).",
+                              failedAddress,static_cast<unsigned long>(lastHr),
+                              static_cast<unsigned long>(transferred),static_cast<unsigned long>(requested));
+            }
+            warning(ctl,detail);
             return;
         }
         warned=false;
+        if (first && data.empty())
+            ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
+                                  "[ExdiVBox] KdPrint buffer located, currently empty.\n");
         if (lost) warning(ctl,"KdPrint buffer reset or earlier messages overwritten/truncated.");
         if (!data.empty()) {
             ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"[ExdiVBox] KdPrint\n");

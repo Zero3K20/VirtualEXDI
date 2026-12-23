@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.16 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.17 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -87,7 +87,7 @@ Start classic WinDbg with the ExdiVBox `-kx` command below. The proxy sends text
 | `configure.cmd --debug-output "\\.\pipe\ReactOSDebug"` | Live plain-text serial output from a local VirtualBox host pipe. |
 | `configure.cmd --debug-output off` | Disable message forwarding. |
 
-**Buffer mode.** The proxy reads the x86 KdPrint buffer using debugger data or the matching nt symbols. A nonempty batch starts with `[ExdiVBox] KdPrint`. Start the VM, attach, run a workload that emits DbgPrint messages, then press Ctrl+Break. Resume and break again to check for new messages. The proxy reads at most the latest 64 KiB at each stop. A circular buffer can overwrite older text. Filtered messages or builds without a populated KdPrint buffer may produce no text. A failed read leaves the previous position intact for retry. The monitor never pauses the VM to poll its memory.
+**Buffer mode.** The proxy tries debugger data and matching nt symbols separately. If neither supplies a valid x86 KdPrint cursor, it follows the boot KPCR to the KD version block and validates the KDBG signature, size and kernel base. It can use dynamic buffer fields or the original fixed buffer bounds. Reads split at page boundaries and retry with ReadVirtual if ReadVirtualUncached fails. If lookup fails, the warning lists the failing stage for each method. A data read failure reports its address, HRESULT and byte counts. A nonempty batch starts with `[ExdiVBox] KdPrint`. Start the VM, attach, run a workload that emits DbgPrint messages, then press Ctrl+Break. Resume and break again to check for new messages. The proxy reads at most the latest 64 KiB at each stop. A circular buffer can overwrite older text. Filtered messages or builds without a populated KdPrint buffer may produce no text. A failed read leaves the previous position intact for retry. The monitor never pauses the VM to poll its memory.
 
 **Live mode.** With the VM powered off, configure an unused VirtualBox serial port as Host Pipe. Have VirtualBox create the pipe at `\\.\pipe\ReactOSDebug` (leave Connect to existing pipe unchecked). Configure the guest to emit plain-text kernel debug output on that same port. For a ReactOS build with the text serial logger, use the corresponding COM port, for example COM1. Keep the GDB/EXDI connection on its usual TCP port. The proxy connects read-only, retries when disconnected and does not send serial commands. This mode replaces buffer output and does not decode binary KD packets. Do not share the pipe with a serial debugger or another reader.
 
@@ -95,7 +95,7 @@ In either mode, check the EXDI log for `Kernel output monitor enabled`. A comman
 
 ### Automatic resume in classic WinDbg
 
-Version 0.3.16 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
+Version 0.3.17 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
 
 ```bat
 windbg.exe -v -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"

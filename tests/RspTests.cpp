@@ -174,6 +174,60 @@ int main() {
             }, version, discoveredBytes));
         CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
 
+        // KPCR, version, list, signature and size from the x86 ReactOS
+        // 2f40c31 trace. Print fields are synthetic (the log truncates KDBG).
+        {
+            std::map<uint32_t,uint8_t> memory;
+            auto store32=[&](uint32_t addr,uint32_t value) {
+                for(unsigned i=0;i<4;i++) memory[addr+i]=static_cast<uint8_t>(value>>(i*8));
+            };
+            auto load=[&](uint32_t addr,void* dest,uint32_t count) {
+                for(uint32_t i=0;i<count;i++) {
+                    auto item=memory.find(addr+i);
+                    if(item==memory.end())return false;
+                    static_cast<uint8_t*>(dest)[i]=item->second;
+                }
+                return true;
+            };
+            const uint32_t block=0x806014c8;
+            store32(0xffdff034,0x806014a0);
+            std::vector<uint8_t> recorded;
+            CHECK(rsp::decodeHex("0C00CE0E060002004C010C033100000000004080FFFFFFFF00E56080FFFFFFFFB0C86180FFFFFFFF",recorded));
+            for(uint32_t i=0;i<recorded.size();++i)memory[0x806014a0+i]=recorded[i];
+            store32(0x8061c8b0,block);
+            for(unsigned i=0;i<0x318;i++)memory[block+i]=0;
+            store32(block+16,0x4742444b);
+            store32(block+20,0x318);
+            store32(block+24,0x80400000);
+            store32(block+480,0x80500000);
+            store32(block+488,0x80508000);
+            store32(block+496,0x80510000);
+            store32(block+500,0xffffffff);
+            store32(block+504,0x80510004);
+            store32(block+712,0x80510008);
+            store32(block+720,0x8051000c);
+            store32(0x80510000,0x80520020);
+            store32(0x80510004,3);
+            store32(0x80510008,0x80520000);
+            store32(0x8051000c,4096);
+            exdi::PrintCursor c;
+            CHECK(!exdi::discoverPrint(load,c));
+            CHECK(c.base==0x80520000 && c.size==4096 && c.wraps==3 && c.write==0x80520020);
+            store32(block+20,512);
+            CHECK(exdi::discoverPrint(load,c)!=nullptr);
+            store32(0x80510000,0x80501234);
+            CHECK(!exdi::discoverPrint(load,c));
+            CHECK(c.base==0x80500000 && c.size==32768 && c.write==0x80501234);
+            store32(block+16,0);
+            CHECK(exdi::discoverPrint(load,c)!=nullptr);
+            store32(block+16,0x4742444b);
+            store32(block+24,0x80000000);
+            CHECK(exdi::discoverPrint(load,c)!=nullptr);
+            store32(block+24,0x80400000);
+            memory.erase(0x80510004);
+            CHECK(std::string(exdi::discoverPrint(load,c))=="KdPrintRolloverCount");
+        }
+
         auto makeRegs = [](bool x64) {
             std::string s;
             for (unsigned i = 0; i < (x64 ? 24u : 16u); ++i) {
