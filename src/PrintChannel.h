@@ -14,6 +14,9 @@ class PrintChannel {
         volatile LONG retired; // independent of print configuration and acknowledgements
         volatile LONG resumePath; // diagnostic only, never controls execution
         volatile LONG debuggerPid; // WinDbg claims this connection once
+        volatile LONG bugCheck;
+        volatile LONG discovery;
+        volatile LONG pcr;
         volatile LONG kernel; // published only after successful VDKG
         PrintCursor cursor;
         uint32_t length, lost;
@@ -37,17 +40,18 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v5.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v7.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
                 CloseHandle(handle);
                 handle=nullptr;
+                SetLastError(ERROR_ALREADY_EXISTS);
             }
         } else handle=OpenFileMappingW(FILE_MAP_WRITE,FALSE,name);
         if (!handle) return false;
         box=static_cast<Box*>(MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(Box)));
-        if (!box) { CloseHandle(handle); handle=nullptr; }
+        if (!box) { DWORD error=GetLastError(); CloseHandle(handle); handle=nullptr; SetLastError(error); }
         return box!=nullptr;
     }
     // Called only at a debugger stop, with the run worker quiescent.
@@ -57,7 +61,7 @@ public:
         InterlockedExchange(&box->state,1);
     }
     bool publishDebugger(DWORD pid) {
-        if (!box || !pid || !kernelBase()) return false;
+        if (!box || !pid || !InterlockedCompareExchange(&box->discovery,0,0)) return false;
         const auto prior=InterlockedCompareExchange(&box->debuggerPid,static_cast<LONG>(pid),0);
         return !prior || static_cast<DWORD>(prior)==pid;
     }
@@ -77,7 +81,16 @@ public:
     ResumePath takePath() {
         return box?static_cast<ResumePath>(InterlockedExchange(&box->resumePath,0)):ResumePath::None;
     }
-    void publishKernel(uint32_t base) {
+    void beginDiscovery() {
+        if (box) InterlockedExchange(&box->discovery,1);
+    }
+    uint32_t pcrBase() const {
+        const auto address=box?static_cast<uint32_t>(InterlockedCompareExchange(&box->pcr,0,0)):0;
+        return address?address:kd::X86_PCR_ADDRESS;
+    }
+    void publishKernel(uint32_t base,uint32_t pcr=kd::X86_PCR_ADDRESS) {
+        beginDiscovery();
+        if (box) InterlockedExchange(&box->pcr,static_cast<LONG>(pcr));
         if (box) InterlockedExchange(&box->kernel,static_cast<LONG>(base));
     }
     uint32_t kernelBase() const {
@@ -90,6 +103,12 @@ public:
         if (!box) return AttachStop::Unknown;
         return InterlockedCompareExchange(&box->retired,0,0)
             ?AttachStop::Retired:AttachStop::Initial;
+    }
+    void signalBugCheck(uint32_t code) {
+        if(box)InterlockedExchange(&box->bugCheck,static_cast<LONG>(code));
+    }
+    uint32_t pendingBugCheck() const {
+        return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->bugCheck,0,0)):0;
     }
     bool ready() const { return state()==1; }
     PrintCursor previous() const { return box->cursor; }

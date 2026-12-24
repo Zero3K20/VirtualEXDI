@@ -54,12 +54,18 @@ class GdbBackend {
     rsp::Client client{stream};
     rsp::PageCache cache;
     exdi::PrintChannel prints;
+    uint32_t guestPcr=kd::X86_PCR_ADDRESS;
+    exdi::BugCheckWatch crash;
+    std::mutex liveRead;
+    std::atomic<bool> interruptPending{false}, awaitingStop{false};
     bool waitWithOutput(std::string& stop) {
         exdi::PrintPoller poller;
+        poller.pcr=guestPcr;
         auto read=[this](uint32_t addr,void* dest,uint32_t n) {
             std::vector<uint8_t> bytes;
             while(n) {
-                if(!client.lastStopNotification().empty())return false;
+                std::lock_guard<std::mutex> guard(liveRead);
+                if(interruptPending || !client.lastStopNotification().empty())return false;
                 uint32_t take=(std::min)(n,4096u-(addr&4095u));
                 if(!client.read(addr,take,bytes) || !client.lastStopNotification().empty())return false;
                 std::memcpy(dest,bytes.data(),take);
@@ -71,9 +77,22 @@ class GdbBackend {
         };
         // The run worker owns every receive. A stop racing an m reply is
         // deferred by Client::request and delivered by waitStop below.
-        while(prints.ready() && client.ok() && client.lastStopNotification().empty()
-              && stream.idle(poller.delay)) {
+        auto nextCheck=std::chrono::steady_clock::now();
+        while(!interruptPending && client.ok() && client.lastStopNotification().empty()
+              && (prints.ready() || prints.kernelBase())
+              && stream.idle(prints.ready()?(std::min)(poller.delay,50u):20u)) {
             try {
+                const auto now=std::chrono::steady_clock::now();
+                if(prints.kernelBase() && now>=nextCheck){
+                    const auto code=crash.poll(read,guestPcr);
+                    nextCheck=now+std::chrono::milliseconds(crash.address?40:250);
+                    if(code){
+                        traceAscii("KiBugCheckData detected code=0x"+rsp::hex(code));
+                        prints.signalBugCheck(code);
+                    }
+                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                }
+                if(!prints.ready())continue;
                 auto cursor=prints.previous();
                 std::string data;
                 bool lost=false;
@@ -85,7 +104,7 @@ class GdbBackend {
                                                L"KdPrint guest kernel rediscovered");
                 if(result==exdi::PrintPoller::Result::Publish) {
                     prints.send(cursor,data,lost);
-                    while(!prints.ready() && stream.idle(2)) {}
+                    if(!prints.kernelBase())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
         }
@@ -107,12 +126,22 @@ class GdbBackend {
             traceAscii("RSP: "+event);
     }
     template<class Operation>
-    HRESULT withVmDebugger(Operation operation){
+    HRESULT withVmDebugger(Operation operation,bool readOnly=false){
         const auto vm=env(L"EXDIVBOX_VM");
         const DWORD pid=stream.peerPid();
         traceAscii(std::string("VirtualBox COM ")+(vm.empty()?"auto-detect":"configured VM")+
                    " GDB peer PID="+std::to_string(pid));
-        return vboxapi::withDebugger(vm,pid,operation);
+        DWORD mismatch=pid; // changed only on a failed session ownership check
+        const HRESULT hr=vboxapi::withDebugger(vm,pid,operation,&mismatch);
+        if(hr==E_ACCESSDENIED && !vm.empty() && mismatch!=pid){
+            traceAscii("VM session PID="+std::to_string(mismatch)+
+                " does not own GDB connection. Check EXDIVBOX_VM or use automatic detection.",hr);
+            if(readOnly && pid && stream.peerPid()==pid){
+                trace(L"Retrying register read by verified GDB peer PID");
+                return vboxapi::withDebugger(L"",pid,operation);
+            }
+        }
+        return hr;
     }
     HRESULT loadMonitorRegistersLocked(){
         if(monitorRegistersAttempted)
@@ -133,8 +162,9 @@ class GdbBackend {
         }
         std::map<std::string,std::string> debuggerRegisters;
         const HRESULT debuggerHr=withVmDebugger([&](IDispatch* debugger){
+            debuggerRegisters.clear();
             return vboxapi::getRegisters(debugger,0,debuggerRegisters);
-        });
+        },true);
         if(SUCCEEDED(debuggerHr)){
             cachedMonitorRegisters.insert(debuggerRegisters.begin(),debuggerRegisters.end());
             trace(L"Extended registers loaded through VirtualBox IMachineDebugger COM API");
@@ -144,6 +174,16 @@ class GdbBackend {
                 L"VirtualBox IMachineDebugger::getRegisters failed (0x%08lX)",
                 static_cast<unsigned long>(debuggerHr));
             trace(message,debuggerHr);
+            if(!x64 && !cachedMonitorRegisters.count("cs_attr") && client.ok()){
+                rsp::MonitorRegisters guest;
+                std::string dump;
+                const bool received=client.monitorCommand("info cpumguest verbose",dump);
+                traceRspLog();
+                if(received && rsp::parseGuestContext(dump,lastPc,guest)){
+                    cachedMonitorRegisters.swap(guest);
+                    trace(L"Recovered extended x86 context through cpumguest");
+                }else trace(L"No matching x86 cpumguest snapshot",E_FAIL);
+            }
         }
         return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
     }
@@ -157,7 +197,11 @@ public:
         if(runThread.joinable())runThread.join();
     }
     const exdi::PrintChannel& sessionChannel() const { return prints; }
-    void publishKernel(uint32_t base){prints.publishKernel(base);}
+    void beginDiscovery(){prints.beginDiscovery();}
+    void publishKernel(uint32_t base,uint32_t pcr){
+        guestPcr=pcr;
+        prints.publishKernel(base,pcr);
+    }
     bool is64()const{return x64;}
     HRESULT ensure(){
         if(attached)return S_OK;
@@ -171,7 +215,16 @@ public:
         client.enableTrace(env(L"EXDIVBOX_RSP_TRACE")==L"1");
         if(!stream.open(static_cast<unsigned>(p))){trace(L"TCP loopback connection failed",E_FAIL);return E_FAIL;}
         std::string features,stop,g,targetXml;
-        if(!client.initialize(features,stop,x64?"amd64":"i386")){traceAscii(client.lastError());traceRspLog();stream.close();return E_FAIL;}
+        const auto started=GetTickCount64();
+        auto reopen=[&](unsigned attempt){
+            if(!attempt)trace(L"VirtualBox reported Invalid CPU mode, waiting for early x86 attach");
+            if(GetTickCount64()-started>=5000)return false;
+            Sleep(50);
+            return stream.open(static_cast<unsigned>(p));
+        };
+        if(!client.attachDuringBoot(features,stop,x64?"amd64":"i386",reopen)){
+            traceAscii(client.lastError());traceRspLog();stream.close();return E_FAIL;
+        }
         traceAscii("qSupported: "+features);traceAscii("Stop: "+stop);
 
         bool haveTargetDescription = client.readTargetXml(targetXml) &&
@@ -203,9 +256,12 @@ public:
         traceRspLog();
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
-        if(!x64 && prints.connect(static_cast<unsigned>(p),true) && !exdi::plainAttachTrap(stop))
-            prints.retireAttach();
-        attached=true;trace(L"ExdiVBox 0.3.24: initial register snapshot ready for WinDbg");return S_OK;
+        if(!x64){
+            if(!prints.connect(static_cast<unsigned>(p),true))
+                trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
+            else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
+        }
+        attached=true;trace(L"ExdiVBox 0.3.28: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -288,6 +344,12 @@ public:
         traceAscii("SetContext unchanged="+std::to_string(*registersWritten)+
                    " changed or unknown="+std::to_string(pending.size()));
         if(pending.empty())return S_OK;
+        for(const auto& change:pending){
+            const auto previous=regs.find(change.name);
+            traceAscii(std::string("Pending context register ")+change.name+
+                       " old="+(previous==regs.end()?"unknown":"0x"+rsp::hex(previous->second))+
+                       " new=0x"+rsp::hex(change.value));
+        }
 
         // VirtualBox 6.1.97 can ACK P without replying. Avoid sending it, even
         // as a probe. An unsuccessful COM call leaves the RSP stream usable.
@@ -475,6 +537,9 @@ public:
             }
         }
         prints.retireAttach();
+        interruptPending=false;
+        prints.signalBugCheck(0);
+        crash.address=0;
         if(!client.resume("c")){
             traceAscii(client.lastError());traceRspLog();
             runError=true;
@@ -485,10 +550,15 @@ public:
         runResult=S_OK;
         traceRspLog();
         running=true;
+        awaitingStop=true;
         try {
             runThread=std::thread([this]{
                 std::string stop;
                 bool stopped=waitWithOutput(stop);
+                awaitingStop=false;
+                prints.signalBugCheck(0);
+                if(stopped)traceAscii("Run worker received stop: "+stop);
+                else traceAscii("Run worker failed: "+client.lastError());
                 bool userStop=false;
                 HRESULT result=S_OK;
                 rsp::Registers freshRegisters;
@@ -516,7 +586,8 @@ public:
                 }else{
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
-                traceRspLog();
+                // Do not hold up Halt while flushing hundreds of live-read log entries.
+                const auto events=client.takeTraceLog();
                 {
                     std::lock_guard<std::mutex> stateLock(stateMutex);
                     userStop=userStopRequested;
@@ -534,6 +605,7 @@ public:
                 }
                 stateChanged.notify_all();
                 if(!stopped)trace(L"GDB run-control connection failed",result);
+                for(const auto& event:events)traceAscii("RSP: "+event);
             });
         }catch(...){
             client.interrupt();
@@ -550,9 +622,27 @@ public:
         std::unique_lock<std::mutex> lock(stateMutex);
         if(!running)return runError?runResult:S_OK;
         userStopRequested=true;
-        if(!client.interrupt())return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-        if(!stateChanged.wait_for(lock,std::chrono::seconds(10),[this]{return !running;}))
+        interruptPending=true;
+        // Finish any in-flight RSP memory transaction before Ctrl+C.
+        // Never wait for a mailbox acknowledgement to stop polling.
+        {
+            std::lock_guard<std::mutex> guard(liveRead);
+            if(awaitingStop){
+                if(!client.interrupt())return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+                trace(L"Halt sent RSP interrupt after draining live reads");
+            }
+        }
+        const auto start=std::chrono::steady_clock::now();
+        if(!stateChanged.wait_until(lock,start+std::chrono::seconds(1),[this]{return !running;})
+           && awaitingStop){
+            trace(L"Halt received no stop packet, retrying RSP interrupt once");
+            if(!client.interrupt())return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        }
+        if(!stateChanged.wait_until(lock,start+std::chrono::seconds(10),[this]{return !running;})){
+            trace(awaitingStop?L"Halt timed out waiting for stop packet":
+                               L"Halt timed out refreshing registers after stop");
             return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
         return runError?runResult:S_OK;
     }
     HRESULT runStatus(bool& isRunning,bool& failed,bool& userStop,uint64_t& pc){

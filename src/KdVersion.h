@@ -78,11 +78,29 @@ inline bool parseVersionBlock(const std::vector<uint8_t>& bytes,
     return true;
 }
 
+// x86 KGDT_R0_PCR is selector 0x30, even when FS currently selects a user TEB.
+template<typename Reader>
+uint32_t x86PcrFromGdt(Reader read,uint32_t base,uint32_t limit) {
+    std::vector<uint8_t> descriptor;
+    if (base<0x80000000u || base>0xffffffc8u || limit<0x37 || limit>0xffff ||
+        !read(base+0x30u,8,descriptor) || descriptor.size()!=8) return 0;
+    if ((descriptor[5]&0xf8u)!=0x90u) return 0; // present ring-zero data
+    return read16(descriptor,2) | (uint32_t(descriptor[4])<<16) |
+           (uint32_t(descriptor[7])<<24);
+}
+
 template<typename Reader>
 bool discoverX86VersionBlock(Reader read, VersionBlock& result,
-                             std::vector<uint8_t>& versionBytes) {
+                             std::vector<uint8_t>& versionBytes,
+                             uint32_t pcr=X86_PCR_ADDRESS) {
     std::vector<uint8_t> pointerBytes;
-    if (!read(static_cast<uint64_t>(X86_PCR_ADDRESS) +
+    if (pcr<0x80000000u || pcr>0xffffffc8u || (pcr&3u)) return false;
+    // A descriptor can point at a TEB or stale memory. Require SelfPcr
+    // before following a dynamically selected KPCR.
+    if (pcr!=X86_PCR_ADDRESS &&
+        (!read(pcr+0x1cu,4,pointerBytes) || pointerBytes.size()!=4 ||
+         read32(pointerBytes,0)!=pcr)) return false;
+    if (!read(static_cast<uint64_t>(pcr) +
                   X86_KD_VERSION_BLOCK_OFFSET,
               sizeof(uint32_t), pointerBytes) ||
         pointerBytes.size() != sizeof(uint32_t))
@@ -92,7 +110,8 @@ bool discoverX86VersionBlock(Reader read, VersionBlock& result,
     if (address < 0x80000000u || (address & 3u) != 0)
         return false;
 
-    if (!read(address, KD_VERSION_BLOCK_SIZE, versionBytes))
+    if (address>0x100000000ULL-KD_VERSION_BLOCK_SIZE ||
+        !read(address, KD_VERSION_BLOCK_SIZE, versionBytes))
         return false;
     return parseVersionBlock(versionBytes, address, result);
 }

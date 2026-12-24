@@ -50,8 +50,16 @@ int main() {
             exdi::PrintChannel server,proxy,watcher;
             CHECK(server.connect(key,true) && proxy.connect(key,false));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
-            server.publishKernel(0x80800000);
             CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
+            server.beginDiscovery();
+            CHECK(proxy.publishDebugger(GetCurrentProcessId()));
+            CHECK(!proxy.kernelBase());
+            server.publishKernel(0x80800000,0x82a01000);
+            CHECK(proxy.pcrBase()==0x82a01000);
+            server.signalBugCheck(0xdeadbeef);
+            CHECK(proxy.pendingBugCheck()==0xdeadbeef);
+            proxy.signalBugCheck(0);
+            CHECK(!server.pendingBugCheck());
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()+1));
             CHECK(watcher.debuggerPid()==GetCurrentProcessId());
@@ -97,6 +105,13 @@ int main() {
             CHECK(!exdi::isExdiLaunch(6,args));
             CHECK(exdi::isExdiLaunch(6,args,true));
             CHECK(!exdi::isExdiLaunch(3,args));
+            args[1]=L"-b";
+            CHECK(!exdi::isExdiLaunch(4,args));
+            CHECK(exdi::isExdiLaunch(4,args,true));
+            args[1]=L"-d";
+            CHECK(!exdi::isExdiLaunch(4,args));
+            CHECK(exdi::isExdiLaunch(4,args,true));
+            args[1]=L"-v";
             args[3]=L"exdi:clsid={00000000-0000-0000-0000-000000000000}";
             CHECK(!exdi::isExdiLaunch(4,args));
             using Stop=exdi::AttachStop;
@@ -272,6 +287,34 @@ int main() {
             }, version, discoveredBytes));
         CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
 
+        // Reproduce a failed mffdff034,4 with a relocated x86 PCR. The
+        // alternate addresses are synthetic, not inferred from a failed read.
+        {
+            constexpr uint32_t pcr=0x82a01000, gdt=0x83000000;
+            bool validSelf=true;
+            uint8_t access=0x93;
+            auto read=[&](uint64_t address,size_t count,std::vector<uint8_t>& out){
+                if (address==gdt+0x30 && count==8)
+                    out={0xff,0x0f,0x00,0x10,0xa0,access,0x40,0x82};
+                else if (address==pcr+0x1c && count==4)
+                    out={0,0x10,0xa0,static_cast<uint8_t>(validSelf?0x82:0)};
+                else if (address==pcr+0x34 && count==4) out=pcrPointer;
+                else if (address==0x808973b8 && count==versionBlock.size()) out=versionBlock;
+                else return false;
+                return true;
+            };
+            CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes));
+            CHECK(kd::x86PcrFromGdt(read,gdt,0x3ff)==pcr);
+            CHECK(kd::discoverX86VersionBlock(read,version,discoveredBytes,pcr));
+            CHECK(version.kernelBase==0x80800000 && discoveredBytes==versionBlock);
+            validSelf=false;
+            CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes,pcr));
+            CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes,0x7ffde000));
+            CHECK(!kd::x86PcrFromGdt(read,gdt,0x36));
+            access=0xf3;
+            CHECK(!kd::x86PcrFromGdt(read,gdt,0x3ff));
+        }
+
         // KPCR, version, list, signature and size from the x86 ReactOS
         // 2f40c31 trace. Print fields are synthetic (the log truncates KDBG).
         {
@@ -297,6 +340,29 @@ int main() {
             store32(block+16,0x4742444b);
             store32(block+20,0x318);
             store32(block+24,0x80400000);
+            // Crash monitoring must work without KdPrint or symbols.
+            exdi::BugCheckWatch crash;
+            const auto pcr=kd::X86_PCR_ADDRESS;
+            store32(block+0x48,0x8060e500);
+            store32(block+0x88,0x80511000);
+            store32(block+0x8c,0xffffffff);
+            store32(0x80511000,0);
+            CHECK(!crash.poll(load,pcr) && crash.address==0x80511000);
+            store32(0x80511000,0x7e);
+            CHECK(crash.poll(load,pcr)==0x7e);
+            CHECK(!crash.poll(load,pcr));
+            crash.address=0;
+            CHECK(!crash.poll(load,pcr));
+            store32(0x80511000,0);
+            CHECK(!crash.poll(load,pcr));
+            store32(0x80511000,0xdeadbeef);
+            store32(block+0x88,0x10000);
+            CHECK(!crash.poll(load,pcr) && !crash.address);
+            store32(block+0x88,0x80511000);
+            store32(block+0x48,0x8060e504);
+            CHECK(!crash.poll(load,pcr));
+            store32(block+0x48,0x8060e500);
+            CHECK(crash.poll(load,pcr)==0xdeadbeef);
             store32(block+480,0x80500000);
             store32(block+488,0x80508000);
             store32(block+496,0x80510000);
@@ -339,6 +405,15 @@ int main() {
             store32(0x80510004,0);
             store32(0x80510000,0x80520004);
             store32(0x80520000,0x74736574);
+            store32(0x82a0101c,0x82a01000);
+            store32(0x82a01034,0x806014a0);
+            memory.erase(0xffdff034);
+            exdi::PrintPoller relocated;
+            relocated.pcr=0x82a01000;
+            exdi::PrintCursor relocatedCursor;
+            CHECK(relocated.poll(load,relocatedCursor,delta,dropped)==exdi::PrintPoller::Result::Publish);
+            CHECK(delta=="test");
+            store32(0xffdff034,0x806014a0);
             exdi::PrintCursor live;
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="test");
             unsigned reads=0;
@@ -514,6 +589,37 @@ int main() {
         CHECK(interrupted.output.size() >= 1 && interrupted.output[0] == '\x03');
         CHECK(interruptClient.request("g", decoded) && decoded == makeRegs(false));
 
+        {
+            Fake boot;
+            const auto invalid=rsp::frame("O6572726F723A20496E76616C696420435055206D6F646520");
+            boot.input=invalid;
+            rsp::Client early(boot);
+            std::string capabilities,initial;
+            unsigned retries=0;
+            CHECK(early.attachDuringBoot(capabilities,initial,"i386",[&](unsigned attempt){
+                CHECK(boot.closed && attempt==0);
+                ++retries;
+                boot.closed=false;
+                boot.input+="+"+rsp::frame("PacketSize=4000")+"+"+rsp::frame("T05thread:01;");
+                return true;
+            }));
+            CHECK(retries==1 && initial=="T05thread:01;" && early.ok());
+            CHECK(boot.output.find(rsp::frame("c"))==std::string::npos);
+            Fake broken;
+            rsp::Client unrelated(broken);
+            CHECK(!unrelated.attachDuringBoot(capabilities,initial,"i386",[&](unsigned){++retries;return false;}));
+            CHECK(retries==1);
+            Fake persistent;
+            persistent.input=invalid;
+            rsp::Client stuck(persistent);
+            CHECK(!stuck.attachDuringBoot(capabilities,initial,"i386",[&](unsigned){
+                persistent.closed=false;
+                persistent.input+=invalid;
+                ++retries;
+                return true;
+            }));
+            CHECK(retries==101 && persistent.closed);
+        }
         // Standard ACK/response sequence, including chunked virtual-memory reads.
         Fake f;
         f.input = "+" + rsp::frame("PacketSize=40") + "+" + rsp::frame("T05thread:1;") +
@@ -721,6 +827,32 @@ int main() {
             }
             return rsp::frame(payload);
         };
+        {
+            std::string guest="Guest CPUM (VCPU 0) state:\neip=80364f91 esp=0000e5d0\n"
+                "cs={0008 base=0000000000000000 limit=ffffffff flags=0000c09b} dr0=00000000 dr1=00000000\n";
+            for(std::string name:{"ds","es","fs","gs","ss"})
+                guest+=name+"={0010 base=00000000 limit=ffffffff flags=0000c093}\n";
+            guest+="gdtr=0000000080a96000:03ff idtr=0000000080a96400:07ff\n"
+                   "ldtr={0000 base=00000000 limit=00000000 flags=00000000}\n"
+                   "tr  ={0028 base=80a93000 limit=000020ab flags=0000008b}\n"
+                   "SysEnter={cs=0008 eip=00000000 esp=00000000}\n";
+            Fake packets;
+            packets.input="+";
+            for(size_t pos=0;pos<guest.size();pos+=4)
+                packets.input+=consolePacket(guest.substr(pos,4));
+            packets.input+=rsp::frame("OK")+"+"+rsp::frame("12");
+            rsp::Client cpu(packets);
+            std::string response;
+            CHECK(cpu.monitorCommand("info cpumguest verbose",response));
+            rsp::MonitorRegisters recovered;
+            CHECK(rsp::parseGuestContext(response,0x80364f91,recovered));
+            CHECK(recovered.at("cs_attr")=="0000c09b" && recovered.at("tr")=="0028");
+            CHECK(recovered.at("gdtr_lim")=="03ff" && recovered.at("idtr_base")=="0000000080a96400");
+            CHECK(!rsp::parseGuestContext(response,0x4f91,recovered));
+            CHECK(!rsp::parseGuestContext(response.substr(0,response.find("tr  =")),0x80364f91,recovered));
+            CHECK(!rsp::parseGuestContext("error: VERR_FILE_NOT_FOUND",0x80364f91,recovered));
+            CHECK(cpu.request("m1000,1",response) && response=="12");
+        }
         Fake monitor;
         monitor.input = "+" + consolePacket(monitorText.substr(0, 24)) +
             consolePacket(monitorText.substr(24)) + rsp::frame("OK");

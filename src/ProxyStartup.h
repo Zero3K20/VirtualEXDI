@@ -21,7 +21,8 @@ inline bool sameOption(const wchar_t* text, const wchar_t* option, bool prefix=f
 inline bool isExdiLaunch(int count, const wchar_t* const* args, bool allowCommands=false) {
     bool match=false;
     for(int i=1;i<count;++i) {
-        if (!allowCommands && (sameOption(args[i],L"-c") || sameOption(args[i],L"-cf") ||
+        if (!allowCommands && (sameOption(args[i],L"-b") || sameOption(args[i],L"-d") ||
+            sameOption(args[i],L"-c") || sameOption(args[i],L"-cf") ||
             sameOption(args[i],L"-cfr"))) return false;
         if (sameOption(args[i],L"-kx") && i+1<count) {
             match=sameOption(args[++i],

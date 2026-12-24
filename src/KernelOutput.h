@@ -114,7 +114,7 @@ class KernelOutput {
         };
         const char* api=lookup(mem,symbols,now,false);
         const char* pdb=api?lookup(mem,symbols,now,true):nullptr;
-        const char* raw=pdb?discoverPrint(reader,now):nullptr;
+        const char* raw=pdb?discoverPrint(reader,now,nullptr,nullptr,channel.pcrBase()):nullptr;
         const bool first=!cursor.valid();
         if (raw || !collectPrint(cursor,now,reader,data,lost)) {
             char detail[320];
@@ -204,6 +204,8 @@ public:
         if (streaming) channel.start(cursor);
         else warning(ctl,"Live KdPrint channel unavailable. Collecting at stops.");
     }
+    uint32_t pendingBugCheck() const { return channel.pendingBugCheck(); }
+    void acknowledgeBugCheck() { channel.signalBugCheck(0); }
     bool polling() const { return streaming; }
     void pump(IDebugControl* ctl,IDebugClient* client=nullptr) {
         if (!live()) { drain(ctl,client); return; }

@@ -156,6 +156,72 @@ inline bool parseMonitorDword(const MonitorRegisters& registers, const std::stri
     value = static_cast<uint32_t>(parsed);
     return true;
 }
+// VirtualBox "info cpumguest verbose" uses structured descriptors rather
+// than the flat names returned by IMachineDebugger. Accept only a complete
+// x86 snapshot matching the stopped RSP instruction pointer.
+inline bool parseGuestContext(std::string text, uint64_t pc, MonitorRegisters& output) {
+    if (text.find("error:")!=std::string::npos) return false;
+    std::transform(text.begin(),text.end(),text.begin(),
+                   [](unsigned char c){return static_cast<char>(std::tolower(c));});
+    auto end=text.find("sysenter");
+    if (end!=std::string::npos) text.resize(end);
+    MonitorRegisters regs;
+    auto take=[&](size_t& pos,const std::string& key) {
+        const size_t first=pos;
+        while (pos<text.size() && nibble(text[pos])>=0) ++pos;
+        regs[key]=text.substr(first,pos-first);
+        uint32_t value=0;
+        return parseMonitorDword(regs,key,value);
+    };
+    auto expect=[&](size_t& pos,const char* literal) {
+        pos=text.find_first_not_of(" \t",pos);
+        if (pos==std::string::npos || text.compare(pos,std::char_traits<char>::length(literal),literal)) return false;
+        pos+=std::char_traits<char>::length(literal);
+        return true;
+    };
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines,line)) {
+        auto start=line.find_first_not_of(" \t");
+        if (start==std::string::npos) continue;
+        line.erase(0,start);
+        const auto brace=line.find("={");
+        if (brace!=std::string::npos) {
+            const auto close=line.find('}',brace);
+            if (close==std::string::npos) return false;
+            line.erase(0,close+1);
+        }
+        MonitorRegisters flat;
+        parseMonitorRegisters(line,flat);
+        for (const auto& entry:flat) {
+            const auto& name=entry.first;
+            if (name=="eip" || name=="rip" || name.substr(0,2)=="cr" || name.substr(0,2)=="dr") {
+                if (!regs.insert(entry).second) return false;
+            }
+        }
+    }
+    uint32_t ip=0;
+    if ((!parseMonitorDword(regs,"eip",ip) && !parseMonitorDword(regs,"rip",ip)) || ip!=pc) return false;
+    for (std::string name:{"cs","ss","ds","es","fs","gs","ldtr","tr","gdtr","idtr"}) {
+        size_t pos=0;
+        for (;;) {
+            pos=text.find(name,pos);
+            if (pos==std::string::npos) return false;
+            const bool boundary=!pos || std::isspace(static_cast<unsigned char>(text[pos-1]));
+            pos+=name.size();
+            if (boundary && expect(pos,"=")) break;
+        }
+        if (name=="gdtr" || name=="idtr") {
+            if (!take(pos,name+"_base") || !expect(pos,":") || !take(pos,name+"_lim") ||
+                (pos<text.size() && !std::isspace(static_cast<unsigned char>(text[pos])))) return false;
+        } else if (!expect(pos,"{") || !take(pos,name) ||
+                   !expect(pos,"base=") || !take(pos,name+"_base") ||
+                   !expect(pos,"limit=") || !take(pos,name+"_lim") ||
+                   !expect(pos,"flags=") || !take(pos,name+"_attr") || !expect(pos,"}")) return false;
+    }
+    output.swap(regs);
+    return true;
+}
 inline bool parseMonitorSse(const MonitorRegisters& registers, const std::string& name,
                             std::array<uint32_t, 4>& words) {
     auto it = registers.find(name);
@@ -376,6 +442,8 @@ public:
 class Client {
     Stream& stream;
     bool healthy = true;
+    bool negotiating = false;
+    std::string greeting;
     size_t packetSize = 1024;
     std::string error;
     std::string stopNotification;
@@ -438,6 +506,16 @@ class Client {
                 record("RX packet checksum mismatch; TX NAK -");
                 if (!stream.sendAll("-") || !stream.receive(c)) return fail("Checksum retry failed");
                 continue;
+            }
+            // VBox can disconnect before our ACK, even after a complete
+            // checksummed console packet. Preserve the boot diagnostic first.
+            if (negotiating && wire.size()>1 && wire[0]=='O' && wire.size()<=257) {
+                std::vector<uint8_t> bytes;
+                if (decodeHex(wire.substr(1),bytes) && greeting.size()+bytes.size()<=256) {
+                    greeting.append(bytes.begin(),bytes.end());
+                    if (greeting.find("error: Invalid CPU mode")!=std::string::npos)
+                        return fail("VirtualBox rejected attach: Invalid CPU mode");
+                }
             }
             if (!stream.sendAll("+")) return fail("Cannot ACK response");
             if (!decodePayload(wire, out)) return fail("Unsupported or invalid RSP encoding");
@@ -512,7 +590,9 @@ public:
             earlyReplies.pop_front();
         } else {
             char first = ack;
-            for (unsigned i = 0; i < 64; ++i) {
+            // VirtualBox may split a single printf into many small O packets.
+            const unsigned packetLimit=captureConsole ? 4096u : 64u;
+            for (unsigned i = 0; i < packetLimit; ++i) {
                 if (!packet(first, response)) return false;
                 // A stop notification may race with an ordinary command reply.
                 // Both '?' and 's' expect the stop itself as their reply.
@@ -631,7 +711,11 @@ public:
             "qSupported:multiprocess+;swbreak+;hwbreak+;qRelocInsn+;fork-events+;"
             "vfork-events+;exec-events+;vContSupported+;QThreadEvents+;QThreadOptions+;"
             "no-resumed+;memory-tagging+;xmlRegisters=" + registerXml + ";error-message+";
-        if (!request(query, features)) return false;
+        greeting.clear();
+        negotiating=true;
+        const bool supported=request(query, features);
+        negotiating=false;
+        if (!supported) return false;
         auto p = features.find("PacketSize=");
         if (p != std::string::npos) {
             p += 11;
@@ -648,6 +732,22 @@ public:
         }
         stopNotification.clear();
         return true;
+    }
+    // Only reconnect during initial negotiation. Never replay a run,
+    // write or step after losing an established connection.
+    template<class Reopen>
+    bool attachDuringBoot(std::string& features,std::string& stop,
+                          const std::string& layout,Reopen reopen) {
+        for (unsigned attempt=0;;++attempt) {
+            if (initialize(features,stop,layout)) return true;
+            if (greeting.find("error: Invalid CPU mode")==std::string::npos ||
+                attempt>=100 || !reopen(attempt)) return false;
+            healthy=true;
+            earlyReplies.clear();
+            stopNotification.clear();
+            features.clear();
+            stop.clear();
+        }
     }
     bool readTargetXml(std::string& xml) {
         xml.clear();

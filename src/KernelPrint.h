@@ -6,6 +6,49 @@
 #include "KdVersion.h"
 
 namespace exdi {
+// ReactOS x86 exposes KiBugCheckData[5] through the 64-bit KDBG
+// layout. Only the pointer slot is 64-bit. Each guest word is 32-bit.
+struct BugCheckWatch {
+    uint32_t address=0;
+    bool latched=false;
+    template<class Reader>
+    uint32_t locate(Reader read,uint32_t pcr) const {
+        kd::VersionBlock version;
+        std::vector<uint8_t> bytes;
+        auto copy=[&](uint64_t addr,size_t count,std::vector<uint8_t>& out){
+            if(addr+count>0x100000000ULL)return false;
+            out.resize(count);
+            return read(static_cast<uint32_t>(addr),out.data(),static_cast<uint32_t>(count));
+        };
+        if(!kd::discoverX86VersionBlock(copy,version,bytes,pcr))return 0;
+        uint32_t header=0,ptr=0;
+        if(!read(version.debuggerDataList,&header,4) || header<0x80000000u ||
+           (header&3u) || !copy(header,0x90,bytes) || kd::read32(bytes,16)!=0x4742444bu ||
+           kd::read32(bytes,20)<0x90 || kd::read32(bytes,20)>65536 ||
+           kd::read32(bytes,24)!=version.kernelBase ||
+           kd::read32(bytes,0x48)!=version.loadedModuleList ||
+           !kd::isKernelPointer(kd::read64(bytes,0x88),ptr) || (ptr&3u) ||
+           ptr>0xffffffecu)return 0;
+        return ptr;
+    }
+    template<class Reader>
+    uint32_t poll(Reader read,uint32_t pcr) {
+        if(!address)address=locate(read,pcr);
+        uint32_t code=0;
+        if(!address || !read(address,&code,4)) { address=0; return 0; }
+        if(!code) { latched=false; return 0; }
+        if(latched)return 0;
+        // Revalidate after a restart before asking WinDbg to interrupt.
+        uint32_t confirm=0;
+        if(locate(read,pcr)!=address || !read(address,&confirm,4) || confirm!=code) {
+            address=0;
+            return 0;
+        }
+        latched=true;
+        return code;
+    }
+};
+
 struct PrintCursor {
     uint32_t base=0, size=0, write=0, wraps=0;
     bool valid() const {
@@ -51,7 +94,7 @@ struct PrintFields {
 // addresses, while the dynamic slots and both cursor slots are pointers.
 template<class Reader>
 const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=nullptr,
-                          bool* versionFound=nullptr) {
+                          bool* versionFound=nullptr,uint32_t pcr=kd::X86_PCR_ADDRESS) {
     kd::VersionBlock version;
     std::vector<uint8_t> block;
     auto bytes=[&](uint64_t address,size_t n,std::vector<uint8_t>& out) {
@@ -59,7 +102,7 @@ const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=
         out.resize(n);
         return read(static_cast<uint32_t>(address),out.data(),static_cast<uint32_t>(n));
     };
-    const bool found=kd::discoverX86VersionBlock(bytes,version,block);
+    const bool found=kd::discoverX86VersionBlock(bytes,version,block,pcr);
     if (versionFound) *versionFound=found;
     if (!found) return "KPCR/KD version";
     uint32_t kdbg=0;
@@ -163,6 +206,7 @@ bool samplePrint(const PrintFields& fields,Reader read,PrintCursor& cursor,
 // A reboot temporarily removes the boot KPCR. Retire the old cursor even
 // when the new kernel reuses exactly the same buffer and write address.
 struct PrintPoller {
+    uint32_t pcr=kd::X86_PCR_ADDRESS;
     PrintFields fields;
     unsigned delay=5;
     bool kernelMissing=false;
@@ -172,7 +216,7 @@ struct PrintPoller {
         bool versionFound=true;
         PrintCursor initial;
         const bool discoveryFailed=!fields.write &&
-            discoverPrint(read,initial,&fields,&versionFound);
+            discoverPrint(read,initial,&fields,&versionFound,pcr);
         PrintCursor next=kernelMissing?PrintCursor{}:cursor;
         if (discoveryFailed || !samplePrint(fields,read,next,data,lost)) {
             if (!versionFound) kernelMissing=true;
