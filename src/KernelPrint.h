@@ -10,6 +10,8 @@ namespace exdi {
 // layout. Only the pointer slot is 64-bit. Each guest word is 32-bit.
 struct BugCheckRecord {
     uint32_t words[5]{};
+    uint32_t context=0;
+    uint32_t contextIp=0;
     bool valid() const { return words[0]!=0; }
 };
 
@@ -18,7 +20,7 @@ struct BugCheckWatch {
     uint32_t address=0;
     bool latched=false;
     template<class Reader>
-    uint32_t locate(Reader read,uint32_t pcr) const {
+    uint32_t locate(Reader read,uint32_t pcr,uint32_t* saved=nullptr) const {
         kd::VersionBlock version;
         std::vector<uint8_t> bytes;
         auto copy=[&](uint64_t addr,size_t count,std::vector<uint8_t>& out){
@@ -35,18 +37,39 @@ struct BugCheckWatch {
            kd::read32(bytes,0x48)!=version.loadedModuleList ||
            !kd::isKernelPointer(kd::read64(bytes,0x88),ptr) || (ptr&3u) ||
            ptr>0xffffffecu)return 0;
+        // KDDEBUGGER_DATA64.SavedContext is a pointer to the CONTEXT itself.
+        if(saved)kd::isKernelPointer(kd::read64(bytes,0x28),*saved);
         return ptr;
     }
     template<class Reader>
-    BugCheckRecord stopped(Reader read,uint32_t pcr) {
+    BugCheckRecord stopped(Reader read,uint32_t pcr,uint32_t liveSp=0) {
         // Read again after the actual stop. The running sample can precede
         // the parameter stores, and its mailbox may already be acknowledged.
-        const auto ptr=locate(read,pcr);
+        uint32_t saved=0;
+        const auto ptr=locate(read,pcr,&saved);
         BugCheckRecord record;
         if(!ptr || !read(ptr,record.words,20))return {};
         if(!record.valid()){ reported=latched=false; return {}; }
         if(reported)return {};
         reported=latched=true;
+        // ReactOS KeBugCheckWithTf saves a local i386 CONTEXT. It can
+        // leave ContextFlags unset. Validate the stack and control fields
+        // instead, and never use a user-mode or stale off-stack record.
+        constexpr uint32_t size=0x2cc;
+        if(liveSp>=0x80000000u && saved>=liveSp && saved-liveSp<=0x10000u &&
+           !(saved&3u) && saved<=0xffffffffu-size){
+            std::vector<uint8_t> frame(size);
+            if(read(saved,frame.data(),size)){
+                const auto ip=kd::read32(frame,0xb8), sp=kd::read32(frame,0xc4);
+                const auto cs=kd::read16(frame,0xbc), ss=kd::read16(frame,0xc8);
+                if(ip>=0x80000000u && ip!=0xffffffffu && sp>=saved+size &&
+                   sp-liveSp<=0x10000u && !(sp&3u) && cs && !(cs&3) &&
+                   ss && !(ss&3) && (kd::read32(frame,0xc0)&2u)){
+                    record.context=saved;
+                    record.contextIp=ip;
+                }
+            }
+        }
         return record;
     }
     template<class Reader>

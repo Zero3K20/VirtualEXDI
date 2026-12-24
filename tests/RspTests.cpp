@@ -60,6 +60,13 @@ int main() {
             CHECK(proxy.pendingBugCheck()==0xdeadbeef);
             proxy.signalBugCheck(0);
             CHECK(!server.pendingBugCheck());
+            server.publishContext(0xaeeca6c4,0x804b4648);
+            CHECK(proxy.pendingContext()==0xaeeca6c4 && proxy.contextIp()==0x804b4648);
+            CHECK(!proxy.claimContext(0xaeeca6c8));
+            CHECK(proxy.claimContext(0xaeeca6c4) && !proxy.claimContext(0xaeeca6c4));
+            server.publishContext(0xaeeca6c4,0x804b4648);
+            server.publishContext(0);
+            CHECK(!proxy.pendingContext() && !proxy.contextIp());
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()+1));
             CHECK(watcher.debuggerPid()==GetCurrentProcessId());
@@ -381,6 +388,34 @@ int main() {
             exdi::BugCheckWatch attach;
             CHECK(attach.stopped(load,pcr).words[0]==0x7e);
             CHECK(!attach.poll(load,pcr));
+            // Stack addresses and KDBG pointer from the 0x1a trace.
+            // The log did not contain the CONTEXT bytes. Model CaptureRest.
+            const uint32_t saved=0xaeeca6c4, liveSp=0xaeec9d78;
+            auto snapshot=[&](){
+                exdi::BugCheckWatch watch;
+                return watch.stopped(load,pcr,liveSp);
+            };
+            store32(block+0x28,saved);
+            CHECK(snapshot().valid() && !snapshot().context);
+            for(uint32_t n=0;n<0x2cc;n+=4)store32(saved+n,0);
+            store32(saved+0xb4,0xaeeca9b8);
+            store32(saved+0xb8,0x804b4648);
+            store32(saved+0xbc,8);
+            store32(saved+0xc0,0x202);
+            store32(saved+0xc4,0xaeeca9a0);
+            store32(saved+0xc8,0x10);
+            CHECK(snapshot().context==saved && snapshot().contextIp==0x804b4648);
+            store32(saved+0xbc,0x1b);
+            CHECK(snapshot().valid() && !snapshot().context);
+            store32(saved+0xbc,8);
+            store32(saved+0xc4,liveSp);
+            CHECK(!snapshot().context);
+            store32(saved+0xc4,0xaeeca9a0);
+            store32(block+0x2c,0x12345678);
+            CHECK(!snapshot().context);
+            store32(block+0x2c,0);
+            store32(0x80511000,0);
+            CHECK(!snapshot().valid() && !snapshot().context);
             store32(block+480,0x80500000);
             store32(block+488,0x80508000);
             store32(block+496,0x80510000);

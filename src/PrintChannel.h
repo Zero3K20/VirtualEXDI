@@ -15,6 +15,7 @@ class PrintChannel {
         volatile LONG resumePath; // diagnostic only, never controls execution
         volatile LONG debuggerPid; // WinDbg claims this connection once
         volatile LONG bugCheck;
+        volatile LONG savedContext, savedIp;
         volatile LONG discovery;
         volatile LONG pcr;
         volatile LONG kernel; // published only after successful VDKG
@@ -40,7 +41,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v7.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v8.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -103,6 +104,21 @@ public:
         if (!box) return AttachStop::Unknown;
         return InterlockedCompareExchange(&box->retired,0,0)
             ?AttachStop::Retired:AttachStop::Initial;
+    }
+    void publishContext(uint32_t address,uint32_t ip=0) {
+        if(!box)return;
+        InterlockedExchange(&box->savedIp,static_cast<LONG>(ip));
+        InterlockedExchange(&box->savedContext,static_cast<LONG>(address));
+    }
+    uint32_t contextIp() const {
+        return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->savedIp,0,0)):0;
+    }
+    uint32_t pendingContext() const {
+        return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->savedContext,0,0)):0;
+    }
+    bool claimContext(uint32_t address) {
+        return box && address && static_cast<uint32_t>(InterlockedCompareExchange(
+            &box->savedContext,0,static_cast<LONG>(address)))==address;
     }
     void signalBugCheck(uint32_t code) {
         if(box)InterlockedExchange(&box->bugCheck,static_cast<LONG>(code));

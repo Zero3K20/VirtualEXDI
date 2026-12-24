@@ -82,6 +82,34 @@ void logBugCheck(IDebugControl* control) {
     logResult(message,hr);
 }
 
+// Select a debugger register context only. Never write the saved register
+// values back through EXDI or change the real stop PC used by Run and Step.
+void selectCrashContext(IDebugClient* client,IDebugControl* control,exdi::KernelOutput& output) {
+    const auto address=output.pendingContext();
+    const auto expected=output.contextIp();
+    if(address<0x80000000u || (address&3u) || !expected)return;
+    ULONG status=0;
+    if(control->GetExecutionStatus(&status)!=S_OK || status!=DEBUG_STATUS_BREAK ||
+       !output.claimContext(address))return;
+    char command[48];
+    _snprintf_s(command,sizeof(command),_TRUNCATE,".cxr 0x%08X",static_cast<unsigned>(address));
+    const HRESULT hr=control->Execute(DEBUG_OUTCTL_IGNORE,command,DEBUG_EXECUTE_NOT_LOGGED);
+    logResult(command,hr);
+    ULONG64 selected=0;
+    IDebugSymbols* symbols=nullptr;
+    if(hr==S_OK && client->QueryInterface(__uuidof(IDebugSymbols),reinterpret_cast<void**>(&symbols))==S_OK){
+        const HRESULT scope=symbols->GetScope(&selected,nullptr,nullptr,0);
+        symbols->Release();
+        if(scope!=S_OK)selected=0;
+    }
+    if(static_cast<uint32_t>(selected)==expected)
+        control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
+            "[ExdiVBox] Selected saved bug-check context (%s).\n",command);
+    else
+        control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_WARNING,
+            "[ExdiVBox] Saved context available. Run %s before !analyze -v.\n",command);
+}
+
 bool requestedInitialBreak(IDebugControl* control) {
     ULONG options=0;
     return control->GetEngineOptions(&options)==S_OK &&
@@ -295,6 +323,8 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
                 continue;
             }
         }
+        if(stopped && !startup && output.kernelBase() && output.pendingContext() &&
+           matchingTarget(client,control))selectCrashContext(client,control,output);
         const bool inspect=stopped && (events->pendingBreak || !wasStopped);
         const bool target=completed || (inspect && matchingTarget(client,control));
         if (target && !startup) {

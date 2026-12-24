@@ -57,18 +57,22 @@ class GdbBackend {
     uint32_t guestPcr=kd::X86_PCR_ADDRESS;
     exdi::BugCheckWatch crash;
     exdi::BugCheckRecord crashStop;
-    exdi::BugCheckRecord captureCrash() {
+    exdi::BugCheckRecord captureCrash(const rsp::Registers& snapshot) {
         auto read=[this](uint32_t addr,void* dest,uint32_t size){
             std::vector<uint8_t> bytes;
             if(!client.read(addr,size,bytes) || bytes.size()!=size)return false;
             std::memcpy(dest,bytes.data(),size);
             return true;
         };
-        auto record=crash.stopped(read,guestPcr);
+        const auto sp=snapshot.find("esp");
+        auto record=crash.stopped(read,guestPcr,sp==snapshot.end()?0:static_cast<uint32_t>(sp->second));
         if(record.valid()){
             std::string line="Stopped KiBugCheckData";
             for(auto word:record.words)line+=" 0x"+rsp::hex(word);
             traceAscii(line);
+            if(record.context)traceAscii("KDBG SavedContext=0x"+rsp::hex(record.context)+
+                " EIP=0x"+rsp::hex(record.contextIp));
+            else trace(L"No validated KDBG SavedContext, keeping live registers");
         }
         return record;
     }
@@ -219,8 +223,11 @@ public:
         if(running)return;
         guestPcr=pcr;
         if(!crashStop.valid() && prints.attachStop()==exdi::AttachStop::Initial){
-            crashStop=captureCrash();
-            if(crashStop.valid())prints.retireAttach();
+            crashStop=captureCrash(regs);
+            if(crashStop.valid()){
+                prints.retireAttach();
+                prints.publishContext(crashStop.context,crashStop.contextIp);
+            }
         }
         prints.publishKernel(base,pcr);
     }
@@ -283,7 +290,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.29: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.30: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -526,6 +533,7 @@ public:
             return runResult;
         }
         crashStop={};
+        prints.publishContext(0);
         regs.swap(fresh);
         lastPc=regs.at(x64?"rip":"eip");
         pc=lastPc;
@@ -561,6 +569,7 @@ public:
         }
         prints.retireAttach();
         crashStop={};
+        prints.publishContext(0);
         interruptPending=false;
         prints.signalBugCheck(0);
         crash.address=0;
@@ -611,7 +620,7 @@ public:
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
                 if(stopped && prints.kernelBase()){
-                    try { record=captureCrash(); }
+                    try { record=captureCrash(freshRegisters); }
                     catch(...) { trace(L"Could not sample halted KiBugCheckData"); }
                 }
                 // Do not hold up Halt while flushing hundreds of live-read log entries.
@@ -630,6 +639,7 @@ public:
                     }
                     runResult=result;
                     running=false;
+                    if(stopped)prints.publishContext(record.context,record.contextIp);
                 }
                 stateChanged.notify_all();
                 if(!stopped)trace(L"GDB run-control connection failed",result);
