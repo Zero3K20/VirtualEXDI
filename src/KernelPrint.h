@@ -51,7 +51,7 @@ struct PrintFields {
 // addresses, while the dynamic slots and both cursor slots are pointers.
 template<class Reader>
 const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=nullptr,
-                          bool* versionFound=nullptr) {
+                          bool* versionFound=nullptr,uint32_t pcr=kd::X86_PCR_ADDRESS) {
     kd::VersionBlock version;
     std::vector<uint8_t> block;
     auto bytes=[&](uint64_t address,size_t n,std::vector<uint8_t>& out) {
@@ -59,7 +59,7 @@ const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=
         out.resize(n);
         return read(static_cast<uint32_t>(address),out.data(),static_cast<uint32_t>(n));
     };
-    const bool found=kd::discoverX86VersionBlock(bytes,version,block);
+    const bool found=kd::discoverX86VersionBlock(bytes,version,block,pcr);
     if (versionFound) *versionFound=found;
     if (!found) return "KPCR/KD version";
     uint32_t kdbg=0;
@@ -163,6 +163,7 @@ bool samplePrint(const PrintFields& fields,Reader read,PrintCursor& cursor,
 // A reboot temporarily removes the boot KPCR. Retire the old cursor even
 // when the new kernel reuses exactly the same buffer and write address.
 struct PrintPoller {
+    uint32_t pcr=kd::X86_PCR_ADDRESS;
     PrintFields fields;
     unsigned delay=5;
     bool kernelMissing=false;
@@ -172,7 +173,7 @@ struct PrintPoller {
         bool versionFound=true;
         PrintCursor initial;
         const bool discoveryFailed=!fields.write &&
-            discoverPrint(read,initial,&fields,&versionFound);
+            discoverPrint(read,initial,&fields,&versionFound,pcr);
         PrintCursor next=kernelMissing?PrintCursor{}:cursor;
         if (discoveryFailed || !samplePrint(fields,read,next,data,lost)) {
             if (!versionFound) kernelMissing=true;

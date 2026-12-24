@@ -54,8 +54,10 @@ class GdbBackend {
     rsp::Client client{stream};
     rsp::PageCache cache;
     exdi::PrintChannel prints;
+    uint32_t guestPcr=kd::X86_PCR_ADDRESS;
     bool waitWithOutput(std::string& stop) {
         exdi::PrintPoller poller;
+        poller.pcr=guestPcr;
         auto read=[this](uint32_t addr,void* dest,uint32_t n) {
             std::vector<uint8_t> bytes;
             while(n) {
@@ -178,7 +180,11 @@ public:
         if(runThread.joinable())runThread.join();
     }
     const exdi::PrintChannel& sessionChannel() const { return prints; }
-    void publishKernel(uint32_t base){prints.publishKernel(base);}
+    void beginDiscovery(){prints.beginDiscovery();}
+    void publishKernel(uint32_t base,uint32_t pcr){
+        guestPcr=pcr;
+        prints.publishKernel(base,pcr);
+    }
     bool is64()const{return x64;}
     HRESULT ensure(){
         if(attached)return S_OK;
@@ -229,7 +235,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.25: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.26: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

@@ -50,8 +50,12 @@ int main() {
             exdi::PrintChannel server,proxy,watcher;
             CHECK(server.connect(key,true) && proxy.connect(key,false));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
-            server.publishKernel(0x80800000);
             CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
+            server.beginDiscovery();
+            CHECK(proxy.publishDebugger(GetCurrentProcessId()));
+            CHECK(!proxy.kernelBase());
+            server.publishKernel(0x80800000,0x82a01000);
+            CHECK(proxy.pcrBase()==0x82a01000);
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()+1));
             CHECK(watcher.debuggerPid()==GetCurrentProcessId());
@@ -272,6 +276,34 @@ int main() {
             }, version, discoveredBytes));
         CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
 
+        // Reproduce a failed mffdff034,4 with a relocated x86 PCR. The
+        // alternate addresses are synthetic, not inferred from a failed read.
+        {
+            constexpr uint32_t pcr=0x82a01000, gdt=0x83000000;
+            bool validSelf=true;
+            uint8_t access=0x93;
+            auto read=[&](uint64_t address,size_t count,std::vector<uint8_t>& out){
+                if (address==gdt+0x30 && count==8)
+                    out={0xff,0x0f,0x00,0x10,0xa0,access,0x40,0x82};
+                else if (address==pcr+0x1c && count==4)
+                    out={0,0x10,0xa0,static_cast<uint8_t>(validSelf?0x82:0)};
+                else if (address==pcr+0x34 && count==4) out=pcrPointer;
+                else if (address==0x808973b8 && count==versionBlock.size()) out=versionBlock;
+                else return false;
+                return true;
+            };
+            CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes));
+            CHECK(kd::x86PcrFromGdt(read,gdt,0x3ff)==pcr);
+            CHECK(kd::discoverX86VersionBlock(read,version,discoveredBytes,pcr));
+            CHECK(version.kernelBase==0x80800000 && discoveredBytes==versionBlock);
+            validSelf=false;
+            CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes,pcr));
+            CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes,0x7ffde000));
+            CHECK(!kd::x86PcrFromGdt(read,gdt,0x36));
+            access=0xf3;
+            CHECK(!kd::x86PcrFromGdt(read,gdt,0x3ff));
+        }
+
         // KPCR, version, list, signature and size from the x86 ReactOS
         // 2f40c31 trace. Print fields are synthetic (the log truncates KDBG).
         {
@@ -339,6 +371,15 @@ int main() {
             store32(0x80510004,0);
             store32(0x80510000,0x80520004);
             store32(0x80520000,0x74736574);
+            store32(0x82a0101c,0x82a01000);
+            store32(0x82a01034,0x806014a0);
+            memory.erase(0xffdff034);
+            exdi::PrintPoller relocated;
+            relocated.pcr=0x82a01000;
+            exdi::PrintCursor relocatedCursor;
+            CHECK(relocated.poll(load,relocatedCursor,delta,dropped)==exdi::PrintPoller::Result::Publish);
+            CHECK(delta=="test");
+            store32(0xffdff034,0x806014a0);
             exdi::PrintCursor live;
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="test");
             unsigned reads=0;

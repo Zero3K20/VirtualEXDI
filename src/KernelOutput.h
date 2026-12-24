@@ -114,7 +114,7 @@ class KernelOutput {
         };
         const char* api=lookup(mem,symbols,now,false);
         const char* pdb=api?lookup(mem,symbols,now,true):nullptr;
-        const char* raw=pdb?discoverPrint(reader,now):nullptr;
+        const char* raw=pdb?discoverPrint(reader,now,nullptr,nullptr,channel.pcrBase()):nullptr;
         const bool first=!cursor.valid();
         if (raw || !collectPrint(cursor,now,reader,data,lost)) {
             char detail[320];
