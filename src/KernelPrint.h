@@ -12,6 +12,27 @@ struct BugCheckRecord {
     uint32_t words[5]{};
     uint32_t context=0;
     uint32_t contextIp=0;
+    // Consecutive i386 CONTEXT fields from SegGs through SegSs.
+    uint32_t core[16]{};
+    uint64_t eventPc(uint64_t live) const { return context?contextIp:live; }
+    bool savedRegister(const char* name,uint32_t& value) const {
+        static const char* const names[]={"gs","fs","es","ds","edi","esi","ebx","edx",
+                                          "ecx","eax","ebp","eip","cs","eflags","esp","ss"};
+        if(!context || !name)return false;
+        for(unsigned i=0;i<16;i++){
+            if(std::strcmp(names[i],name))continue;
+            value=core[i];
+            return true;
+        }
+        return false;
+    }
+    bool unchanged(const char* const* keys,const uint64_t* values,size_t count) const {
+        for(size_t i=0;i<count;i++){
+            uint32_t saved=0;
+            if(!savedRegister(keys[i],saved) || values[i]!=saved)return false;
+        }
+        return true;
+    }
     bool valid() const { return words[0]!=0; }
 };
 
@@ -65,6 +86,12 @@ struct BugCheckWatch {
                 if(ip>=0x80000000u && ip!=0xffffffffu && sp>=saved+size &&
                    sp-liveSp<=0x10000u && !(sp&3u) && cs && !(cs&3) &&
                    ss && !(ss&3) && (kd::read32(frame,0xc0)&2u)){
+                    for(unsigned i=0;i<16;i++){
+                        const auto offset=0x8cu+4*i;
+                        // RtlCaptureContext stores selectors as words.
+                        record.core[i]=(i<4 || i==12 || i==15)
+                            ?kd::read16(frame,offset):kd::read32(frame,offset);
+                    }
                     record.context=saved;
                     record.contextIp=ip;
                 }

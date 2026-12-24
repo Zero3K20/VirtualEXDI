@@ -405,6 +405,26 @@ int main() {
             store32(saved+0xc4,0xaeeca9a0);
             store32(saved+0xc8,0x10);
             CHECK(snapshot().context==saved && snapshot().contextIp==0x804b4648);
+            // 0.3.30 reported the live Cp16550ReadLsr PC after .cxr.
+            // Replay the next trace with modeled core registers.
+            const uint32_t saved2=0xaee836c4;
+            store32(block+0x28,saved2);
+            for(uint32_t n=0;n<0x2cc;n+=4)store32(saved2+n,0);
+            const char* names[]={"gs","fs","es","ds","edi","esi","ebx","edx",
+                                 "ecx","eax","ebp","eip","cs","eflags","esp","ss"};
+            uint64_t expected[]={0,0x30,0x23,0x23,4,5,6,7,8,9,0xaee839b8,0x804b4648,8,0x202,0xaee839a0,0x10};
+            for(unsigned i=0;i<16;i++)store32(saved2+0x8c+4*i,static_cast<uint32_t>(expected[i]));
+            store32(saved2+0xbc,0xcccc0008);
+            exdi::BugCheckWatch again;
+            const auto view=again.stopped(load,pcr,0xaee82d78);
+            CHECK(view.eventPc(0x803bdf91)==0x804b4648 && view.unchanged(names,expected,16));
+            expected[14]=0xaee82d78;
+            CHECK(!view.unchanged(names,expected,16));
+            uint32_t value=0;
+            CHECK(view.savedRegister("esp",value) && value==0xaee839a0);
+            CHECK(!view.savedRegister("cr3",value));
+            CHECK(exdi::BugCheckRecord{}.eventPc(0x803bdf91)==0x803bdf91);
+            store32(block+0x28,saved);
             store32(saved+0xbc,0x1b);
             CHECK(snapshot().valid() && !snapshot().context);
             store32(saved+0xbc,8);
