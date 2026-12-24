@@ -23,6 +23,8 @@ class PrintChannel {
         PrintCursor cursor;
         uint32_t length, lost;
         char bytes[65536];
+        volatile LONG pathsReady;
+        char paths[4096];
     };
     HANDLE handle=nullptr;
     Box* box=nullptr;
@@ -42,7 +44,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v9.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v10.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -66,6 +68,23 @@ public:
         if (!box || !pid || !InterlockedCompareExchange(&box->discovery,0,0)) return false;
         const auto prior=InterlockedCompareExchange(&box->debuggerPid,static_cast<LONG>(pid),0);
         return !prior || static_cast<DWORD>(prior)==pid;
+    }
+    bool publishPaths(const char* paths) {
+        if(!box || !paths || !*paths || debuggerPid()!=GetCurrentProcessId() ||
+           std::strlen(paths)>=sizeof(box->paths))return false;
+        if(InterlockedCompareExchange(&box->pathsReady,1,0)!=0)return true;
+        std::memcpy(box->paths,paths,std::strlen(paths)+1);
+        InterlockedExchange(&box->pathsReady,2);
+        return true;
+    }
+    bool hasPaths() const {
+        return box && InterlockedCompareExchange(&box->pathsReady,0,0)==2;
+    }
+    std::string symbolPaths() const {
+        if(!hasPaths())return {};
+        std::string s(box->paths,sizeof(box->paths));
+        s.resize(std::strlen(s.c_str()));
+        return s;
     }
     DWORD debuggerPid() const {
         return box?static_cast<DWORD>(InterlockedCompareExchange(&box->debuggerPid,0,0)):0;

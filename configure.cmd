@@ -5,6 +5,7 @@ rem Change only the proxy startup behavior: configure.cmd --auto-resume 0 or 1
 set "KEY=HKLM\SOFTWARE\ExdiVBox"
 if /i "%~1"=="--debug-output" goto debugOutput
 if /i "%~1"=="--auto-resume" goto autoResume
+if /i "%~1"=="--kd-retries" goto kdRetries
 set "ARCH=%~1"
 if not defined ARCH set "ARCH=x86"
 if /i not "%ARCH%"=="x86" if /i not "%ARCH%"=="x64" (echo Guest architecture must be x86 or x64.& exit /b 2)
@@ -45,6 +46,12 @@ exit /b 2
 :saveOutput
 call :setSetting EXDIVBOX_DEBUG_OUTPUT "%SOURCE%" || exit /b 1
 echo Restart WinDbg to apply the new kernel output setting.
+exit /b 0
+
+:kdRetries
+if not "%~2"=="0" if not "%~2"=="1" (echo Usage: configure.cmd --kd-retries 0 or 1& exit /b 2)
+call :setSetting EXDIVBOX_KD_RETRIES "%~2" || exit /b 1
+echo ReactOS KD retry reduction=%~2. Restart WinDbg to apply.
 exit /b 0
 
 :autoResume

@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/KdRetry.h"
 #include "../src/SurrogateLifetime.h"
 #include "../src/ProxyStartup.h"
 #include "../src/KernelPrint.h"
@@ -51,9 +52,13 @@ int main() {
             CHECK(server.connect(key,true) && proxy.connect(key,false));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
+            CHECK(!proxy.publishPaths("too early"));
             server.beginDiscovery();
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.kernelBase());
+            CHECK(!server.hasPaths() && !proxy.publishPaths(""));
+            CHECK(proxy.publishPaths("D:/reactos/pdb") && server.hasPaths());
+            CHECK(proxy.publishPaths("later") && server.symbolPaths()=="D:/reactos/pdb");
             CHECK(!proxy.discoveryDeferred());
             server.deferDiscovery();
             CHECK(proxy.discoveryDeferred());
@@ -324,6 +329,64 @@ int main() {
                 return false;
             }, version, discoveredBytes));
         CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
+
+        {
+            using R=exdi::RetryResult;
+            constexpr uint32_t base=0x80800000, pcr=kd::X86_PCR_ADDRESS;
+            constexpr uint32_t address=base+0x3000;
+            std::vector<uint8_t> image(0x4000);
+            auto set=[&](size_t offset,uint32_t v){std::memcpy(image.data()+offset,&v,4);};
+            set(0,0x5a4d); set(60,0x80); set(0x80,0x4550); set(0x84,0x14c);
+            set(0x80+20,224); set(0x80+24,0x10b); set(0x80+80,0x26d000);
+            set(0x80+116,16); set(0x80+168,0x400); set(0x80+172,28);
+            set(0x40c,2); set(0x410,36); set(0x414,0x600);
+            set(0x600,0x53445352); set(0x604,42); set(0x614,1);
+            set(0x3000,20); image[0x3004]=1;
+            bool present=true;
+            int writes=0,lookups=0;
+            auto read=[&](uint32_t a,void* dest,uint32_t n){
+                if(!present)return false;
+                if(a==pcr+0x34 && n==4)std::memcpy(dest,pcrPointer.data(),4);
+                else if(a==0x808973b8 && n==versionBlock.size())std::memcpy(dest,versionBlock.data(),n);
+                else if(a>=base && uint64_t(a-base)+n<=image.size())std::memcpy(dest,image.data()+a-base,n);
+                else return false;
+                return true;
+            };
+            auto resolve=[&](const exdi::RetryImage& id,uint32_t v){
+                ++lookups;
+                CHECK(v==0x808973b8 && id.base==base);
+                return (id.id[0]==42 && id.id[16]==1)?address:0u;
+            };
+            auto write=[&](uint32_t a){
+                CHECK(a==address);
+                ++writes; image[0x3000]=1; return true;
+            };
+            exdi::RetryWatch watch;
+            CHECK(watch.check(pcr,read,resolve,write)==R::Applied);
+            CHECK(image[0x3004]==1 && writes==1);
+            CHECK(watch.check(pcr,read,resolve,write)==R::Pending && lookups==1);
+            present=false;
+            CHECK(watch.check(pcr,read,resolve,write)==R::Pending);
+            present=true; set(0x3000,0);
+            CHECK(watch.check(pcr,read,resolve,write)==R::Pending);
+            set(0x3000,20);
+            CHECK(watch.check(pcr,read,resolve,write)==R::Applied && writes==2 && lookups==2);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::Already);
+            set(0x3000,0x114);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::Unexpected);
+            set(0x3000,20); set(0x614,2);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::MissingSymbols);
+            set(0x614,1);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,[&](const auto&,uint32_t){
+                set(0x604,43);return address;
+            },write)==R::Unexpected);
+            set(0x604,42);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,[](uint32_t){return false;})==R::Failed);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,[](uint32_t){return true;})==R::Failed);
+            set(0x414,0xfffffff0);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::MissingImage);
+            CHECK(writes==2);
+        }
 
         // Reproduce a failed mffdff034,4 with a relocated x86 PCR. The
         // alternate addresses are synthetic, not inferred from a failed read.

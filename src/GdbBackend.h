@@ -12,6 +12,7 @@
 #include <thread>
 #include <chrono>
 #include "PrintChannel.h"
+#include "KdRetrySymbols.h"
 
 inline std::wstring env(const wchar_t* key){
     DWORD n=GetEnvironmentVariableW(key,nullptr,0);
@@ -79,6 +80,33 @@ class GdbBackend {
     }
     std::mutex liveRead;
     std::atomic<bool> interruptPending{false}, awaitingStop{false};
+    exdi::RetryWatch retries;
+    bool retryEnabled=false;
+    template<class Read>
+    void reduceRetries(Read read) noexcept {
+        if(!retryEnabled || !prints.hasPaths())return;
+        try {
+            auto resolve=[&](const exdi::RetryImage& image,uint32_t version){
+                return exdi::retrySymbol(image,version,prints.symbolPaths());
+            };
+            auto write=[this](uint32_t address){
+                std::lock_guard<std::mutex> guard(liveRead);
+                if(interruptPending || !client.ok() || !client.lastStopNotification().empty())return false;
+                const uint8_t one=1;
+                return client.write(address,&one,1);
+            };
+            using R=exdi::RetryResult;
+            switch(retries.check(guestPcr,read,resolve,write)){
+                case R::Applied: trace(L"ReactOS KdpDefaultRetries verified 20 -> 1");break;
+                case R::Already: trace(L"ReactOS KdpDefaultRetries already 1");break;
+                case R::MissingImage: trace(L"KD retries skipped: no x86 kernel RSDS");break;
+                case R::MissingSymbols: trace(L"KD retries skipped: no matching local ReactOS ntoskrnl.pdb and globals");break;
+                case R::Unexpected: trace(L"KD retries skipped: changed kernel or non-default value");break;
+                case R::Failed: trace(L"KD retry write or readback failed");break;
+                default: break;
+            }
+        } catch(...) { retryEnabled=false; trace(L"KD retry optimization unavailable"); }
+    }
     bool waitWithOutput(std::string& stop) {
         exdi::PrintPoller poller;
         poller.pcr=guestPcr;
@@ -99,6 +127,7 @@ class GdbBackend {
         // The run worker owns every receive. A stop racing an m reply is
         // deferred by Client::request and delivered by waitStop below.
         auto nextCheck=std::chrono::steady_clock::now();
+        auto nextRetry=nextCheck;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
               && stream.idle(prints.ready()?(std::min)(poller.delay,50u):20u)) {
@@ -130,6 +159,11 @@ class GdbBackend {
                     }
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
+                if(retryEnabled && prints.kernelBase() && now>=nextRetry && !crash.latched){
+                    reduceRetries(read);
+                    nextRetry=now+std::chrono::milliseconds(retries.done?150:50);
+                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                }
                 if(!prints.ready())continue;
                 auto cursor=prints.previous();
                 std::string data;
@@ -137,6 +171,7 @@ class GdbBackend {
                 const bool missing=poller.kernelMissing;
                 const auto result=poller.poll(read,cursor,data,lost);
                 if(!client.ok() || !client.lastStopNotification().empty())break;
+                if(!missing && poller.kernelMissing)retries.done=false;
                 if(missing!=poller.kernelMissing)
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
                                                L"KdPrint guest kernel rediscovered");
@@ -315,7 +350,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.35: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.36: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -613,11 +648,23 @@ public:
             default: trace(L"Attach Run without a recorded proxy request"); break;
             }
         }
+        interruptPending=false;
+        if(prints.attachStop()==exdi::AttachStop::Initial && !x64 && prints.debuggerPid()){
+            retryEnabled=env(L"EXDIVBOX_KD_RETRIES")!=L"0";
+            if(retryEnabled && prints.kernelBase() && !crashStop.valid()){
+                if(!prints.hasPaths())trace(L"KD retries waiting for WinDbg symbol path");
+                reduceRetries([this](uint32_t addr,void* dest,uint32_t n){
+                    std::vector<uint8_t> bytes;
+                    if(!client.read(addr,n,bytes) || bytes.size()!=n)return false;
+                    std::memcpy(dest,bytes.data(),n);
+                    return true;
+                });
+            }
+        }
         prints.retireAttach();
         crashStop={};
         prints.requestSymbols(false);
         prints.publishContext(0);
-        interruptPending=false;
         prints.signalBugCheck(0);
         crash.address=0;
         if(!client.resume("c")){
