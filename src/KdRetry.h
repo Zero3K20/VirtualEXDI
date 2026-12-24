@@ -52,6 +52,23 @@ struct RetryWatch {
     // the PDB every 50 ms while the retry count is still zero.
     RetryImage cached{};
     uint32_t cachedContext=0;
+    // Only a definite E81 for this one byte permits another transaction.
+    // Re-run all guest checks outside the transport lock before using DBGC.
+    template<class Read,class Resolve,class Send>
+    RetryResult apply(uint32_t pcr,Read read,Resolve resolve,Send send){
+        bool rejected=false;
+        auto first=check(pcr,read,resolve,[&](uint32_t addr){
+            return send(addr,false,rejected);
+        });
+        if(first!=RetryResult::Failed || !rejected)return first;
+        const auto original=cached;
+        const auto address=cachedContext;
+        done=false;
+        return check(pcr,read,resolve,[&](uint32_t addr){
+            return addr==address && original.base==cached.base && original.id==cached.id &&
+                   original.size==cached.size && send(addr,true,rejected);
+        });
+    }
     // Re-arm only after the boot PCR goes away or its version pointer changes.
     template<class Read,class Resolve,class Write>
     RetryResult check(uint32_t pcr,Read read,Resolve resolve,Write write){

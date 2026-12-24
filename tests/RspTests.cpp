@@ -383,6 +383,37 @@ int main() {
             set(0x604,42);
             CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,[](uint32_t){return false;})==R::Failed);
             CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,[](uint32_t){return true;})==R::Failed);
+            // Reproduce the VBox M rejection, then simulate guest readback
+            // independently of the console reply (even an error can say OK).
+            for(unsigned scenario=0;scenario<6;++scenario){
+                set(0x3000,20);
+                set(0x604,42);
+                Fake wire;
+                wire.input="+"+rsp::frame(scenario==1?"E14":"E81")+"+"+rsp::frame("OK");
+                rsp::Client client(wire);
+                unsigned calls=0;
+                auto send=[&](uint32_t addr,bool monitor,bool& rejected){
+                    ++calls;
+                    if(!monitor){
+                        const uint8_t one=1;
+                        const bool ok=client.write(addr,&one,1,nullptr,&rejected);
+                        if(scenario==2)set(0x3000,7);
+                        if(scenario==3)set(0x604,77);
+                        if(scenario==5)set(0x3000,1);
+                        return ok;
+                    }
+                    std::string output;
+                    const bool ok=client.monitorRetryByte(addr,output);
+                    if(scenario==0)set(0x3000,1);
+                    return ok;
+                };
+                const auto result=exdi::RetryWatch{}.apply(pcr,read,resolve,send);
+                CHECK((result==R::Applied)==(scenario==0));
+                CHECK((result==R::Already)==(scenario==5));
+                CHECK(calls==((scenario==0 || scenario==4)?2u:1u));
+                CHECK((wire.output.find("qRcmd,")!=std::string::npos)==(calls==2));
+                CHECK(image[0x3004]==1);
+            }
             set(0x414,0xfffffff0);
             CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::MissingImage);
             CHECK(writes==2);
@@ -1044,6 +1075,18 @@ int main() {
             CHECK(!rsp::parseGuestContext(response.substr(0,response.find("tr  =")),0x80364f91,recovered));
             CHECK(!rsp::parseGuestContext("error: VERR_FILE_NOT_FOUND",0x80364f91,recovered));
             CHECK(cpu.request("m1000,1",response) && response=="12");
+        }
+        {
+            Fake wire;
+            wire.input="+"+rsp::frame("E81")+"+"+consolePacket("error: VERR_TEST")+rsp::frame("OK");
+            rsp::Client client(wire);
+            const uint8_t one=1;
+            bool rejected=false;
+            CHECK(!client.write(0x8061c888,&one,1,nullptr,&rejected) && rejected);
+            std::string output;
+            CHECK(client.monitorRetryByte(0x8061c888,output) && output=="error: VERR_TEST");
+            CHECK(wire.output==rsp::frame("M8061c888,1:01")+"+"+
+                  rsp::frame("qRcmd,6562202530783830363163383838203078303120")+"++");
         }
         Fake monitor;
         monitor.input = "+" + consolePacket(monitorText.substr(0, 24)) +

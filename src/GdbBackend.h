@@ -89,20 +89,25 @@ class GdbBackend {
             auto resolve=[&](const exdi::RetryImage& image,uint32_t version){
                 return exdi::retrySymbol(image,version,prints.symbolPaths());
             };
-            auto write=[this](uint32_t address){
+            auto write=[this](uint32_t address,bool monitor,bool& rejected){
                 std::lock_guard<std::mutex> guard(liveRead);
                 if(interruptPending || !client.ok() || !client.lastStopNotification().empty())return false;
                 const uint8_t one=1;
-                return client.write(address,&one,1);
+                if(!monitor)return client.write(address,&one,1,nullptr,&rejected);
+                trace(L"KD retry M packet rejected (E81), trying VirtualBox monitor eb");
+                std::string output;
+                const bool sent=client.monitorRetryByte(address,output);
+                if(!output.empty())traceAscii("KD retry monitor: "+output.substr(0,256));
+                return sent && client.lastStopNotification().empty();
             };
             using R=exdi::RetryResult;
-            switch(retries.check(guestPcr,read,resolve,write)){
+            switch(retries.apply(guestPcr,read,resolve,write)){
                 case R::Applied: trace(L"ReactOS KdpDefaultRetries verified 20 -> 1");break;
                 case R::Already: trace(L"ReactOS KdpDefaultRetries already 1");break;
                 case R::MissingImage: trace(L"KD retries skipped: no x86 kernel RSDS");break;
                 case R::MissingSymbols: trace(L"KD retries skipped: no matching local ReactOS ntoskrnl.pdb and globals");break;
                 case R::Unexpected: trace(L"KD retries skipped: changed kernel or non-default value");break;
-                case R::Failed: trace(L"KD retry write or readback failed");break;
+                case R::Failed: trace(L"KD retry write or readback failed",HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));break;
                 default: break;
             }
         } catch(...) { retryEnabled=false; trace(L"KD retry optimization unavailable"); }
@@ -350,7 +355,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.36: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.37: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
