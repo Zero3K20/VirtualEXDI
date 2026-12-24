@@ -851,7 +851,16 @@ public:
         }
         return true;
     }
-    bool write(uint64_t address, const uint8_t* bytes, size_t length, size_t* bytesWritten = nullptr) {
+    // VBox may return OK with an error in console output. The caller
+    // always verifies the entire ULONG through a fresh memory read.
+    bool monitorRetryByte(uint32_t address,std::string& output) {
+        if(address<0x80000000u || (address&3u) || !stopNotification.empty())return false;
+        // The final space accommodates stubs that drop the last character.
+        return monitorCommand("eb %0x"+hex(address)+" 0x01 ",output);
+    }
+    bool write(uint64_t address, const uint8_t* bytes, size_t length, size_t* bytesWritten = nullptr,
+               bool* rejectedE81 = nullptr) {
+        if (rejectedE81) *rejectedE81 = false;
         if (bytesWritten) *bytesWritten = 0;
         if (!healthy) return false;
         if (!bytes || !length || length > 16 * 1024 * 1024 ||
@@ -889,6 +898,7 @@ public:
             }
             if (reply != "OK") {
                 std::ostringstream detail;
+                if (rejectedE81) *rejectedE81 = reply == "E81";
                 detail << "RSP memory write rejected: address=0x" << std::hex
                        << current << " length=0x" << take
                        << " reply=\"" << reply.substr(0, 80) << "\"";

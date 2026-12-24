@@ -85,11 +85,11 @@ public:
             settling=false;
         }
     }
-    // VDKG proves the server has already read the kernel. Only a completed
+    // VDKG has completed or explicitly deferred kernel discovery. Only a completed
     // wait can skip the polling probes, never a transitional BREAK status.
-    bool completedWait(uint64_t elapsed,AttachStop server,uint32_t kernel,bool stopped) const {
+    bool completedWait(uint64_t elapsed,AttachStop server,uint32_t kernel,bool stopped,bool deferred=false) const {
         return !done && notified && stopped && elapsed<timeoutMs &&
-               server==AttachStop::Initial && kernel>=0x80000000u;
+               server==AttachStop::Initial && (kernel>=0x80000000u || (deferred && !kernel));
     }
     bool poll(uint64_t elapsed,AttachStop server,bool stopped,bool accessible) {
         if (elapsed>=timeoutMs || server==AttachStop::Retired) cancel();
