@@ -86,6 +86,13 @@ public:
     void beginDiscovery() {
         if (box) InterlockedExchange(&box->discovery,1);
     }
+    // Distinguish a finished, unsuccessful VDKG from one still in progress.
+    void deferDiscovery() {
+        if(box && !kernelBase())InterlockedExchange(&box->discovery,2);
+    }
+    bool discoveryDeferred() const {
+        return box && InterlockedCompareExchange(&box->discovery,0,0)==2;
+    }
     uint32_t pcrBase() const {
         const auto address=box?static_cast<uint32_t>(InterlockedCompareExchange(&box->pcr,0,0)):0;
         return address?address:kd::X86_PCR_ADDRESS;

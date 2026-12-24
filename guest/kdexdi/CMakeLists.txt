@@ -1,0 +1,13 @@
+# Build inside drivers/base/kdexdi in a ReactOS _WINKD_ tree.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kddll/kddllcompat.c")
+    spec2def(kdexdi.dll ../kddll/kddll.spec)
+    add_definitions(-DEXDI_KD_COMPAT)
+else()
+    spec2def(kdexdi.dll ../kdcom/kdcom.spec)
+endif()
+add_library(kdexdi MODULE kdexdi.c ${CMAKE_CURRENT_BINARY_DIR}/kdexdi.def)
+set_module_type(kdexdi kerneldll ENTRYPOINT 0)
+set_subsystem(kdexdi native)
+add_importlibs(kdexdi ntoskrnl hal)
+add_dependencies(kdexdi psdk bugcodes)
+add_cd_file(TARGET kdexdi DESTINATION reactos/system32 NO_CAB FOR all)

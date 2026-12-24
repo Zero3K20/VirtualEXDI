@@ -100,10 +100,27 @@ class GdbBackend {
         // deferred by Client::request and delivered by waitStop below.
         auto nextCheck=std::chrono::steady_clock::now();
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
-              && (prints.ready() || prints.kernelBase())
+              && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
               && stream.idle(prints.ready()?(std::min)(poller.delay,50u):20u)) {
             try {
                 const auto now=std::chrono::steady_clock::now();
+                // Only the run worker owns RSP receives. Retry the standard
+                // boot PCR without interrupting the VM or relying on KdPrint.
+                if(prints.discoveryDeferred() && now>=nextCheck){
+                    nextCheck=now+std::chrono::milliseconds(100);
+                    kd::VersionBlock version;
+                    std::vector<uint8_t> bytes;
+                    auto probe=[&](uint64_t address,size_t count,std::vector<uint8_t>& buf){
+                        buf.resize(count);
+                        return read(static_cast<uint32_t>(address),buf.data(),static_cast<uint32_t>(count));
+                    };
+                    if(kd::discoverX86VersionBlock(probe,version,bytes,guestPcr)){
+                        prints.publishKernel(version.kernelBase,guestPcr);
+                        trace(L"Early attach: guest KdVersionBlock ready");
+                        nextCheck=now;
+                    }
+                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                }
                 if(prints.kernelBase() && now>=nextCheck){
                     const auto code=crash.poll(read,guestPcr);
                     nextCheck=now+std::chrono::milliseconds(crash.address?40:250);
@@ -125,7 +142,7 @@ class GdbBackend {
                                                L"KdPrint guest kernel rediscovered");
                 if(result==exdi::PrintPoller::Result::Publish) {
                     prints.send(cursor,data,lost);
-                    if(!prints.kernelBase())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
+                    if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
         }
@@ -218,6 +235,11 @@ public:
         if(runThread.joinable())runThread.join();
     }
     const exdi::PrintChannel& sessionChannel() const { return prints; }
+    void deferDiscovery(){
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(!running && client.ok() && prints.attachStop()==exdi::AttachStop::Initial)
+            prints.deferDiscovery();
+    }
     void beginDiscovery(){prints.beginDiscovery();}
     void publishKernel(uint32_t base,uint32_t pcr){
         std::lock_guard<std::mutex> lock(stateMutex);
@@ -293,7 +315,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.34: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.35: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

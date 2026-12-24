@@ -382,14 +382,15 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
                 awaitingRun=false;
             } else continue;
         }
-        bool completed=false;
+        bool completed=false,boot=false;
         if (startup) {
             const auto server=output.attachStop();
-            completed=events->state.completedWait(elapsed,server,output.kernelBase(),stopped);
+            boot=output.deferredAttach();
+            completed=events->state.completedWait(elapsed,server,output.kernelBase(),stopped,boot);
             // DispatchCallbacks has returned. Do not call SetExecutionStatus
             // reentrantly from ChangeEngineState or wait for the disassembly.
             const bool ready=completed || events->state.poll(elapsed,server,stopped,
-                stopped && matchingTarget(client,control,true));
+                stopped && (boot || matchingTarget(client,control,true)));
             if (events->state.finished()) {
                 logResult("Initial stop already retired");
                 startup=false;
@@ -405,7 +406,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         if(stopped && !startup && output.kernelBase() && output.pendingContext() &&
            matchingTarget(client,control))announceCrashContext(control,output);
         const bool inspect=stopped && (events->pendingBreak || !wasStopped);
-        const bool target=completed || (inspect && matchingTarget(client,control));
+        const bool target=completed || (startup && boot && stopped) || (inspect && matchingTarget(client,control));
         if (target && !startup) {
             if (output.kernelBase()) logBugCheck(control);
             output.stopped(client,control);
@@ -417,6 +418,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         // Arm KdPrint before Run. The live reader collects retained data,
         // avoiding a separate stopped-state buffer walk on the startup path.
         output.prepareRunning();
+        if(boot)logResult("Early attach: resuming before nt is available");
         output.recordPath(completed?exdi::ResumePath::CompletedWait:exdi::ResumePath::Poll);
         const HRESULT result=requestResume(control,output,!signalled);
         if (result!=S_OK) output.recordPath(exdi::ResumePath::None);

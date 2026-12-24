@@ -179,6 +179,10 @@ public:
         channel.recordPath(path);
     }
     uint32_t kernelBase() const { return channel.kernelBase(); }
+    bool deferredAttach() const {
+        return channel.discoveryDeferred() && channel.debuggerPid()==GetCurrentProcessId()
+            && channel.attachStop()==AttachStop::Initial && !channel.kernelBase();
+    }
     void prepareRunning() {
         // Start with an empty cursor so the run worker collects the retained
         // ring even if WinDbg never enters the stopped inspection path.

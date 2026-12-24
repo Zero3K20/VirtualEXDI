@@ -54,7 +54,11 @@ int main() {
             server.beginDiscovery();
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.kernelBase());
+            CHECK(!proxy.discoveryDeferred());
+            server.deferDiscovery();
+            CHECK(proxy.discoveryDeferred());
             server.publishKernel(0x80800000,0x82a01000);
+            CHECK(!proxy.discoveryDeferred());
             CHECK(proxy.pcrBase()==0x82a01000);
             CHECK(!proxy.symbolsPending());
             server.requestSymbols(true);
@@ -165,6 +169,15 @@ int main() {
             }
             // exdivbox(8).log: plain trap, VDKG 80400000 and no image
             // decision. Skip both nt byte probes on a completed wait.
+            exdi::ProxyStartup boot;
+            CHECK(!boot.completedWait(1,Stop::Initial,0,true,true));
+            boot.execution(false,false,true);
+            CHECK(boot.completedWait(2,Stop::Initial,0,true,true));
+            CHECK(!boot.completedWait(2,Stop::Initial,0,false,true));
+            CHECK(!boot.completedWait(2,Stop::Unknown,0,true,true));
+            CHECK(!boot.completedWait(2,Stop::Retired,0,true,true));
+            boot.cancel();
+            CHECK(!boot.completedWait(3,Stop::Initial,0,true,true));
             exdi::ProxyStartup wait;
             wait.execution(true,false,true);
             wait.execution(false,true,true);
