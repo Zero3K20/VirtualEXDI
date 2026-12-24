@@ -198,7 +198,16 @@ public:
         client.enableTrace(env(L"EXDIVBOX_RSP_TRACE")==L"1");
         if(!stream.open(static_cast<unsigned>(p))){trace(L"TCP loopback connection failed",E_FAIL);return E_FAIL;}
         std::string features,stop,g,targetXml;
-        if(!client.initialize(features,stop,x64?"amd64":"i386")){traceAscii(client.lastError());traceRspLog();stream.close();return E_FAIL;}
+        const auto started=GetTickCount64();
+        auto reopen=[&](unsigned attempt){
+            if(!attempt)trace(L"VirtualBox reported Invalid CPU mode, waiting for early x86 attach");
+            if(GetTickCount64()-started>=5000)return false;
+            Sleep(50);
+            return stream.open(static_cast<unsigned>(p));
+        };
+        if(!client.attachDuringBoot(features,stop,x64?"amd64":"i386",reopen)){
+            traceAscii(client.lastError());traceRspLog();stream.close();return E_FAIL;
+        }
         traceAscii("qSupported: "+features);traceAscii("Stop: "+stop);
 
         bool haveTargetDescription = client.readTargetXml(targetXml) &&
@@ -235,7 +244,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.26: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.27: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

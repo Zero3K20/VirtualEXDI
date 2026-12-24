@@ -101,6 +101,13 @@ int main() {
             CHECK(!exdi::isExdiLaunch(6,args));
             CHECK(exdi::isExdiLaunch(6,args,true));
             CHECK(!exdi::isExdiLaunch(3,args));
+            args[1]=L"-b";
+            CHECK(!exdi::isExdiLaunch(4,args));
+            CHECK(exdi::isExdiLaunch(4,args,true));
+            args[1]=L"-d";
+            CHECK(!exdi::isExdiLaunch(4,args));
+            CHECK(exdi::isExdiLaunch(4,args,true));
+            args[1]=L"-v";
             args[3]=L"exdi:clsid={00000000-0000-0000-0000-000000000000}";
             CHECK(!exdi::isExdiLaunch(4,args));
             using Stop=exdi::AttachStop;
@@ -555,6 +562,37 @@ int main() {
         CHECK(interrupted.output.size() >= 1 && interrupted.output[0] == '\x03');
         CHECK(interruptClient.request("g", decoded) && decoded == makeRegs(false));
 
+        {
+            Fake boot;
+            const auto invalid=rsp::frame("O6572726F723A20496E76616C696420435055206D6F646520");
+            boot.input=invalid;
+            rsp::Client early(boot);
+            std::string capabilities,initial;
+            unsigned retries=0;
+            CHECK(early.attachDuringBoot(capabilities,initial,"i386",[&](unsigned attempt){
+                CHECK(boot.closed && attempt==0);
+                ++retries;
+                boot.closed=false;
+                boot.input+="+"+rsp::frame("PacketSize=4000")+"+"+rsp::frame("T05thread:01;");
+                return true;
+            }));
+            CHECK(retries==1 && initial=="T05thread:01;" && early.ok());
+            CHECK(boot.output.find(rsp::frame("c"))==std::string::npos);
+            Fake broken;
+            rsp::Client unrelated(broken);
+            CHECK(!unrelated.attachDuringBoot(capabilities,initial,"i386",[&](unsigned){++retries;return false;}));
+            CHECK(retries==1);
+            Fake persistent;
+            persistent.input=invalid;
+            rsp::Client stuck(persistent);
+            CHECK(!stuck.attachDuringBoot(capabilities,initial,"i386",[&](unsigned){
+                persistent.closed=false;
+                persistent.input+=invalid;
+                ++retries;
+                return true;
+            }));
+            CHECK(retries==101 && persistent.closed);
+        }
         // Standard ACK/response sequence, including chunked virtual-memory reads.
         Fake f;
         f.input = "+" + rsp::frame("PacketSize=40") + "+" + rsp::frame("T05thread:1;") +

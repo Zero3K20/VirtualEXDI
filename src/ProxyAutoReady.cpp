@@ -68,11 +68,22 @@ void signalReady() {
     if (event) { SetEvent(event); CloseHandle(event); }
 }
 
+bool requestedInitialBreak(IDebugControl* control) {
+    ULONG options=0;
+    return control->GetEngineOptions(&options)==S_OK &&
+           (options & (DEBUG_ENGOPT_INITIAL_BREAK | DEBUG_ENGOPT_INITIAL_MODULE_BREAK))!=0;
+}
+
 class StartupEvents final : public DebugBaseEventCallbacks {
     LONG refs=1;
     ULONGLONG start;
+    IDebugControl* control;
     HRESULT imageEvent(ULONG64 base) {
         if (state.finished() || ended || !enabled()) return DEBUG_STATUS_NO_CHANGE;
+        if (requestedInitialBreak(control)) {
+            state.cancel();
+            return DEBUG_STATUS_NO_CHANGE;
+        }
         const auto server=output.attachStop();
         if (!state.kernelEvent(GetTickCount64()-start,server,output.kernelBase(),base))
             return DEBUG_STATUS_NO_CHANGE;
@@ -86,7 +97,8 @@ class StartupEvents final : public DebugBaseEventCallbacks {
         return DEBUG_STATUS_GO;
     }
 public:
-    explicit StartupEvents(ULONGLONG tick):start(tick) {}
+    StartupEvents(ULONGLONG tick,IDebugControl* ctl):start(tick),control(ctl) { control->AddRef(); }
+    ~StartupEvents() { control->Release(); }
     exdi::KernelOutput output;
     exdi::ProxyStartup state;
     bool early=false;
@@ -176,7 +188,7 @@ HRESULT requestResume(IDebugControl* control,exdi::KernelOutput& output,bool sig
         logResult("Cannot recheck execution status before GO",hr);
         return hr;
     }
-    if (status!=DEBUG_STATUS_BREAK ||
+    if (status!=DEBUG_STATUS_BREAK || requestedInitialBreak(control) ||
         output.attachStop()==exdi::AttachStop::Retired || !enabled()) {
         logResult("Execution status or configuration changed before GO");
         return S_FALSE;
@@ -187,10 +199,10 @@ HRESULT requestResume(IDebugControl* control,exdi::KernelOutput& output,bool sig
 }
 
 void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
-    auto events=new(std::nothrow) StartupEvents(start);
+    auto events=new(std::nothrow) StartupEvents(start,control);
     if (!events) return;
     auto& output=events->output;
-    bool startup=enabled() && eligibleHost(false);
+    bool startup=enabled() && eligibleHost(false) && !requestedInitialBreak(control);
     if (!startup) events->state.cancel();
     HRESULT hr=client->SetEventCallbacks(events);
     if (hr!=S_OK) {

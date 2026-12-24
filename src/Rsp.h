@@ -442,6 +442,8 @@ public:
 class Client {
     Stream& stream;
     bool healthy = true;
+    bool negotiating = false;
+    std::string greeting;
     size_t packetSize = 1024;
     std::string error;
     std::string stopNotification;
@@ -504,6 +506,16 @@ class Client {
                 record("RX packet checksum mismatch; TX NAK -");
                 if (!stream.sendAll("-") || !stream.receive(c)) return fail("Checksum retry failed");
                 continue;
+            }
+            // VBox can disconnect before our ACK, even after a complete
+            // checksummed console packet. Preserve the boot diagnostic first.
+            if (negotiating && wire.size()>1 && wire[0]=='O' && wire.size()<=257) {
+                std::vector<uint8_t> bytes;
+                if (decodeHex(wire.substr(1),bytes) && greeting.size()+bytes.size()<=256) {
+                    greeting.append(bytes.begin(),bytes.end());
+                    if (greeting.find("error: Invalid CPU mode")!=std::string::npos)
+                        return fail("VirtualBox rejected attach: Invalid CPU mode");
+                }
             }
             if (!stream.sendAll("+")) return fail("Cannot ACK response");
             if (!decodePayload(wire, out)) return fail("Unsupported or invalid RSP encoding");
@@ -699,7 +711,11 @@ public:
             "qSupported:multiprocess+;swbreak+;hwbreak+;qRelocInsn+;fork-events+;"
             "vfork-events+;exec-events+;vContSupported+;QThreadEvents+;QThreadOptions+;"
             "no-resumed+;memory-tagging+;xmlRegisters=" + registerXml + ";error-message+";
-        if (!request(query, features)) return false;
+        greeting.clear();
+        negotiating=true;
+        const bool supported=request(query, features);
+        negotiating=false;
+        if (!supported) return false;
         auto p = features.find("PacketSize=");
         if (p != std::string::npos) {
             p += 11;
@@ -716,6 +732,22 @@ public:
         }
         stopNotification.clear();
         return true;
+    }
+    // Only reconnect during initial negotiation. Never replay a run,
+    // write or step after losing an established connection.
+    template<class Reopen>
+    bool attachDuringBoot(std::string& features,std::string& stop,
+                          const std::string& layout,Reopen reopen) {
+        for (unsigned attempt=0;;++attempt) {
+            if (initialize(features,stop,layout)) return true;
+            if (greeting.find("error: Invalid CPU mode")==std::string::npos ||
+                attempt>=100 || !reopen(attempt)) return false;
+            healthy=true;
+            earlyReplies.clear();
+            stopNotification.clear();
+            features.clear();
+            stop.clear();
+        }
     }
     bool readTargetXml(std::string& xml) {
         xml.clear();
