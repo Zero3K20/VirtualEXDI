@@ -204,6 +204,8 @@ public:
         if (streaming) channel.start(cursor);
         else warning(ctl,"Live KdPrint channel unavailable. Collecting at stops.");
     }
+    uint32_t pendingBugCheck() const { return channel.pendingBugCheck(); }
+    void acknowledgeBugCheck() { channel.signalBugCheck(0); }
     bool polling() const { return streaming; }
     void pump(IDebugControl* ctl,IDebugClient* client=nullptr) {
         if (!live()) { drain(ctl,client); return; }

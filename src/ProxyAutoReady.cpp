@@ -214,7 +214,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     if (startup) logResult("Waiting for EXDI kernel image event");
     if (output.active()) logResult("Kernel output monitor enabled");
     bool identified=false;
-    while (!events->ended && (startup || output.active() || !identified)) {
+    while (!events->ended) {
         hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? 5 : 100);
         if (FAILED(hr) || events->ended) break;
         const auto elapsed=GetTickCount64()-start;
@@ -244,6 +244,12 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         if (!identified) {
             identified=output.identifyDebugger();
             if (!identified && elapsed>=exdi::ProxyStartup::timeoutMs) identified=true;
+        }
+        if (output.pendingBugCheck() && (status==DEBUG_STATUS_GO ||
+            status==DEBUG_STATUS_GO_HANDLED || status==DEBUG_STATUS_GO_NOT_HANDLED)) {
+            const HRESULT interrupt=control->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
+            logResult("KiBugCheckData requested WinDbg break",interrupt);
+            if (interrupt==S_OK) output.acknowledgeBugCheck();
         }
         output.pump(control,client);
         const bool stopped=status==DEBUG_STATUS_BREAK;

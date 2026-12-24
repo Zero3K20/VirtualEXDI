@@ -55,13 +55,17 @@ class GdbBackend {
     rsp::PageCache cache;
     exdi::PrintChannel prints;
     uint32_t guestPcr=kd::X86_PCR_ADDRESS;
+    exdi::BugCheckWatch crash;
+    std::mutex liveRead;
+    std::atomic<bool> interruptPending{false}, awaitingStop{false};
     bool waitWithOutput(std::string& stop) {
         exdi::PrintPoller poller;
         poller.pcr=guestPcr;
         auto read=[this](uint32_t addr,void* dest,uint32_t n) {
             std::vector<uint8_t> bytes;
             while(n) {
-                if(!client.lastStopNotification().empty())return false;
+                std::lock_guard<std::mutex> guard(liveRead);
+                if(interruptPending || !client.lastStopNotification().empty())return false;
                 uint32_t take=(std::min)(n,4096u-(addr&4095u));
                 if(!client.read(addr,take,bytes) || !client.lastStopNotification().empty())return false;
                 std::memcpy(dest,bytes.data(),take);
@@ -73,9 +77,22 @@ class GdbBackend {
         };
         // The run worker owns every receive. A stop racing an m reply is
         // deferred by Client::request and delivered by waitStop below.
-        while(prints.ready() && client.ok() && client.lastStopNotification().empty()
-              && stream.idle(poller.delay)) {
+        auto nextCheck=std::chrono::steady_clock::now();
+        while(!interruptPending && client.ok() && client.lastStopNotification().empty()
+              && (prints.ready() || prints.kernelBase())
+              && stream.idle(prints.ready()?(std::min)(poller.delay,50u):20u)) {
             try {
+                const auto now=std::chrono::steady_clock::now();
+                if(prints.kernelBase() && now>=nextCheck){
+                    const auto code=crash.poll(read,guestPcr);
+                    nextCheck=now+std::chrono::milliseconds(crash.address?40:250);
+                    if(code){
+                        traceAscii("KiBugCheckData detected code=0x"+rsp::hex(code));
+                        prints.signalBugCheck(code);
+                    }
+                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                }
+                if(!prints.ready())continue;
                 auto cursor=prints.previous();
                 std::string data;
                 bool lost=false;
@@ -87,7 +104,7 @@ class GdbBackend {
                                                L"KdPrint guest kernel rediscovered");
                 if(result==exdi::PrintPoller::Result::Publish) {
                     prints.send(cursor,data,lost);
-                    while(!prints.ready() && stream.idle(2)) {}
+                    if(!prints.kernelBase())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
         }
@@ -244,7 +261,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.27: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.28: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -520,6 +537,9 @@ public:
             }
         }
         prints.retireAttach();
+        interruptPending=false;
+        prints.signalBugCheck(0);
+        crash.address=0;
         if(!client.resume("c")){
             traceAscii(client.lastError());traceRspLog();
             runError=true;
@@ -530,10 +550,15 @@ public:
         runResult=S_OK;
         traceRspLog();
         running=true;
+        awaitingStop=true;
         try {
             runThread=std::thread([this]{
                 std::string stop;
                 bool stopped=waitWithOutput(stop);
+                awaitingStop=false;
+                prints.signalBugCheck(0);
+                if(stopped)traceAscii("Run worker received stop: "+stop);
+                else traceAscii("Run worker failed: "+client.lastError());
                 bool userStop=false;
                 HRESULT result=S_OK;
                 rsp::Registers freshRegisters;
@@ -561,7 +586,8 @@ public:
                 }else{
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
-                traceRspLog();
+                // Do not hold up Halt while flushing hundreds of live-read log entries.
+                const auto events=client.takeTraceLog();
                 {
                     std::lock_guard<std::mutex> stateLock(stateMutex);
                     userStop=userStopRequested;
@@ -579,6 +605,7 @@ public:
                 }
                 stateChanged.notify_all();
                 if(!stopped)trace(L"GDB run-control connection failed",result);
+                for(const auto& event:events)traceAscii("RSP: "+event);
             });
         }catch(...){
             client.interrupt();
@@ -595,9 +622,27 @@ public:
         std::unique_lock<std::mutex> lock(stateMutex);
         if(!running)return runError?runResult:S_OK;
         userStopRequested=true;
-        if(!client.interrupt())return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
-        if(!stateChanged.wait_for(lock,std::chrono::seconds(10),[this]{return !running;}))
+        interruptPending=true;
+        // Finish any in-flight RSP memory transaction before Ctrl+C.
+        // Never wait for a mailbox acknowledgement to stop polling.
+        {
+            std::lock_guard<std::mutex> guard(liveRead);
+            if(awaitingStop){
+                if(!client.interrupt())return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+                trace(L"Halt sent RSP interrupt after draining live reads");
+            }
+        }
+        const auto start=std::chrono::steady_clock::now();
+        if(!stateChanged.wait_until(lock,start+std::chrono::seconds(1),[this]{return !running;})
+           && awaitingStop){
+            trace(L"Halt received no stop packet, retrying RSP interrupt once");
+            if(!client.interrupt())return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+        }
+        if(!stateChanged.wait_until(lock,start+std::chrono::seconds(10),[this]{return !running;})){
+            trace(awaitingStop?L"Halt timed out waiting for stop packet":
+                               L"Halt timed out refreshing registers after stop");
             return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
         return runError?runResult:S_OK;
     }
     HRESULT runStatus(bool& isRunning,bool& failed,bool& userStop,uint64_t& pc){
