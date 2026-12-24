@@ -230,6 +230,8 @@ public:
                 prints.publishContext(crashStop.context,crashStop.contextIp);
             }
         }
+        // .reload /f itself can issue VDKG. Only arm on first discovery.
+        if(!prints.kernelBase())prints.requestSymbols(true);
         prints.publishKernel(base,pcr);
     }
     bool is64()const{return x64;}
@@ -291,7 +293,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.31: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.32: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -554,6 +556,7 @@ public:
             return runResult;
         }
         crashStop={};
+        prints.requestSymbols(false);
         prints.publishContext(0);
         regs.swap(fresh);
         lastPc=regs.at(x64?"rip":"eip");
@@ -590,6 +593,7 @@ public:
         }
         prints.retireAttach();
         crashStop={};
+        prints.requestSymbols(false);
         prints.publishContext(0);
         interruptPending=false;
         prints.signalBugCheck(0);
@@ -660,7 +664,10 @@ public:
                     }
                     runResult=result;
                     running=false;
-                    if(stopped)prints.publishContext(record.context,record.contextIp);
+                    if(stopped){
+                        prints.publishContext(record.context,record.contextIp);
+                        prints.requestSymbols(true);
+                    }
                 }
                 stateChanged.notify_all();
                 if(!stopped)trace(L"GDB run-control connection failed",result);

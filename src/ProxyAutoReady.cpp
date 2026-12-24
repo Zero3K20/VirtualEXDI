@@ -82,6 +82,31 @@ void logBugCheck(IDebugControl* control) {
     logResult(message,hr);
 }
 
+// Called outside DispatchCallbacks. A reload generates module events and
+// may repeat kernel discovery. Consume the stop request before either occurs.
+void reloadStopSymbols(IDebugClient* client,IDebugControl* control,exdi::KernelOutput& output) {
+    if(!output.symbolsPending())return;
+    IDebugSymbols* symbols=nullptr;
+    HRESULT hr=client->QueryInterface(__uuidof(IDebugSymbols),reinterpret_cast<void**>(&symbols));
+    ULONG status=0;
+    if(control->GetExecutionStatus(&status)!=S_OK || status!=DEBUG_STATUS_BREAK ||
+       !output.takeSymbols()){
+        if(symbols)symbols->Release();
+        return;
+    }
+    if(hr==S_OK && symbols){
+        hr=symbols->Reload("/f");
+        symbols->Release();
+    }
+    logResult("Automatic .reload /f",hr);
+    if(hr==S_OK)
+        control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
+            "[ExdiVBox] Symbol reload complete.\n");
+    else
+        control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_WARNING,
+            "[ExdiVBox] Automatic .reload /f failed (0x%08lX).\n",static_cast<unsigned long>(hr));
+}
+
 // The server already supplies the saved registers before the stop callback.
 void announceCrashContext(IDebugControl* control,exdi::KernelOutput& output) {
     const auto address=output.pendingContext();
@@ -305,6 +330,11 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             } else if (!ready) {
                 continue;
             }
+        }
+        if(stopped && !startup && output.kernelBase() && output.symbolsPending()){
+            reloadStopSymbols(client,control,output);
+            if(events->ended || control->GetExecutionStatus(&status)!=S_OK ||
+               status!=DEBUG_STATUS_BREAK)continue;
         }
         if(stopped && !startup && output.kernelBase() && output.pendingContext() &&
            matchingTarget(client,control))announceCrashContext(control,output);

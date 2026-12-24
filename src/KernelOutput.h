@@ -204,6 +204,8 @@ public:
         if (streaming) channel.start(cursor);
         else warning(ctl,"Live KdPrint channel unavailable. Collecting at stops.");
     }
+    bool symbolsPending() const { return channel.symbolsPending(); }
+    bool takeSymbols() { return channel.takeSymbols(); }
     uint32_t pendingContext() const { return channel.pendingContext(); }
     uint32_t contextIp() const { return channel.contextIp(); }
     bool claimContext(uint32_t address) { return channel.claimContext(address); }

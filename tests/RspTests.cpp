@@ -56,6 +56,15 @@ int main() {
             CHECK(!proxy.kernelBase());
             server.publishKernel(0x80800000,0x82a01000);
             CHECK(proxy.pcrBase()==0x82a01000);
+            CHECK(!proxy.symbolsPending());
+            server.requestSymbols(true);
+            CHECK(proxy.symbolsPending() && proxy.takeSymbols());
+            CHECK(!proxy.takeSymbols());
+            server.requestSymbols(true);
+            server.requestSymbols(false);
+            CHECK(!proxy.takeSymbols());
+            server.requestSymbols(true);
+            CHECK(proxy.takeSymbols());
             server.signalBugCheck(0xdeadbeef);
             CHECK(proxy.pendingBugCheck()==0xdeadbeef);
             proxy.signalBugCheck(0);
