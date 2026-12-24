@@ -82,6 +82,8 @@ void logBugCheck(IDebugControl* control) {
     logResult(message,hr);
 }
 
+// Empty arguments refresh the target module list without overriding
+// WinDbg's deferred symbol option. Keep the user's symbol path intact.
 // Called outside DispatchCallbacks. A reload generates module events and
 // may repeat kernel discovery. Consume the stop request before either occurs.
 void reloadStopSymbols(IDebugClient* client,IDebugControl* control,exdi::KernelOutput& output) {
@@ -95,16 +97,16 @@ void reloadStopSymbols(IDebugClient* client,IDebugControl* control,exdi::KernelO
         return;
     }
     if(hr==S_OK && symbols){
-        hr=symbols->Reload("/f");
+        hr=symbols->Reload("");
         symbols->Release();
     }
-    logResult("Automatic .reload /f",hr);
+    logResult("Automatic .reload",hr);
     if(hr==S_OK)
         control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
-            "[ExdiVBox] Symbol reload complete.\n");
+            "[ExdiVBox] Module list refreshed.\n");
     else
         control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_WARNING,
-            "[ExdiVBox] Automatic .reload /f failed (0x%08lX).\n",static_cast<unsigned long>(hr));
+            "[ExdiVBox] Automatic .reload failed (0x%08lX).\n",static_cast<unsigned long>(hr));
 }
 
 // The server already supplies the saved registers before the stop callback.

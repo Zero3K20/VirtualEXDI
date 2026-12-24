@@ -331,6 +331,31 @@ int main() {
             CHECK(!kd::x86PcrFromGdt(read,gdt,0x3ff));
         }
 
+        {
+            // Descriptor captured in the ReactOS 0.3.31 EXDI trace.
+            const uint32_t pcr=0xffdff000u;
+            uint8_t access=0x93;
+            bool self=true;
+            auto read=[&](uint64_t address,size_t n,std::vector<uint8_t>& data){
+                if(address==pcr+0x1c && n==0x24){
+                    data.assign(n,0);
+                    const uint32_t gdt=0x80bae000;
+                    if(self)std::memcpy(data.data(),&pcr,4);
+                    std::memcpy(data.data()+0x20,&gdt,4);
+                }else if(address==0x80bae030 && n==8)
+                    data={1,0,0,0xf0,0xdf,access,0xc0,0xff};
+                else return false;
+                return true;
+            };
+            kd::PcrDescriptor d;
+            CHECK(kd::readPcrDescriptor(read,pcr,d));
+            CHECK(d.base==pcr && d.limit==0x1fff && d.flags==0xc093);
+            access=0xf3;
+            CHECK(!kd::readPcrDescriptor(read,pcr,d));
+            access=0x93;self=false;
+            CHECK(!kd::readPcrDescriptor(read,pcr,d));
+        }
+
         // KPCR, version, list, signature and size from the x86 ReactOS
         // 2f40c31 trace. Print fields are synthetic (the log truncates KDBG).
         {
