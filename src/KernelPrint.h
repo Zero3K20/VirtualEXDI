@@ -8,7 +8,13 @@
 namespace exdi {
 // ReactOS x86 exposes KiBugCheckData[5] through the 64-bit KDBG
 // layout. Only the pointer slot is 64-bit. Each guest word is 32-bit.
+struct BugCheckRecord {
+    uint32_t words[5]{};
+    bool valid() const { return words[0]!=0; }
+};
+
 struct BugCheckWatch {
+    bool reported=false;
     uint32_t address=0;
     bool latched=false;
     template<class Reader>
@@ -32,11 +38,23 @@ struct BugCheckWatch {
         return ptr;
     }
     template<class Reader>
+    BugCheckRecord stopped(Reader read,uint32_t pcr) {
+        // Read again after the actual stop. The running sample can precede
+        // the parameter stores, and its mailbox may already be acknowledged.
+        const auto ptr=locate(read,pcr);
+        BugCheckRecord record;
+        if(!ptr || !read(ptr,record.words,20))return {};
+        if(!record.valid()){ reported=latched=false; return {}; }
+        if(reported)return {};
+        reported=latched=true;
+        return record;
+    }
+    template<class Reader>
     uint32_t poll(Reader read,uint32_t pcr) {
         if(!address)address=locate(read,pcr);
         uint32_t code=0;
         if(!address || !read(address,&code,4)) { address=0; return 0; }
-        if(!code) { latched=false; return 0; }
+        if(!code) { reported=latched=false; return 0; }
         if(latched)return 0;
         // Revalidate after a restart before asking WinDbg to interrupt.
         uint32_t confirm=0;

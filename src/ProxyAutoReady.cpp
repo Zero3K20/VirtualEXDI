@@ -68,6 +68,20 @@ void signalReady() {
     if (event) { SetEvent(event); CloseHandle(event); }
 }
 
+// Run only after DispatchCallbacks completes. Compare this engine view
+// with the server's uncached stopped sample in the same diagnostic log.
+void logBugCheck(IDebugControl* control) {
+    ULONG code=0;
+    ULONG64 args[4]{};
+    const HRESULT hr=control->ReadBugCheckData(&code,&args[0],&args[1],&args[2],&args[3]);
+    char message[160];
+    _snprintf_s(message,sizeof(message),_TRUNCATE,
+        "DbgEng ReadBugCheckData %08lX %08lX %08lX %08lX %08lX",code,
+        static_cast<ULONG>(args[0]),static_cast<ULONG>(args[1]),
+        static_cast<ULONG>(args[2]),static_cast<ULONG>(args[3]));
+    logResult(message,hr);
+}
+
 bool requestedInitialBreak(IDebugControl* control) {
     ULONG options=0;
     return control->GetEngineOptions(&options)==S_OK &&
@@ -283,7 +297,10 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         }
         const bool inspect=stopped && (events->pendingBreak || !wasStopped);
         const bool target=completed || (inspect && matchingTarget(client,control));
-        if (target && !startup) output.stopped(client,control);
+        if (target && !startup) {
+            if (output.kernelBase()) logBugCheck(control);
+            output.stopped(client,control);
+        }
         events->pendingBreak=false;
         wasStopped=stopped && (target || wasStopped);
         if (!startup || !target || events->state.finished() || events->ended) continue;

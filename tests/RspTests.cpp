@@ -363,6 +363,24 @@ int main() {
             CHECK(!crash.poll(load,pcr));
             store32(block+0x48,0x8060e500);
             CHECK(crash.poll(load,pcr)==0xdeadbeef);
+            // The live sample may arrive before all four arguments exist.
+            CHECK(!crash.stopped(load,pcr).valid());
+            store32(0x80511004,0xffff1234);
+            store32(0x80511008,2);
+            store32(0x8051100c,0);
+            store32(0x80511010,0x80401234);
+            const auto stoppedCrash=crash.stopped(load,pcr);
+            CHECK(stoppedCrash.words[0]==0xdeadbeef && stoppedCrash.words[1]==0xffff1234);
+            CHECK(stoppedCrash.words[2]==2 && stoppedCrash.words[3]==0 &&
+                  stoppedCrash.words[4]==0x80401234);
+            CHECK(!crash.stopped(load,pcr).valid());
+            store32(0x80511000,0);
+            CHECK(!crash.poll(load,pcr));
+            store32(0x80511000,0x7e);
+            CHECK(crash.stopped(load,pcr).words[0]==0x7e);
+            exdi::BugCheckWatch attach;
+            CHECK(attach.stopped(load,pcr).words[0]==0x7e);
+            CHECK(!attach.poll(load,pcr));
             store32(block+480,0x80500000);
             store32(block+488,0x80508000);
             store32(block+496,0x80510000);
