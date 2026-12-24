@@ -8,6 +8,8 @@
 #include <cwchar>
 #include <cstdio>
 #include <new>
+#include <utility>
+#include <vector>
 #include "ProxyStartup.h"
 #include "KernelOutput.h"
 
@@ -82,29 +84,91 @@ void logBugCheck(IDebugControl* control) {
     logResult(message,hr);
 }
 
-// Empty arguments refresh the target module list without overriding
-// WinDbg's deferred symbol option. Keep the user's symbol path intact.
-// Called outside DispatchCallbacks. A reload generates module events and
-// may repeat kernel discovery. Consume the stop request before either occurs.
+// Keep the frontend's output callbacks, event filters and masks untouched.
+// Buffer diagnostics until Execute returns so Output never reenters DbgEng.
+class ReloadOutput final : public IDebugOutputCallbacks {
+    LONG refs=1;
+    std::string line;
+    ULONG mask=0;
+    std::vector<std::pair<ULONG,std::string>> messages;
+    void finishLine(){
+        if(line.empty())return;
+        if((mask & (DEBUG_OUTPUT_ERROR|DEBUG_OUTPUT_WARNING)) || !exdi::reloadProgress(line))
+            messages.emplace_back(mask,line);
+        line.clear();
+        mask=0;
+    }
+public:
+    STDMETHOD(QueryInterface)(REFIID iid,void** out) override {
+        if(!out)return E_POINTER;
+        *out=nullptr;
+        if(iid!=__uuidof(IUnknown) && iid!=__uuidof(IDebugOutputCallbacks))return E_NOINTERFACE;
+        *out=static_cast<IDebugOutputCallbacks*>(this);
+        AddRef();
+        return S_OK;
+    }
+    STDMETHOD_(ULONG,AddRef)() override {return InterlockedIncrement(&refs);}
+    STDMETHOD_(ULONG,Release)() override {
+        const auto remaining=InterlockedDecrement(&refs);
+        if(!remaining)delete this;
+        return remaining;
+    }
+    STDMETHOD(Output)(ULONG type,PCSTR text) override {
+        try {
+            for(;text && *text;++text){
+                line.push_back(*text);
+                mask|=type;
+                if(*text=='\n' || line.size()>=4096)finishLine();
+            }
+        }catch(...){return E_OUTOFMEMORY;}
+        return S_OK;
+    }
+    void replay(IDebugControl* control){
+        finishLine();
+        for(const auto& entry:messages){
+            const ULONG level=(entry.first & DEBUG_OUTPUT_ERROR)?DEBUG_OUTPUT_ERROR:
+                (entry.first & DEBUG_OUTPUT_WARNING)?DEBUG_OUTPUT_WARNING:DEBUG_OUTPUT_NORMAL;
+            control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,level,"%s",entry.second.c_str());
+        }
+    }
+};
+
 void reloadStopSymbols(IDebugClient* client,IDebugControl* control,exdi::KernelOutput& output) {
     if(!output.symbolsPending())return;
-    IDebugSymbols* symbols=nullptr;
-    HRESULT hr=client->QueryInterface(__uuidof(IDebugSymbols),reinterpret_cast<void**>(&symbols));
     ULONG status=0;
     if(control->GetExecutionStatus(&status)!=S_OK || status!=DEBUG_STATUS_BREAK ||
-       !output.takeSymbols()){
-        if(symbols)symbols->Release();
-        return;
+       !output.takeSymbols())return;
+    IDebugClient* local=nullptr;
+    IDebugControl* command=nullptr;
+    auto capture=new(std::nothrow) ReloadOutput;
+    HRESULT hr=capture?client->CreateClient(&local):E_OUTOFMEMORY;
+    if(hr==S_OK)hr=local->QueryInterface(__uuidof(IDebugControl),reinterpret_cast<void**>(&command));
+    if(hr==S_OK)hr=local->SetOutputCallbacks(capture);
+    const bool ready=hr==S_OK;
+    if(ready){
+        hr=command->Execute(DEBUG_OUTCTL_THIS_CLIENT|DEBUG_OUTCTL_NOT_LOGGED|DEBUG_OUTCTL_OVERRIDE_MASK,
+                            ".reload",DEBUG_EXECUTE_NOT_LOGGED|DEBUG_EXECUTE_NO_REPEAT);
+        local->FlushCallbacks();
+        local->SetOutputCallbacks(nullptr);
     }
-    if(hr==S_OK && symbols){
-        hr=symbols->Reload("");
-        symbols->Release();
+    if(!ready || hr==E_NOTIMPL || hr==E_UNEXPECTED || hr==E_NOINTERFACE){
+        // Preserve discovery if a legacy engine cannot create another client.
+        logResult("Private reload client unavailable",hr);
+        IDebugSymbols* symbols=nullptr;
+        hr=client->QueryInterface(__uuidof(IDebugSymbols),reinterpret_cast<void**>(&symbols));
+        if(hr==S_OK){
+            hr=symbols->Reload("");
+            symbols->Release();
+        }
+    }
+    if(command)command->Release();
+    if(local)local->Release();
+    if(capture){
+        try {capture->replay(control);}catch(...){logResult("Reload output unavailable",E_OUTOFMEMORY);}
+        capture->Release();
     }
     logResult("Automatic .reload",hr);
-    if(hr==S_OK)
-        control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
-            "[ExdiVBox] Module list refreshed.\n");
-    else
+    if(hr!=S_OK)
         control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_WARNING,
             "[ExdiVBox] Automatic .reload failed (0x%08lX).\n",static_cast<unsigned long>(hr));
 }

@@ -110,6 +110,15 @@ int main() {
             CHECK(host.enter(second));
         }
         {
+            CHECK(exdi::reloadProgress("ModLoad: 803bc000 803cc000 kdcom.dll\n"));
+            CHECK(exdi::reloadProgress(".Loading symbols for 00400000 explorer.exe\n"));
+            CHECK(exdi::reloadProgress("Loading User Symbols\r\n"));
+            CHECK(exdi::reloadProgress("...\n"));
+            CHECK(!exdi::reloadProgress("Loading symbols for foo.sys failed"));
+            CHECK(!exdi::reloadProgress("*** ERROR: Symbol file could not be found."));
+            CHECK(!exdi::reloadProgress("WARNING: Unable to verify checksum"));
+            CHECK(!exdi::reloadProgress("*** Fatal System Error: 0x0000001a"));
+            CHECK(!exdi::reloadProgress("Breakpoint 0 hit"));
             CHECK(exdi::autoResumeEnabled(true,false,nullptr));
             CHECK(exdi::autoResumeEnabled(false,true,L"1"));
             CHECK(!exdi::autoResumeEnabled(false,true,L"0"));
