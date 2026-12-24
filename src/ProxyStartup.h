@@ -4,6 +4,19 @@
 #include <string>
 
 namespace exdi {
+// Only applied to complete lines from our private .reload command.
+inline bool reloadProgress(const std::string& line) {
+    const auto start=line.find_first_not_of(". \t\r\n");
+    if(start==std::string::npos)return true;
+    if(line.find("ERROR")!=std::string::npos || line.find("WARNING")!=std::string::npos ||
+       line.find("failed")!=std::string::npos)return false;
+    for(const char* prefix:{"ModLoad:", "ModUnload:", "Loading symbols for ",
+                            "Loading Kernel Symbols", "Loading User Symbols",
+                            "Loading unloaded module list", "Connected to "})
+        if(line.compare(start,std::char_traits<char>::length(prefix),prefix)==0)return true;
+    return false;
+}
+
 inline bool autoResumeEnabled(bool missing, bool readable, const wchar_t* value) {
     return missing || (readable && value && !std::wcscmp(value,L"1"));
 }

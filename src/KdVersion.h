@@ -78,15 +78,39 @@ inline bool parseVersionBlock(const std::vector<uint8_t>& bytes,
     return true;
 }
 
+struct PcrDescriptor {
+    uint32_t base=0,limit=0,flags=0;
+};
+
 // x86 KGDT_R0_PCR is selector 0x30, even when FS currently selects a user TEB.
 template<typename Reader>
-uint32_t x86PcrFromGdt(Reader read,uint32_t base,uint32_t limit) {
+uint32_t x86PcrFromGdt(Reader read,uint32_t base,uint32_t limit,PcrDescriptor* result=nullptr) {
     std::vector<uint8_t> descriptor;
     if (base<0x80000000u || base>0xffffffc8u || limit<0x37 || limit>0xffff ||
         !read(base+0x30u,8,descriptor) || descriptor.size()!=8) return 0;
-    if ((descriptor[5]&0xf8u)!=0x90u) return 0; // present ring-zero data
-    return read16(descriptor,2) | (uint32_t(descriptor[4])<<16) |
+    if ((descriptor[5]&0xfeu)!=0x92u) return 0; // present, writable ring-zero data
+    PcrDescriptor d;
+    d.base=read16(descriptor,2) | (uint32_t(descriptor[4])<<16) |
            (uint32_t(descriptor[7])<<24);
+    d.limit=read16(descriptor,0) | (uint32_t(descriptor[6]&15u)<<16);
+    if(descriptor[6]&0x80u)d.limit=(d.limit<<12)|0xfffu;
+    d.flags=descriptor[5] | (uint32_t(descriptor[6]&0xf0u)<<8);
+    if(d.limit<0x3fu || d.base<0x80000000u || (d.base&3u))return 0;
+    if(result)*result=d;
+    return d.base;
+}
+
+// Cross-check the KPCR self pointer and the actual KGDT_R0_PCR entry
+// before using its hidden segment state. Never substitute this for a TEB.
+template<typename Reader>
+bool readPcrDescriptor(Reader read,uint32_t pcr,PcrDescriptor& result) {
+    std::vector<uint8_t> bytes;
+    if(pcr<0x80000000u || pcr>0xffffffc0u || (pcr&3u) ||
+       !read(pcr+0x1c,0x24,bytes) || bytes.size()!=0x24 || read32(bytes,0)!=pcr)return false;
+    PcrDescriptor d;
+    if(x86PcrFromGdt(read,read32(bytes,0x20),0xffff,&d)!=pcr)return false;
+    result=d;
+    return true;
 }
 
 template<typename Reader>

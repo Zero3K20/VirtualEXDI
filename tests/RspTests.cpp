@@ -56,6 +56,15 @@ int main() {
             CHECK(!proxy.kernelBase());
             server.publishKernel(0x80800000,0x82a01000);
             CHECK(proxy.pcrBase()==0x82a01000);
+            CHECK(!proxy.symbolsPending());
+            server.requestSymbols(true);
+            CHECK(proxy.symbolsPending() && proxy.takeSymbols());
+            CHECK(!proxy.takeSymbols());
+            server.requestSymbols(true);
+            server.requestSymbols(false);
+            CHECK(!proxy.takeSymbols());
+            server.requestSymbols(true);
+            CHECK(proxy.takeSymbols());
             server.signalBugCheck(0xdeadbeef);
             CHECK(proxy.pendingBugCheck()==0xdeadbeef);
             proxy.signalBugCheck(0);
@@ -101,6 +110,15 @@ int main() {
             CHECK(host.enter(second));
         }
         {
+            CHECK(exdi::reloadProgress("ModLoad: 803bc000 803cc000 kdcom.dll\n"));
+            CHECK(exdi::reloadProgress(".Loading symbols for 00400000 explorer.exe\n"));
+            CHECK(exdi::reloadProgress("Loading User Symbols\r\n"));
+            CHECK(exdi::reloadProgress("...\n"));
+            CHECK(!exdi::reloadProgress("Loading symbols for foo.sys failed"));
+            CHECK(!exdi::reloadProgress("*** ERROR: Symbol file could not be found."));
+            CHECK(!exdi::reloadProgress("WARNING: Unable to verify checksum"));
+            CHECK(!exdi::reloadProgress("*** Fatal System Error: 0x0000001a"));
+            CHECK(!exdi::reloadProgress("Breakpoint 0 hit"));
             CHECK(exdi::autoResumeEnabled(true,false,nullptr));
             CHECK(exdi::autoResumeEnabled(false,true,L"1"));
             CHECK(!exdi::autoResumeEnabled(false,true,L"0"));
@@ -320,6 +338,31 @@ int main() {
             CHECK(!kd::x86PcrFromGdt(read,gdt,0x36));
             access=0xf3;
             CHECK(!kd::x86PcrFromGdt(read,gdt,0x3ff));
+        }
+
+        {
+            // Descriptor captured in the ReactOS 0.3.31 EXDI trace.
+            const uint32_t pcr=0xffdff000u;
+            uint8_t access=0x93;
+            bool self=true;
+            auto read=[&](uint64_t address,size_t n,std::vector<uint8_t>& data){
+                if(address==pcr+0x1c && n==0x24){
+                    data.assign(n,0);
+                    const uint32_t gdt=0x80bae000;
+                    if(self)std::memcpy(data.data(),&pcr,4);
+                    std::memcpy(data.data()+0x20,&gdt,4);
+                }else if(address==0x80bae030 && n==8)
+                    data={1,0,0,0xf0,0xdf,access,0xc0,0xff};
+                else return false;
+                return true;
+            };
+            kd::PcrDescriptor d;
+            CHECK(kd::readPcrDescriptor(read,pcr,d));
+            CHECK(d.base==pcr && d.limit==0x1fff && d.flags==0xc093);
+            access=0xf3;
+            CHECK(!kd::readPcrDescriptor(read,pcr,d));
+            access=0x93;self=false;
+            CHECK(!kd::readPcrDescriptor(read,pcr,d));
         }
 
         // KPCR, version, list, signature and size from the x86 ReactOS

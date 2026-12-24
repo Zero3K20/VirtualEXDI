@@ -15,6 +15,7 @@ class PrintChannel {
         volatile LONG resumePath; // diagnostic only, never controls execution
         volatile LONG debuggerPid; // WinDbg claims this connection once
         volatile LONG bugCheck;
+        volatile LONG reloadSymbols;
         volatile LONG savedContext, savedIp;
         volatile LONG discovery;
         volatile LONG pcr;
@@ -41,7 +42,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v8.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v9.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -104,6 +105,15 @@ public:
         if (!box) return AttachStop::Unknown;
         return InterlockedCompareExchange(&box->retired,0,0)
             ?AttachStop::Retired:AttachStop::Initial;
+    }
+    void requestSymbols(bool pending) {
+        if(box)InterlockedExchange(&box->reloadSymbols,pending?1:0);
+    }
+    bool symbolsPending() const {
+        return box && InterlockedCompareExchange(&box->reloadSymbols,0,0)!=0;
+    }
+    bool takeSymbols() {
+        return box && InterlockedExchange(&box->reloadSymbols,0)!=0;
     }
     void publishContext(uint32_t address,uint32_t ip=0) {
         if(!box)return;

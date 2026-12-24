@@ -1,4 +1,4 @@
-// ExdiVBox 0.3.31: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.34: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "SurrogateWatch.h"
 #include "ExdiLegacyAbi.h"
@@ -56,6 +56,7 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
     bool x64;
     bool haltNotificationPending=false;
     bool stepTrap=false;
+    kd::PcrDescriptor pcrDescriptor{};
     HRESULT ready() {
         if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
@@ -113,7 +114,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.31 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.34 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -164,7 +165,7 @@ public:
     )}
     API Run() override {GUARDED(
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        hr=vbox.run();if(hr==S_OK){haltNotificationPending=true;stepTrap=false;}
+        hr=vbox.run();if(hr==S_OK){haltNotificationPending=true;stepTrap=false;pcrDescriptor={};}
         trace(L"IeXdiServer::Run",hr);return hr;
     )}
     API Halt() override {GUARDED(
@@ -197,6 +198,7 @@ public:
             trace(L"IeXdiServer::DoSingleStep failed",hr);
             return hr;
         }
+        pcrDescriptor={};
         stepTrap=trap;
         haltNotificationPending=false;
         // WinDbg can register after the call and query the completed stop.
@@ -397,6 +399,11 @@ public:
                 trace(message,failure);
                 return failure;
             }
+            pcrDescriptor={};
+            if(kd::readPcrDescriptor(reader,pcr,pcrDescriptor))
+                traceAscii("Validated PCR selector 0x30 base=0x"+rsp::hex(pcrDescriptor.base)+
+                    " limit=0x"+rsp::hex(pcrDescriptor.limit)+" flags=0x"+rsp::hex(pcrDescriptor.flags));
+            else trace(L"PCR descriptor unavailable, retaining VirtualBox segment state");
             memcpy(outBuffer,versionBytes.data(),kd::KD_VERSION_BLOCK_SIZE);
             vbox.publishKernel(version.kernelBase,pcr);
             traceAscii("VDKG validated KPCR at 0x"+rsp::hex(pcr));
@@ -555,9 +562,23 @@ public:
         if(wantDescriptors&&SUCCEEDED(hr)){
             X86_SEG_DESC_INFO cs{},ss{},gs{},fs{},es{},ds{},ldtrDesc{},trDesc{};
             DWORD idtBase=0,idtLimit=0,gdtBase=0,gdtLimit=0,ldtr=0,tr=0;
+            bool haveFs=monitorDescriptor(registers,"fs",fs);
+            if(legacy.SegFs==0x30 && (!haveFs || !fs.Base || !fs.Limit || !fs.Flags)){
+                if(!pcrDescriptor.base && vbox.sessionChannel().kernelBase()){
+                    auto read=[this](uint64_t addr,size_t n,std::vector<uint8_t>& bytes){
+                        return SUCCEEDED(vbox.readRaw(addr,n,bytes));
+                    };
+                    kd::readPcrDescriptor(read,vbox.sessionChannel().pcrBase(),pcrDescriptor);
+                }
+                if(pcrDescriptor.base){
+                    fs={pcrDescriptor.base,pcrDescriptor.limit,pcrDescriptor.flags};
+                    haveFs=true;
+                    trace(L"Recovered FS descriptor from validated PCR selector");
+                }
+            }
             haveDescriptors=monitorDescriptor(registers,"cs",cs)&&
                 monitorDescriptor(registers,"ss",ss)&&monitorDescriptor(registers,"gs",gs)&&
-                monitorDescriptor(registers,"fs",fs)&&monitorDescriptor(registers,"es",es)&&
+                haveFs&&monitorDescriptor(registers,"es",es)&&
                 monitorDescriptor(registers,"ds",ds)&&
                 monitorDword(registers,"idtr_base",idtBase)&&
                 monitorDword(registers,"idtr_lim",idtLimit)&&
@@ -697,7 +718,7 @@ static LONG setStr(HKEY key,const wchar_t* name,const wchar_t* value){return Reg
 extern "C" API DllRegisterServer(){
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,regPath,0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.31 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.34 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.
