@@ -8,11 +8,40 @@
 namespace exdi {
 // ReactOS x86 exposes KiBugCheckData[5] through the 64-bit KDBG
 // layout. Only the pointer slot is 64-bit. Each guest word is 32-bit.
+struct BugCheckRecord {
+    uint32_t words[5]{};
+    uint32_t context=0;
+    uint32_t contextIp=0;
+    // Consecutive i386 CONTEXT fields from SegGs through SegSs.
+    uint32_t core[16]{};
+    uint64_t eventPc(uint64_t live) const { return context?contextIp:live; }
+    bool savedRegister(const char* name,uint32_t& value) const {
+        static const char* const names[]={"gs","fs","es","ds","edi","esi","ebx","edx",
+                                          "ecx","eax","ebp","eip","cs","eflags","esp","ss"};
+        if(!context || !name)return false;
+        for(unsigned i=0;i<16;i++){
+            if(std::strcmp(names[i],name))continue;
+            value=core[i];
+            return true;
+        }
+        return false;
+    }
+    bool unchanged(const char* const* keys,const uint64_t* values,size_t count) const {
+        for(size_t i=0;i<count;i++){
+            uint32_t saved=0;
+            if(!savedRegister(keys[i],saved) || values[i]!=saved)return false;
+        }
+        return true;
+    }
+    bool valid() const { return words[0]!=0; }
+};
+
 struct BugCheckWatch {
+    bool reported=false;
     uint32_t address=0;
     bool latched=false;
     template<class Reader>
-    uint32_t locate(Reader read,uint32_t pcr) const {
+    uint32_t locate(Reader read,uint32_t pcr,uint32_t* saved=nullptr) const {
         kd::VersionBlock version;
         std::vector<uint8_t> bytes;
         auto copy=[&](uint64_t addr,size_t count,std::vector<uint8_t>& out){
@@ -29,14 +58,53 @@ struct BugCheckWatch {
            kd::read32(bytes,0x48)!=version.loadedModuleList ||
            !kd::isKernelPointer(kd::read64(bytes,0x88),ptr) || (ptr&3u) ||
            ptr>0xffffffecu)return 0;
+        // KDDEBUGGER_DATA64.SavedContext is a pointer to the CONTEXT itself.
+        if(saved)kd::isKernelPointer(kd::read64(bytes,0x28),*saved);
         return ptr;
+    }
+    template<class Reader>
+    BugCheckRecord stopped(Reader read,uint32_t pcr,uint32_t liveSp=0) {
+        // Read again after the actual stop. The running sample can precede
+        // the parameter stores, and its mailbox may already be acknowledged.
+        uint32_t saved=0;
+        const auto ptr=locate(read,pcr,&saved);
+        BugCheckRecord record;
+        if(!ptr || !read(ptr,record.words,20))return {};
+        if(!record.valid()){ reported=latched=false; return {}; }
+        if(reported)return {};
+        reported=latched=true;
+        // ReactOS KeBugCheckWithTf saves a local i386 CONTEXT. It can
+        // leave ContextFlags unset. Validate the stack and control fields
+        // instead, and never use a user-mode or stale off-stack record.
+        constexpr uint32_t size=0x2cc;
+        if(liveSp>=0x80000000u && saved>=liveSp && saved-liveSp<=0x10000u &&
+           !(saved&3u) && saved<=0xffffffffu-size){
+            std::vector<uint8_t> frame(size);
+            if(read(saved,frame.data(),size)){
+                const auto ip=kd::read32(frame,0xb8), sp=kd::read32(frame,0xc4);
+                const auto cs=kd::read16(frame,0xbc), ss=kd::read16(frame,0xc8);
+                if(ip>=0x80000000u && ip!=0xffffffffu && sp>=saved+size &&
+                   sp-liveSp<=0x10000u && !(sp&3u) && cs && !(cs&3) &&
+                   ss && !(ss&3) && (kd::read32(frame,0xc0)&2u)){
+                    for(unsigned i=0;i<16;i++){
+                        const auto offset=0x8cu+4*i;
+                        // RtlCaptureContext stores selectors as words.
+                        record.core[i]=(i<4 || i==12 || i==15)
+                            ?kd::read16(frame,offset):kd::read32(frame,offset);
+                    }
+                    record.context=saved;
+                    record.contextIp=ip;
+                }
+            }
+        }
+        return record;
     }
     template<class Reader>
     uint32_t poll(Reader read,uint32_t pcr) {
         if(!address)address=locate(read,pcr);
         uint32_t code=0;
         if(!address || !read(address,&code,4)) { address=0; return 0; }
-        if(!code) { latched=false; return 0; }
+        if(!code) { reported=latched=false; return 0; }
         if(latched)return 0;
         // Revalidate after a restart before asking WinDbg to interrupt.
         uint32_t confirm=0;

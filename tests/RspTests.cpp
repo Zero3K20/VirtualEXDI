@@ -60,6 +60,13 @@ int main() {
             CHECK(proxy.pendingBugCheck()==0xdeadbeef);
             proxy.signalBugCheck(0);
             CHECK(!server.pendingBugCheck());
+            server.publishContext(0xaeeca6c4,0x804b4648);
+            CHECK(proxy.pendingContext()==0xaeeca6c4 && proxy.contextIp()==0x804b4648);
+            CHECK(!proxy.claimContext(0xaeeca6c8));
+            CHECK(proxy.claimContext(0xaeeca6c4) && !proxy.claimContext(0xaeeca6c4));
+            server.publishContext(0xaeeca6c4,0x804b4648);
+            server.publishContext(0);
+            CHECK(!proxy.pendingContext() && !proxy.contextIp());
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()+1));
             CHECK(watcher.debuggerPid()==GetCurrentProcessId());
@@ -363,6 +370,72 @@ int main() {
             CHECK(!crash.poll(load,pcr));
             store32(block+0x48,0x8060e500);
             CHECK(crash.poll(load,pcr)==0xdeadbeef);
+            // The live sample may arrive before all four arguments exist.
+            CHECK(!crash.stopped(load,pcr).valid());
+            store32(0x80511004,0xffff1234);
+            store32(0x80511008,2);
+            store32(0x8051100c,0);
+            store32(0x80511010,0x80401234);
+            const auto stoppedCrash=crash.stopped(load,pcr);
+            CHECK(stoppedCrash.words[0]==0xdeadbeef && stoppedCrash.words[1]==0xffff1234);
+            CHECK(stoppedCrash.words[2]==2 && stoppedCrash.words[3]==0 &&
+                  stoppedCrash.words[4]==0x80401234);
+            CHECK(!crash.stopped(load,pcr).valid());
+            store32(0x80511000,0);
+            CHECK(!crash.poll(load,pcr));
+            store32(0x80511000,0x7e);
+            CHECK(crash.stopped(load,pcr).words[0]==0x7e);
+            exdi::BugCheckWatch attach;
+            CHECK(attach.stopped(load,pcr).words[0]==0x7e);
+            CHECK(!attach.poll(load,pcr));
+            // Stack addresses and KDBG pointer from the 0x1a trace.
+            // The log did not contain the CONTEXT bytes. Model CaptureRest.
+            const uint32_t saved=0xaeeca6c4, liveSp=0xaeec9d78;
+            auto snapshot=[&](){
+                exdi::BugCheckWatch watch;
+                return watch.stopped(load,pcr,liveSp);
+            };
+            store32(block+0x28,saved);
+            CHECK(snapshot().valid() && !snapshot().context);
+            for(uint32_t n=0;n<0x2cc;n+=4)store32(saved+n,0);
+            store32(saved+0xb4,0xaeeca9b8);
+            store32(saved+0xb8,0x804b4648);
+            store32(saved+0xbc,8);
+            store32(saved+0xc0,0x202);
+            store32(saved+0xc4,0xaeeca9a0);
+            store32(saved+0xc8,0x10);
+            CHECK(snapshot().context==saved && snapshot().contextIp==0x804b4648);
+            // 0.3.30 reported the live Cp16550ReadLsr PC after .cxr.
+            // Replay the next trace with modeled core registers.
+            const uint32_t saved2=0xaee836c4;
+            store32(block+0x28,saved2);
+            for(uint32_t n=0;n<0x2cc;n+=4)store32(saved2+n,0);
+            const char* names[]={"gs","fs","es","ds","edi","esi","ebx","edx",
+                                 "ecx","eax","ebp","eip","cs","eflags","esp","ss"};
+            uint64_t expected[]={0,0x30,0x23,0x23,4,5,6,7,8,9,0xaee839b8,0x804b4648,8,0x202,0xaee839a0,0x10};
+            for(unsigned i=0;i<16;i++)store32(saved2+0x8c+4*i,static_cast<uint32_t>(expected[i]));
+            store32(saved2+0xbc,0xcccc0008);
+            exdi::BugCheckWatch again;
+            const auto view=again.stopped(load,pcr,0xaee82d78);
+            CHECK(view.eventPc(0x803bdf91)==0x804b4648 && view.unchanged(names,expected,16));
+            expected[14]=0xaee82d78;
+            CHECK(!view.unchanged(names,expected,16));
+            uint32_t value=0;
+            CHECK(view.savedRegister("esp",value) && value==0xaee839a0);
+            CHECK(!view.savedRegister("cr3",value));
+            CHECK(exdi::BugCheckRecord{}.eventPc(0x803bdf91)==0x803bdf91);
+            store32(block+0x28,saved);
+            store32(saved+0xbc,0x1b);
+            CHECK(snapshot().valid() && !snapshot().context);
+            store32(saved+0xbc,8);
+            store32(saved+0xc4,liveSp);
+            CHECK(!snapshot().context);
+            store32(saved+0xc4,0xaeeca9a0);
+            store32(block+0x2c,0x12345678);
+            CHECK(!snapshot().context);
+            store32(block+0x2c,0);
+            store32(0x80511000,0);
+            CHECK(!snapshot().valid() && !snapshot().context);
             store32(block+480,0x80500000);
             store32(block+488,0x80508000);
             store32(block+496,0x80510000);

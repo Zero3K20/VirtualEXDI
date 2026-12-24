@@ -56,6 +56,27 @@ class GdbBackend {
     exdi::PrintChannel prints;
     uint32_t guestPcr=kd::X86_PCR_ADDRESS;
     exdi::BugCheckWatch crash;
+    exdi::BugCheckRecord crashStop;
+    exdi::BugCheckRecord captureCrash(const rsp::Registers& snapshot) {
+        auto read=[this](uint32_t addr,void* dest,uint32_t size){
+            std::vector<uint8_t> bytes;
+            if(!client.read(addr,size,bytes) || bytes.size()!=size)return false;
+            std::memcpy(dest,bytes.data(),size);
+            return true;
+        };
+        const auto sp=snapshot.find("esp");
+        auto record=crash.stopped(read,guestPcr,sp==snapshot.end()?0:static_cast<uint32_t>(sp->second));
+        if(record.valid()){
+            std::string line="Stopped KiBugCheckData";
+            for(auto word:record.words)line+=" 0x"+rsp::hex(word);
+            traceAscii(line);
+            if(record.context)traceAscii("KDBG SavedContext=0x"+rsp::hex(record.context)+
+                " EIP=0x"+rsp::hex(record.contextIp)+" live EIP=0x"+
+                rsp::hex(snapshot.count("eip")?snapshot.at("eip"):0));
+            else trace(L"No validated KDBG SavedContext, keeping live registers");
+        }
+        return record;
+    }
     std::mutex liveRead;
     std::atomic<bool> interruptPending{false}, awaitingStop{false};
     bool waitWithOutput(std::string& stop) {
@@ -199,7 +220,16 @@ public:
     const exdi::PrintChannel& sessionChannel() const { return prints; }
     void beginDiscovery(){prints.beginDiscovery();}
     void publishKernel(uint32_t base,uint32_t pcr){
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return;
         guestPcr=pcr;
+        if(!crashStop.valid() && prints.attachStop()==exdi::AttachStop::Initial){
+            crashStop=captureCrash(regs);
+            if(crashStop.valid()){
+                prints.retireAttach();
+                prints.publishContext(crashStop.context,crashStop.contextIp);
+            }
+        }
         prints.publishKernel(base,pcr);
     }
     bool is64()const{return x64;}
@@ -261,7 +291,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.28: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.31: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -289,6 +319,16 @@ public:
         HRESULT hr=ensure();if(FAILED(hr))return hr;
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        // DbgEng can discard a .cxr scope during !analyze or .reload.
+        // Serve the immutable crash record for the whole event instead.
+        if(crashStop.context){
+            for(size_t i=0;i<count;i++){
+                uint32_t value=0;
+                if(!crashStop.savedRegister(keys[i],value))return E_NOTIMPL;
+                values[i]=value;
+            }
+            return S_OK;
+        }
         std::vector<uint32_t> fetched;
         const bool available=rsp::readRegisterGroup(
             keys,count,regs,cachedMonitorRegisters,monitorRegistersAttempted,
@@ -315,6 +355,16 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
 
+        if(crashStop.context){
+            // Accept an unchanged SetContext echo without applying a historical
+            // EIP/ESP to the halted CPU. Reject edits as an atomic group.
+            if(!crashStop.unchanged(keys,values,count)){
+                trace(L"Saved bug-check registers are read-only",E_NOTIMPL);
+                return E_NOTIMPL;
+            }
+            if(registersWritten)*registersWritten=count;
+            return S_OK;
+        }
         std::vector<rsp::PendingRegister> pending;
         pending.reserve(count);
 
@@ -503,6 +553,8 @@ public:
             traceAscii(client.lastError(),runResult);
             return runResult;
         }
+        crashStop={};
+        prints.publishContext(0);
         regs.swap(fresh);
         lastPc=regs.at(x64?"rip":"eip");
         pc=lastPc;
@@ -537,6 +589,8 @@ public:
             }
         }
         prints.retireAttach();
+        crashStop={};
+        prints.publishContext(0);
         interruptPending=false;
         prints.signalBugCheck(0);
         crash.address=0;
@@ -559,7 +613,7 @@ public:
                 prints.signalBugCheck(0);
                 if(stopped)traceAscii("Run worker received stop: "+stop);
                 else traceAscii("Run worker failed: "+client.lastError());
-                bool userStop=false;
+                exdi::BugCheckRecord record;
                 HRESULT result=S_OK;
                 rsp::Registers freshRegisters;
                 if(stopped){
@@ -586,11 +640,15 @@ public:
                 }else{
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
+                if(stopped && prints.kernelBase()){
+                    try { record=captureCrash(freshRegisters); }
+                    catch(...) { trace(L"Could not sample halted KiBugCheckData"); }
+                }
                 // Do not hold up Halt while flushing hundreds of live-read log entries.
                 const auto events=client.takeTraceLog();
                 {
                     std::lock_guard<std::mutex> stateLock(stateMutex);
-                    userStop=userStopRequested;
+                    crashStop=record;
                     if(stopped){
                         regs.swap(freshRegisters);
                         auto ip=regs.find(x64?"rip":"eip");
@@ -602,6 +660,7 @@ public:
                     }
                     runResult=result;
                     running=false;
+                    if(stopped)prints.publishContext(record.context,record.contextIp);
                 }
                 stateChanged.notify_all();
                 if(!stopped)trace(L"GDB run-control connection failed",result);
@@ -645,13 +704,22 @@ public:
         }
         return runError?runResult:S_OK;
     }
-    HRESULT runStatus(bool& isRunning,bool& failed,bool& userStop,uint64_t& pc){
+    bool lastCrash(uint64_t& pc) {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running || runError || !crashStop.valid())return false;
+        pc=crashStop.eventPc(lastPc);
+        return true;
+    }
+    HRESULT runStatus(bool& isRunning,bool& failed,bool& userStop,uint64_t& pc,DWORD& exception){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
         std::lock_guard<std::mutex> lock(stateMutex);
         isRunning=running;
         failed=runError;
-        userStop=userStopRequested;
-        pc=lastPc;
+        // EXDI carries a breakpoint exception, not the STOP number.
+        // DbgEng reads the actual five bug-check words from guest memory.
+        exception=(!running && !runError && crashStop.valid())?EXCEPTION_BREAKPOINT:0;
+        userStop=userStopRequested && !exception;
+        pc=exception?crashStop.eventPc(lastPc):lastPc;
         return S_OK;
     }
 };
