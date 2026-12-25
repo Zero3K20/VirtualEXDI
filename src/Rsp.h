@@ -919,9 +919,9 @@ public:
         return true;
     }
 
-    // Only for explicit EXDI writes while stopped. Never replay a partial
+    // For stopped EXDI writes and the opt-in KD presence worker. Never replay a partial
     // transfer or a request whose completion is unknown (e.g. a timeout).
-    bool writeStopped(uint64_t address,const uint8_t* bytes,size_t length,
+    bool writeWithByteFallback(uint64_t address,const uint8_t* bytes,size_t length,
                       size_t& completed,bool x86) {
         bool rejected=false;
         if (write(address,bytes,length,&completed,&rejected)) return true;
@@ -932,7 +932,7 @@ public:
         // Keep the trailing space for stubs that drop the final character.
         const std::string value=hex(bytes[0]);
         std::string output;
-        record("Stopped byte write rejected (E81), trying VirtualBox monitor eb");
+        record("Guest byte write rejected (E81), trying VirtualBox monitor eb");
         if (!monitorCommand("eb %0x"+hex(address)+" 0x"+(value.size()==1?"0":"")+value+" ",output))
             return false;
         if (!stopNotification.empty()) {

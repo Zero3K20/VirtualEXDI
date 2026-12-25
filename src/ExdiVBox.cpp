@@ -1,4 +1,4 @@
-// ExdiVBox 0.3.45: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.47: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "SurrogateWatch.h"
 #include "ExdiLegacyAbi.h"
@@ -48,7 +48,8 @@ static HRESULT exdiReadFailure(HRESULT hr) {
 class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86ExContext {
     volatile LONG refs=1;
     exdi::ServerLifetime lifetime;
-    GdbBackend vbox;
+    std::shared_ptr<GdbBackend> transport;
+    GdbBackend& vbox;
     ComRef<IeXdiClientNotifyRunChg> runListener;
     ComRef<IeXdiClientNotifyMemChg> memListener;
     bool x64;
@@ -90,7 +91,11 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
         return mapped;
     }
 public:
-    Server(bool a,unsigned slot):lifetime(slot),vbox(slot),x64(a){InterlockedIncrement(&objects);}
+    Server(bool a,unsigned slot):lifetime(slot),transport(std::make_shared<GdbBackend>(slot)),
+        vbox(*transport),x64(a){
+        lifetime.track(transport);
+        InterlockedIncrement(&objects);
+    }
     bool accepted()const{return lifetime.accepted();}
     API QueryInterface(REFIID iid,void** out) override {
         if(!out)return E_POINTER; *out=nullptr;
@@ -112,7 +117,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.45 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.47 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -715,7 +720,7 @@ static HRESULT registerClass(const std::wstring& id){
     const auto appPath=L"Software\\Classes\\AppID\\"+id;
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,keyPath.c_str(),0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.45 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.47 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.

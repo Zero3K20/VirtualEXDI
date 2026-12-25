@@ -14,6 +14,7 @@
 #include "PrintChannel.h"
 #include "AutoLog.h"
 #include "KdRetrySymbols.h"
+#include "KdPresence.h"
 
 inline std::wstring env(const wchar_t* key){
     DWORD n=GetEnvironmentVariableW(key,nullptr,0);
@@ -109,6 +110,48 @@ class GdbBackend {
     }
     std::mutex liveRead;
     std::atomic<bool> interruptPending{false}, awaitingStop{false};
+    exdi::PresenceWatch presence;
+    using PresenceResult=exdi::PresenceWatch::Result;
+    PresenceResult lastPresence=PresenceResult::Changed;
+    std::atomic<bool> emulatePresence{false};
+    std::mutex presenceCleanup;
+    // Called by the stopped owner or by the sole run worker. Serialize each
+    // transaction with Ctrl+C, including the E81 fallback and its readback.
+    PresenceResult updatePresence(bool restore) noexcept {
+        try {
+            auto allowed=[&]{
+                return client.ok() && client.lastStopNotification().empty() &&
+                       (restore || (emulatePresence && !interruptPending));
+            };
+            auto read=[&](uint32_t address,void* dest,uint32_t n){
+                std::lock_guard<std::mutex> guard(liveRead);
+                std::vector<uint8_t> bytes;
+                if(!allowed() || !client.read(address,n,bytes) || bytes.size()!=n || !allowed())return false;
+                std::memcpy(dest,bytes.data(),n);
+                return true;
+            };
+            auto write=[&](uint32_t address,uint8_t value){
+                std::lock_guard<std::mutex> guard(liveRead);
+                size_t completed=0;
+                return allowed() && client.writeWithByteFallback(address,&value,1,completed,true) && completed==1;
+            };
+            auto result=presence.update(guestPcr,restore,read,write);
+            if(restore || lastPresence!=result){
+                switch(result){
+                case PresenceResult::Cleared: trace(L"KD presence: KdDebuggerNotPresent cleared and verified");break;
+                case PresenceResult::Restored: trace(L"KD presence: original value restored");break;
+                case PresenceResult::Disabled: trace(L"KD presence: inactive or invalid KD flags");break;
+                case PresenceResult::Unavailable: trace(L"KD presence: kernel exports unavailable");break;
+                case PresenceResult::Changed: trace(L"KD presence: kernel identity changed");break;
+                case PresenceResult::Failed: trace(L"KD presence: byte write or verification failed");break;
+                case PresenceResult::Pending: trace(L"KD presence: waiting for readable kernel");break;
+                case PresenceResult::Present: break;
+                }
+                lastPresence=result;
+            }
+            return result;
+        } catch(...) {return PresenceResult::Failed;}
+    }
     exdi::RetryWatch retries;
     bool retryEnabled=false;
     template<class Read>
@@ -176,6 +219,8 @@ class GdbBackend {
         // deferred by Client::request and delivered by waitStop below.
         auto nextCheck=std::chrono::steady_clock::now();
         auto nextRetry=nextCheck;
+        auto nextPresence=nextCheck;
+        bool probePresencePcr=false;
         auto nextDescriptor=nextCheck;
         auto checkDelivery=nextCheck;
         bool waiting=false,quiet=false;
@@ -187,8 +232,11 @@ class GdbBackend {
                 const auto now=std::chrono::steady_clock::now();
                 // Only the run worker owns RSP receives. Retry the standard
                 // boot PCR without interrupting the VM or relying on KdPrint.
-                if(prints.discoveryDeferred() && now>=nextCheck){
-                    nextCheck=now+std::chrono::milliseconds(100);
+                const bool early=prints.discoveryDeferred();
+                if((early && now>=nextCheck) || (probePresencePcr && now>=nextDescriptor)){
+                    probePresencePcr=false;
+                    if(early)nextCheck=now+std::chrono::milliseconds(100);
+                    const auto oldPcr=guestPcr;
                     kd::VersionBlock version;
                     std::vector<uint8_t> bytes;
                     auto probe=[&](uint64_t address,size_t count,std::vector<uint8_t>& buf){
@@ -207,11 +255,13 @@ class GdbBackend {
                         }):E_ACCESSDENIED;
                         if(SUCCEEDED(hr))found=discoverRelocated(probe,current,version,bytes,guestPcr);
                     }
-                    if(found){
+                    if(found && (early || guestPcr!=oldPcr || version.kernelBase!=prints.kernelBase())){
+                        poller={};
                         poller.pcr=guestPcr;
+                        crash.address=0;
                         prints.requestSymbols(true);
                         prints.publishKernel(version.kernelBase,guestPcr);
-                        trace(L"Early attach: guest KdVersionBlock ready");
+                        trace(early?L"Early attach: guest KdVersionBlock ready":L"KD presence: guest kernel relocated");
                         nextCheck=now;
                     }
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
@@ -223,6 +273,13 @@ class GdbBackend {
                         traceAscii("KiBugCheckData detected code=0x"+rsp::hex(code));
                         prints.signalBugCheck(code);
                     }
+                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                }
+                if(emulatePresence && prints.kernelBase() && !crash.latched && now>=nextPresence){
+                    const auto result=updatePresence(false);
+                    probePresencePcr=result==PresenceResult::Pending;
+                    const bool ready=result==PresenceResult::Present || result==PresenceResult::Cleared;
+                    nextPresence=now+std::chrono::milliseconds(ready?250:1000);
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
                 if(retryEnabled && prints.kernelBase() && now>=nextRetry && !crash.latched){
@@ -372,7 +429,21 @@ public:
         return kd::discoverRelocatedX86(read,version,bytes,pcr,fs,gdt,limit);
     }
     explicit GdbBackend(unsigned id=0):slot(id){}
+    void disconnectPresence() noexcept {
+        try {
+            std::lock_guard<std::mutex> cleanup(presenceCleanup);
+            if(!emulatePresence.exchange(false))return;
+            // Drain the run worker before issuing any teardown RSP requests.
+            if(FAILED(halt())){trace(L"KD presence: disconnected before cleanup");return;}
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if(!presence.owned)return;
+            cache.clear();
+            if(running || updatePresence(true)!=PresenceResult::Restored)
+                trace(L"KD presence: restoration could not be verified");
+        } catch(...) {trace(L"KD presence: cleanup failed");}
+    }
     ~GdbBackend(){
+        disconnectPresence();
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             if(running)client.interrupt();
@@ -422,6 +493,8 @@ public:
         if(arch!=L"x86"&&arch!=L"x64"){trace(L"Set EXDIVBOX_ARCH=x86 or x64",E_INVALIDARG);return E_INVALIDARG;}
         x64=arch==L"x64";if(layout.empty())layout=arch;if(layout!=L"x86"&&layout!=L"x64")return E_INVALIDARG;wire64=layout==L"x64";if(x64&&!wire64)return E_INVALIDARG;
         unsigned long p=1234;if(!port.empty()){wchar_t* end=nullptr;p=wcstoul(port.c_str(),&end,10);if(!end||*end||!p||p>65535)return E_INVALIDARG;}
+        emulatePresence=!x64 && env(L"EXDIVBOX_KD_PRESENCE")==L"1";
+        if(emulatePresence)trace(L"Experimental KD presence emulation enabled");
         cacheEnabled=env(L"EXDIVBOX_CACHE")==L"1";
         client.enableTrace(env(L"EXDIVBOX_RSP_TRACE")==L"1");
         const auto started=GetTickCount64();
@@ -495,7 +568,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.45: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.47: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -652,7 +725,7 @@ public:
         // one or more successful chunks (a partial write).
         cache.clear();
         size_t completed=0;
-        bool written=client.writeStopped(a,data,n,completed,!x64);
+        bool written=client.writeWithByteFallback(a,data,n,completed,!x64);
         traceRspLog();
         if(!written){
             *bytesWritten=static_cast<DWORD>(completed);
@@ -806,6 +879,8 @@ public:
                 });
             }
         }
+        if(emulatePresence && prints.kernelBase() && !crashStop.valid())
+            updatePresence(false);
         prints.retireAttach();
         crashStop={};
         prints.requestSymbols(false);
