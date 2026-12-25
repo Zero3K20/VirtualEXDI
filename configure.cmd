@@ -5,6 +5,7 @@ rem Change only the proxy startup behavior: configure.cmd --auto-resume 0 or 1
 set "KEY=HKLM\SOFTWARE\ExdiVBox"
 if /i "%~1"=="--debug-output" goto debugOutput
 if /i "%~1"=="--auto-resume" goto autoResume
+if /i "%~1"=="--kd-presence" goto kdPresence
 if /i "%~1"=="--kd-retries" goto kdRetries
 if /i "%~1"=="--auto-launch" goto autoLaunch
 set "ARCH=%~1"
@@ -60,6 +61,12 @@ if /i "%~2"=="off" (
 )
 if errorlevel 1 exit /b 1
 echo WinDbg auto-launch setting updated for this Windows user.
+exit /b 0
+
+:kdPresence
+if not "%~2"=="0" if not "%~2"=="1" (echo Usage: configure.cmd --kd-presence 0 or 1& exit /b 2)
+call :setSetting EXDIVBOX_KD_PRESENCE "%~2" || exit /b 1
+echo Experimental x86 KD presence emulation=%~2. Restart WinDbg to apply.
 exit /b 0
 
 :kdRetries

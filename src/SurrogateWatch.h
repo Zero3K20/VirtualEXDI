@@ -37,6 +37,7 @@ struct DebuggerWait {
     HANDLE debugger;
     HMODULE module;
     PrintChannel channel;
+    std::weak_ptr<GdbBackend> backend;
 };
 
 HANDLE openDebugger(DWORD pid) {
@@ -83,6 +84,9 @@ DWORD WINAPI waitForDebugger(void* context) {
         CloseHandle(wait->debugger);
     }
     if (result==WAIT_OBJECT_0) {
+        // COM may still own a server when the surrogate grace period ends.
+        // Hold a strong reference only for cleanup, never while waiting.
+        if(auto backend=wait->backend.lock())backend->disconnectPresence();
         // Let COM finish its normal disconnect first. Never scan for or
         // terminate other processes. The only fallback target is this host.
         Sleep(1500);
@@ -118,7 +122,9 @@ class ServerLifetime {
         std::make_shared<SurrogateLifetime::Client>();
     bool admitted=false,watching=false;
     unsigned slot;
+    std::weak_ptr<GdbBackend> backend;
 public:
+    void track(const std::shared_ptr<GdbBackend>& owner){backend=owner;}
     explicit ServerLifetime(unsigned id):slot(id) {
         LifetimeGuard guard;
         admitted=lifetime.enter(*client);
@@ -153,7 +159,7 @@ public:
             if (process) CloseHandle(process);
             return;
         }
-        auto wait=new(std::nothrow) DebuggerWait{client,process,self,{}};
+        auto wait=new(std::nothrow) DebuggerWait{client,process,self,{},backend};
         if (wait && !process) {
             if (!channel->shareWith(wait->channel)) {
                 trace(L"WinDbg exit watcher cannot access session channel");
