@@ -120,7 +120,8 @@ LaunchResult launchVm(const std::wstring& path,const exdi::LaunchInfo& target,Ha
         if(!view)return LaunchResult::Failed;
         std::memcpy(view,&target,sizeof(target));
         UnmapViewOfFile(view);
-        return launch(path,L"-Q "+exdi::logOptions(slot,target)+sessionOptions(slot),mapping.h,&child)?LaunchResult::Started:LaunchResult::Failed;
+        exdi::startDiagnosticLog(slot,target);
+        return launch(path,L"-Q "+sessionOptions(slot),mapping.h,&child)?LaunchResult::Started:LaunchResult::Failed;
     }
     return LaunchResult::Full;
 }

@@ -35,17 +35,10 @@ inline bool logHeader(const std::wstring& path,const LaunchInfo& info){
     return n>1 && appendLog(path,bytes,static_cast<DWORD>(n-1));
 }
 
-inline std::wstring logOptions(unsigned slot,const LaunchInfo& info){
+inline void startDiagnosticLog(unsigned slot,const LaunchInfo& info){
     const auto folder=registeredFolder(slot);
-    if(!folder.empty()){
-        const auto stem=folder+info.stem();
-        if(!logHeader(stem+L".log",info))
-            OutputDebugStringW(L"ExdiVBox: cannot write automatic diagnostic log");
-        const auto transcript=stem+L"-WinDbg.log";
-        if(logHeader(transcript,info))return L"-loga \""+transcript+L"\" ";
-    }
-    OutputDebugStringW(L"ExdiVBox: automatic WinDbg log unavailable");
-    return {};
+    if(folder.empty() || !logHeader(folder+info.stem()+L".log",info))
+        OutputDebugStringW(L"ExdiVBox: cannot write automatic diagnostic log");
 }
 
 // Each automatic slot has its own COM surrogate and WinDbg process. Cache
