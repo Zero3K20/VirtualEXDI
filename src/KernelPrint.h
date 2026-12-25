@@ -271,13 +271,15 @@ bool samplePrint(const PrintFields& fields,Reader read,PrintCursor& cursor,
     return true;
 }
 
-// A reboot temporarily removes the boot KPCR. Retire the old cursor even
-// when the new kernel reuses exactly the same buffer and write address.
+// A live memory read can briefly fail during an address-space change.
+// Require repeated failures to locate the kernel before discarding a cursor.
+// A sustained outage still handles reboots that reuse the same addresses.
 struct PrintPoller {
     uint32_t pcr=kd::X86_PCR_ADDRESS;
     PrintFields fields;
     unsigned delay=5;
     bool kernelMissing=false;
+    unsigned missingProbes=0;
     enum class Result { Retry, Idle, Publish };
     template<class Reader>
     Result poll(Reader read,PrintCursor& cursor,std::string& data,bool& lost) {
@@ -287,11 +289,13 @@ struct PrintPoller {
             discoverPrint(read,initial,&fields,&versionFound,pcr);
         PrintCursor next=kernelMissing?PrintCursor{}:cursor;
         if (discoveryFailed || !samplePrint(fields,read,next,data,lost)) {
-            if (!versionFound) kernelMissing=true;
+            if (versionFound) missingProbes=0;
+            else if (!kernelMissing && ++missingProbes>=3) kernelMissing=true;
             fields={};
             delay=(std::min)(delay*2,250u);
             return Result::Retry;
         }
+        missingProbes=0;
         cursor=next;
         const bool publish=kernelMissing || !data.empty() || lost;
         kernelMissing=false;

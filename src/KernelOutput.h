@@ -126,6 +126,10 @@ class KernelOutput {
                                   "[ExdiVBox] %s\n",message);
         warned=true;
     }
+    static bool stillStopped(IDebugControl* ctl) {
+        ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
+        return ctl->GetExecutionStatus(&status)==S_OK && status==DEBUG_STATUS_BREAK;
+    }
     void readRing(IDebugDataSpaces* mem,IDebugSymbols* symbols,IDebugControl* ctl) {
         PrintCursor now;
         std::string data;
@@ -138,7 +142,12 @@ class KernelOutput {
         const char* pdb=api?lookup(mem,symbols,now,true):nullptr;
         const char* raw=pdb?discoverPrint(reader,now,nullptr,nullptr,channel.pcrBase()):nullptr;
         const bool first=!cursor.valid();
-        if (raw || !collectPrint(cursor,now,reader,data,lost)) {
+        // WinDbg can resume during symbol lookup or a memory read. Keep
+        // the shared live cursor authoritative when the stop has expired.
+        PrintCursor next=cursor;
+        const bool collected=!raw && collectPrint(next,now,reader,data,lost);
+        if (!stillStopped(ctl)) return;
+        if (!collected) {
             char detail[320];
             if (raw)
                 std::snprintf(detail,sizeof(detail),"KdPrint lookup failed (DbgEng: %s, PDB: %s, direct: %s).",api,pdb,raw);
@@ -155,6 +164,7 @@ class KernelOutput {
             warning(ctl,detail);
             return;
         }
+        cursor=next;
         warned=false;
         if (first && data.empty())
             ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
@@ -232,7 +242,7 @@ public:
     bool active() const { return source[0]!=0; }
     void stopped(IDebugClient* client,IDebugControl* ctl) {
         if (!active() || live()) return;
-        if (!drain(ctl,client)) return;
+        if (!drain(ctl,client) || !stillStopped(ctl)) return;
         IDebugDataSpaces* mem=nullptr;
         if (client->QueryInterface(__uuidof(IDebugDataSpaces),reinterpret_cast<void**>(&mem))!=S_OK)
             return;
@@ -242,6 +252,7 @@ public:
         catch (...) { warning(ctl,"Unable to collect kernel messages."); }
         if (symbols) symbols->Release();
         mem->Release();
+        if (!stillStopped(ctl)) return;
         streaming=channel.connect(port,false);
         if (streaming) channel.start(cursor);
         else warning(ctl,"Live KdPrint channel unavailable. Collecting at stops.");

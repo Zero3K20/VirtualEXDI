@@ -800,6 +800,22 @@ int main() {
             };
             CHECK(poller.poll(countReads,live,delta,dropped)==Poll::Idle && reads==1);
             auto down=[](uint32_t,void*,uint32_t){return false;};
+            // Cached cursor read fails, then two KPCR probes fail. Recovery
+            // should neither replay retained data nor drop a new suffix.
+            for (unsigned pass=0;pass<2;++pass) {
+                for (unsigned i=0;i<3;++i)
+                    CHECK(poller.poll(down,live,delta,dropped)==Poll::Retry);
+                CHECK(!poller.kernelMissing);
+                if (!pass) {
+                    CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle && delta.empty());
+                } else {
+                    store32(0x80520004,0x7478656e);
+                    store32(0x80510000,0x80520008);
+                    CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="next");
+                }
+            }
+            store32(0x80510000,0x80520004);
+            live.write=0x80520004;
             for(unsigned attempt=0;attempt<10;++attempt)
                 CHECK(poller.poll(down,live,delta,dropped)==Poll::Retry);
             CHECK(poller.kernelMissing && poller.delay==250);
