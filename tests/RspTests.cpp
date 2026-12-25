@@ -1,6 +1,7 @@
 #include "Rsp.h"
 #include "../src/AutoLaunch.h"
 #include "../src/KdRetry.h"
+#include "../src/KdPresence.h"
 #include "../src/SurrogateLifetime.h"
 #include "../src/ProxyStartup.h"
 #include "../src/KernelPrint.h"
@@ -646,6 +647,68 @@ int main() {
             std::vector<uint8_t> recorded;
             CHECK(rsp::decodeHex("0C00CE0E060002004C010C033100000000004080FFFFFFFF00E56080FFFFFFFFB0C86180FFFFFFFF",recorded));
             for(uint32_t i=0;i<recorded.size();++i)memory[0x806014a0+i]=recorded[i];
+            {
+                // Synthetic PE32 data exports at a relocated, odd flag address.
+                constexpr uint32_t base=0x80400000,dir=base+0x2000,nt=base+128;
+                constexpr uint32_t flag=base+0x3001,enabled=flag-1;
+                for(unsigned i=0;i<512;++i)memory[base+i]=0;
+                for(unsigned i=0;i<256;++i)memory[dir+i]=0;
+                store32(base,0x5a4d);store32(base+60,128);
+                store32(nt,0x4550);store32(nt+4,0x1014c);
+                store32(nt+20,224);store32(nt+24,0x10b);
+                store32(nt+80,0x300000);store32(nt+116,16);
+                store32(nt+120,0x2000);store32(nt+124,256);
+                store32(nt+248+8,4096);store32(nt+248+12,0x3000);
+                store32(nt+248+36,0xc0000040);
+                store32(dir+20,2);store32(dir+24,2);
+                store32(dir+28,0x2040);store32(dir+32,0x2050);store32(dir+36,0x2060);
+                store32(dir+64,enabled-base);store32(dir+68,flag-base);
+                store32(dir+80,0x2070);store32(dir+84,0x2090);store32(dir+96,0x10000);
+                auto name=[&](uint32_t a,const char* text){
+                    while(*text)memory[a++]=static_cast<uint8_t>(*text++);
+                };
+                name(dir+112,"KdDebuggerEnabled");name(dir+144,"KdDebuggerNotPresent");
+                store32(0xffdf0008,100);store32(0xffdf000c,0);store32(0xffdf0010,0);
+                using Watch=exdi::PresenceWatch;
+                using Result=Watch::Result;
+                Watch watch;
+                unsigned writes=0;
+                auto send=[&](uint32_t a,uint8_t value){
+                    CHECK(a==flag);
+                    ++writes;
+                    memory[a]=value;
+                    return true;
+                };
+                auto poll=[&](bool restore=false){return watch.update(0xffdff000,restore,load,send);};
+                memory[enabled]=0;memory[flag]=1;
+                CHECK(poll()==Result::Disabled && !writes);
+                memory[enabled]=1;memory[flag]=0;
+                CHECK(poll()==Result::Present && poll(true)==Result::Restored && !writes);
+                memory[flag]=1;
+                CHECK(poll()==Result::Cleared && poll(true)==Result::Restored && !memory[flag]);
+                watch={};writes=0;memory[flag]=1;
+                CHECK(poll()==Result::Cleared && memory[flag]==0 && writes==1);
+                CHECK(poll()==Result::Present && writes==1);
+                memory[flag]=1;
+                CHECK(poll()==Result::Cleared && writes==2);
+                CHECK(poll(true)==Result::Restored && memory[flag]==1 && writes==3);
+                CHECK(poll(true)==Result::Restored && writes==3);
+                CHECK(poll()==Result::Cleared);
+                store32(0xffdf0008,1);
+                CHECK(poll(true)==Result::Changed && !memory[flag]);
+                CHECK(poll()==Result::Present && !watch.owned);
+                memory[flag]=1;
+                CHECK(watch.update(0xffdff000,false,load,[](uint32_t,uint8_t){return true;})==Result::Failed);
+                CHECK(poll()==Result::Cleared);
+                store32(dir+68,0x2010);
+                CHECK(poll()==Result::Changed && poll()==Result::Unavailable);
+                store32(dir+68,flag-base);
+                store32(nt+248+36,0xe0000040);
+                CHECK(poll()==Result::Unavailable);
+                store32(nt+248+36,0xc0000040);
+                memory[flag]=2;
+                CHECK(poll()==Result::Disabled && writes==5);
+            }
             store32(0x8061c8b0,block);
             for(unsigned i=0;i<0x318;i++)memory[block+i]=0;
             store32(block+16,0x4742444b);
@@ -1288,7 +1351,7 @@ int main() {
                 wire.input+="+"+rsp::frame(scenario==1?"01":scenario==8?"E14":"00");
                 rsp::Client client(wire);
                 size_t completed=99;
-                const bool ok=client.writeStopped(address,bytes,scenario==5?2:1,completed,scenario!=7);
+                const bool ok=client.writeWithByteFallback(address,bytes,scenario==5?2:1,completed,scenario!=7);
                 CHECK(ok==(scenario==0 || scenario==3));
                 CHECK(completed==(ok?1u:0u));
                 const bool monitorUsed=scenario==0 || scenario==1 || scenario==4 || scenario==8;
