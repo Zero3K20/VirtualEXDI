@@ -21,6 +21,23 @@ inline unsigned portNumber(const std::wstring& text) {
     return value;
 }
 
+// Only a confirmed VM process exit starts the grace period. Listener
+// changes, failed process queries and resets are not shutdown signals.
+enum class ExitAction { Watch, RequestClose, EndChild, Release };
+struct Shutdown {
+    bool closing=false;
+    uint64_t since=0;
+    ExitAction poll(bool vmExited,bool debuggerExited,uint64_t now){
+        if(debuggerExited)return ExitAction::Release;
+        if(!vmExited)return ExitAction::Watch;
+        if(!closing){
+            since=now;
+            closing=true;
+        }
+        return now-since>=10000 ? ExitAction::EndChild : ExitAction::RequestClose;
+    }
+};
+
 // Classify the server end only. Never connect to test readiness.
 struct Listener {
     uint32_t owner=0;

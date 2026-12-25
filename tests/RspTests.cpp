@@ -65,9 +65,9 @@ int main() {
                 CHECK(exdi::sessionSlot(guid.c_str())==static_cast<int>(slot));
                 const auto arg=sessionOptions(slot);
                 const auto provider=arg.substr(5,arg.size()-6);
-                const wchar_t* argv[]={L"windbg.exe",L"-kx",provider.c_str()};
+                const wchar_t* argv[]={L"windbg.exe",L"-Q",L"-kx",provider.c_str()};
                 unsigned selected=0;
-                CHECK(exdi::isExdiLaunch(3,argv,false,&selected) && selected==slot);
+                CHECK(exdi::isExdiLaunch(4,argv,false,&selected) && selected==slot);
                 CHECK(exdi::channelKey(slot,1234)==exdi::channelKey(slot,4567));
                 CHECK(exdi::channelKey(slot,1234)>65535);
                 CHECK(exdi::channelKey(slot,1234)!=exdi::channelKey(slot-1,1234));
@@ -90,6 +90,14 @@ int main() {
             CHECK(!boots[111].observe(a,12) && boots[222].observe(b,13));
             boots[222].handled=true;
             CHECK(boots[111].observe(a,14) && !boots[222].observe(b,13));
+            Shutdown firstExit,otherExit;
+            CHECK(firstExit.poll(false,false,30000)==ExitAction::Watch);
+            CHECK(firstExit.poll(true,false,31000)==ExitAction::RequestClose);
+            CHECK(otherExit.poll(false,false,42000)==ExitAction::Watch);
+            CHECK(firstExit.poll(true,false,40999)==ExitAction::RequestClose);
+            CHECK(firstExit.poll(true,false,41000)==ExitAction::EndChild);
+            CHECK(firstExit.poll(true,true,41100)==ExitAction::Release);
+            CHECK(otherExit.poll(false,true,43000)==ExitAction::Release);
             Readiness gate;
             CHECK(!gate.sample(1234,0,true,0x10));
             CHECK(!gate.sample(1234,6000,true,1)); // protected, no paging
