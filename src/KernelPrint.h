@@ -307,4 +307,25 @@ inline void cleanPrint(std::string& text) {
         if ((b<32 && c!='\t' && c!='\n' && c!='\r') || b==127) c=' ';
     }
 }
+
+// Leave the offset at the first rejected chunk so a retry cannot replay
+// a prefix that the debugger already accepted.
+template<class Emit>
+bool emitPrint(std::string& data,size_t& pos,Emit emit) {
+    if (!pos) cleanPrint(data);
+    while (pos<data.size()) {
+        char chunk[513];
+        size_t n=(std::min)(data.size()-pos,sizeof(chunk)-1);
+        // Forward complete lines immediately and preserve partial lines
+        // verbatim, including prints without a terminating newline.
+        const auto start=data.data()+pos;
+        const auto lf=static_cast<const char*>(std::memchr(start,'\n',n));
+        if (lf) n=static_cast<size_t>(lf-start)+1;
+        std::memcpy(chunk,data.data()+pos,n);
+        chunk[n]=0;
+        if (!emit(chunk,lf || pos+n==data.size())) return false;
+        pos+=n;
+    }
+    return true;
+}
 } // namespace exdi

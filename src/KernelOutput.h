@@ -15,19 +15,46 @@ class KernelOutput {
     PrintChannel channel;
     unsigned port=1234;
     bool streaming=false;
-    void drain(IDebugControl* ctl,IDebugClient* client=nullptr) {
-        if (!streaming) return;
+    void (*diagnostic)(const char*,HRESULT);
+    std::string pending;
+    size_t offset=0;
+    bool rejected=false,reported=false;
+    bool deliver(IDebugControl* ctl,IDebugClient* client) {
+        if (pending.empty()) return true;
+        const HRESULT hr=print(ctl,pending,client,&offset);
+        if (FAILED(hr)) {
+            if (!rejected && diagnostic) diagnostic("KdPrint ControlledOutput failed, retaining unsent bytes",hr);
+            rejected=true;
+            return false;
+        }
+        if ((!reported || rejected) && diagnostic) {
+            char message[96];
+            std::snprintf(message,sizeof(message),"KdPrint DbgEng accepted batch bytes=%zu",pending.size());
+            diagnostic(message,hr);
+        }
+        reported=true;
+        rejected=false;
+        pending.clear();
+        offset=0;
+        return true;
+    }
+    bool drain(IDebugControl* ctl,IDebugClient* client) {
         try {
-            std::string data;
+            // Finish the local batch before acknowledging another mailbox.
+            if (!deliver(ctl,client)) return false;
+            if (!streaming) return true;
             bool lost=false;
-            if (!channel.receive(cursor,data,lost)) {
+            if (!channel.receive(cursor,pending,lost)) {
                 streaming=false;
                 warning(ctl,"Live KdPrint reads unavailable. Collecting at stops.");
-                return;
+                return true;
             }
             if (lost) warning(ctl,"Earlier KdPrint output overwritten.");
-            if (!data.empty()) print(ctl,data,client);
-        } catch (...) { warning(ctl,"Unable to display live KdPrint output."); }
+            return deliver(ctl,client);
+        } catch (...) {
+            warning(ctl,"Unable to display live KdPrint output.");
+            return false;
+        }
     }
     bool warned=false;
     bool live() const { return source[0]==L'\\'; }
@@ -81,22 +108,17 @@ class KernelOutput {
             return "wrap count";
         return c.valid()?nullptr:"invalid cursor";
     }
-    static void print(IDebugControl* ctl,std::string& data,IDebugClient* client=nullptr) {
-        cleanPrint(data);
-        for (size_t pos=0;pos<data.size();) {
-            char chunk[513];
-            size_t n=(std::min)(data.size()-pos,sizeof(chunk)-1);
-            // Forward complete lines immediately and preserve partial lines
-            // verbatim, including prints without a terminating newline.
-            const auto start=data.data()+pos;
-            const auto lf=static_cast<const char*>(std::memchr(start,'\n',n));
-            if (lf) n=static_cast<size_t>(lf-start)+1;
-            std::memcpy(chunk,data.data()+pos,n);
-            chunk[n]=0;
-            pos+=n;
-            ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"%s",chunk);
-            if (client && (lf || pos==data.size())) client->FlushCallbacks();
-        }
+    static HRESULT print(IDebugControl* ctl,std::string& data,IDebugClient* client=nullptr,
+                         size_t* offset=nullptr) {
+        size_t local=0;
+        HRESULT hr=S_OK;
+        emitPrint(data,offset?*offset:local,[&](const char* chunk,bool flush) {
+            hr=ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"%s",chunk);
+            if (FAILED(hr)) return false;
+            if (client && flush) client->FlushCallbacks();
+            return true;
+        });
+        return hr;
     }
     void warning(IDebugControl* ctl,const char* message) {
         if (!warned)
@@ -140,8 +162,9 @@ class KernelOutput {
         if (lost) warning(ctl,"KdPrint buffer reset or earlier messages overwritten/truncated.");
         if (!data.empty()) {
             ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"[ExdiVBox] KdPrint\n");
-            print(ctl,data);
-            if (data.back()!='\n')
+            pending.swap(data);
+            const bool newline=pending.back()!='\n';
+            if (deliver(ctl,nullptr) && newline)
                 ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"\n");
         }
     }
@@ -151,7 +174,8 @@ class KernelOutput {
         retryAt=GetTickCount64()+1000;
     }
 public:
-    explicit KernelOutput(unsigned slot=0) {
+    explicit KernelOutput(unsigned slot=0,void (*logger)(const char*,HRESULT)=nullptr)
+        : diagnostic(logger) {
         wchar_t number[16]{};
         DWORD bytes=sizeof(number);
         if (RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\ExdiVBox",L"EXDIVBOX_PORT",
@@ -208,7 +232,7 @@ public:
     bool active() const { return source[0]!=0; }
     void stopped(IDebugClient* client,IDebugControl* ctl) {
         if (!active() || live()) return;
-        drain(ctl);
+        if (!drain(ctl,client)) return;
         IDebugDataSpaces* mem=nullptr;
         if (client->QueryInterface(__uuidof(IDebugDataSpaces),reinterpret_cast<void**>(&mem))!=S_OK)
             return;
