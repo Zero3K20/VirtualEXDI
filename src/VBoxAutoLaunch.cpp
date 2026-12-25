@@ -199,13 +199,18 @@ unsigned configured(DWORD pid){
 }
 
 bool guestReady(Boot& boot,unsigned port){
-    rsp::MonitorRegisters registers;
+    CpuState state=CpuState::Unknown;
     const auto hr=vboxapi::withDebugger(L"",boot.pid,[&](IDispatch* debugger){
-        return vboxapi::getRegisters(debugger,0,registers);
+        rsp::MonitorRegisters regs;
+        if(SUCCEEDED(vboxapi::getRegisters(debugger,0,regs)))state=inspectCpu(regs);
+        if(state==CpuState::Unknown){
+            std::string text;
+            if(vboxapi::guestInfo(debugger,text) && rsp::parseGuestSnapshot(std::move(text),regs))
+                state=inspectCpu(regs);
+        }
+        return S_OK;
     });
-    uint32_t cr0=0;
-    const bool known=SUCCEEDED(hr) && rsp::parseMonitorDword(registers,"cr0",cr0);
-    return boot.readiness.sample(port,GetTickCount64(),known,cr0);
+    return boot.readiness.sample(port,SUCCEEDED(hr)?state:CpuState::Unknown);
 }
 
 int watch(const std::wstring& debugger){

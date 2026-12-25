@@ -99,14 +99,29 @@ int main() {
             CHECK(firstExit.poll(true,true,41100)==ExitAction::Release);
             CHECK(otherExit.poll(false,true,43000)==ExitAction::Release);
             Readiness gate;
-            CHECK(!gate.sample(1234,0,true,0x10));
-            CHECK(!gate.sample(1234,6000,true,1)); // protected, no paging
-            CHECK(!gate.sample(1234,6250,true,0x80010033));
-            CHECK(!gate.sample(1235,6500,true,0x80010033)); // port changed
-            CHECK(gate.sample(1235,6750,true,0x80010033));
-            CHECK(!gate.sample(1235,7000,false,0));
-            CHECK(gate.sample(1235,11750,false,0)); // COM unavailable
-            CHECK(!gate.sample(1235,12000,true,0));
+            rsp::MonitorRegisters bootCpu={{"cs","2000"},{"eip","0839"},{"cr0","10"}};
+            CHECK(inspectCpu(bootCpu)==CpuState::Booting);
+            bootCpu["cr0"]="80010033"; // temporary boot-loader paging
+            CHECK(inspectCpu(bootCpu)==CpuState::Booting);
+            bootCpu["cs"]="08";
+            bootCpu["fs"]="30";
+            bootCpu["gdtr_base"]="7000";
+            CHECK(inspectCpu(bootCpu)==CpuState::Booting);
+            bootCpu["gdtr_base"]="83000000";
+            bootCpu["cs_attr"]="009b";
+            CHECK(inspectCpu(bootCpu)==CpuState::Booting);
+            bootCpu["cs_attr"]="c09b";
+            CHECK(inspectCpu(bootCpu)==CpuState::Ready);
+            CHECK(!gate.sample(1234,inspectCpu(bootCpu)));
+            CHECK(!gate.sample(1234,inspectCpu({})));
+            CHECK(!gate.sample(1234,inspectCpu(bootCpu)));
+            CHECK(!gate.sample(1235,inspectCpu(bootCpu)));
+            bootCpu["cs"]="1b";
+            bootCpu["fs"]="3b";
+            CHECK(gate.sample(1235,inspectCpu(bootCpu)));
+            bootCpu["cr0"]="1";
+            CHECK(!gate.sample(1235,inspectCpu(bootCpu)));
+            CHECK(!gate.sample(1235,CpuState::Unknown));
             Boot state;
             Listener port;
             port.add(100,true,false,false); // unrelated interface
@@ -520,7 +535,16 @@ int main() {
             CHECK(kd::x86PcrFromGdt(read,gdt,0x3ff)==pcr);
             CHECK(kd::discoverX86VersionBlock(read,version,discoveredBytes,pcr));
             CHECK(version.kernelBase==0x80800000 && discoveredBytes==versionBlock);
+            uint32_t actual=kd::X86_PCR_ADDRESS;
+            CHECK(kd::discoverRelocatedX86(read,version,discoveredBytes,actual,0x7ffde000,gdt,0x3ff));
+            CHECK(actual==pcr);
+            actual=kd::X86_PCR_ADDRESS;
+            CHECK(kd::discoverRelocatedX86(read,version,discoveredBytes,actual,pcr,0,0));
+            CHECK(actual==pcr);
             validSelf=false;
+            actual=kd::X86_PCR_ADDRESS;
+            CHECK(!kd::discoverRelocatedX86(read,version,discoveredBytes,actual,pcr,gdt,0x3ff));
+            CHECK(actual==kd::X86_PCR_ADDRESS);
             CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes,pcr));
             CHECK(!kd::discoverX86VersionBlock(read,version,discoveredBytes,0x7ffde000));
             CHECK(!kd::x86PcrFromGdt(read,gdt,0x36));
@@ -1166,6 +1190,7 @@ int main() {
             std::string response;
             CHECK(cpu.monitorCommand("info cpumguest verbose",response));
             rsp::MonitorRegisters recovered;
+            CHECK(rsp::parseGuestSnapshot(response,recovered));
             CHECK(rsp::parseGuestContext(response,0x80364f91,recovered));
             CHECK(recovered.at("cs_attr")=="0000c09b" && recovered.at("tr")=="0028");
             CHECK(recovered.at("gdtr_lim")=="03ff" && recovered.at("idtr_base")=="0000000080a96400");

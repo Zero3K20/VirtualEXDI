@@ -134,6 +134,20 @@ class GdbBackend {
             }
         } catch(...) { retryEnabled=false; trace(L"KD retry optimization unavailable"); }
     }
+    static HRESULT readX86Snapshot(IDispatch* debugger,rsp::MonitorRegisters& regs,
+                                   const uint64_t* stoppedPc=nullptr){
+        const auto hr=vboxapi::getRegisters(debugger,0,regs);
+        if(SUCCEEDED(hr) && regs.count("gdtr_base") && regs.count("gdtr_lim") &&
+           regs.count("cs_attr") && regs.count("fs_base"))return hr;
+        std::string dump;
+        rsp::MonitorRegisters snapshot;
+        if(!vboxapi::guestInfo(debugger,dump) ||
+           !rsp::parseGuestSnapshot(std::move(dump),snapshot,stoppedPc))return hr;
+        // A running CPU can change context between calls. Keep one snapshot.
+        if(stoppedPc && SUCCEEDED(hr))snapshot.insert(regs.begin(),regs.end());
+        regs.swap(snapshot);
+        return S_OK;
+    }
     bool waitWithOutput(std::string& stop) {
         exdi::PrintPoller poller;
         poller.pcr=guestPcr;
@@ -155,6 +169,7 @@ class GdbBackend {
         // deferred by Client::request and delivered by waitStop below.
         auto nextCheck=std::chrono::steady_clock::now();
         auto nextRetry=nextCheck;
+        auto nextDescriptor=nextCheck;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
               && stream.idle(prints.ready()?(std::min)(poller.delay,50u):20u)) {
@@ -170,7 +185,21 @@ class GdbBackend {
                         buf.resize(count);
                         return read(static_cast<uint32_t>(address),buf.data(),static_cast<uint32_t>(count));
                     };
-                    if(kd::discoverX86VersionBlock(probe,version,bytes,guestPcr)){
+                    bool found=kd::discoverX86VersionBlock(probe,version,bytes,guestPcr);
+                    if(!found && now>=nextDescriptor && client.ok() && !interruptPending &&
+                       client.lastStopNotification().empty()){
+                        nextDescriptor=now+std::chrono::seconds(1);
+                        // The initial stopped register cache may still describe the boot loader.
+                        rsp::MonitorRegisters current;
+                        const auto pid=stream.peerPid();
+                        const auto hr=routedPeer(pid)?vboxapi::withDebugger(L"",pid,[&](IDispatch* debugger){
+                            return readX86Snapshot(debugger,current);
+                        }):E_ACCESSDENIED;
+                        if(SUCCEEDED(hr))found=discoverRelocated(probe,current,version,bytes,guestPcr);
+                    }
+                    if(found){
+                        poller.pcr=guestPcr;
+                        prints.requestSymbols(true);
                         prints.publishKernel(version.kernelBase,guestPcr);
                         trace(L"Early attach: guest KdVersionBlock ready");
                         nextCheck=now;
@@ -264,7 +293,8 @@ class GdbBackend {
         std::map<std::string,std::string> debuggerRegisters;
         const HRESULT debuggerHr=withVmDebugger([&](IDispatch* debugger){
             debuggerRegisters.clear();
-            return vboxapi::getRegisters(debugger,0,debuggerRegisters);
+            return x64?vboxapi::getRegisters(debugger,0,debuggerRegisters)
+                      :readX86Snapshot(debugger,debuggerRegisters,&lastPc);
         },true);
         if(SUCCEEDED(debuggerHr)){
             cachedMonitorRegisters.insert(debuggerRegisters.begin(),debuggerRegisters.end());
@@ -289,6 +319,15 @@ class GdbBackend {
         return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
     }
 public:
+    template<class Reader>
+    static bool discoverRelocated(Reader read,const rsp::MonitorRegisters& regs,
+                                   kd::VersionBlock& version,std::vector<uint8_t>& bytes,uint32_t& pcr){
+        uint32_t fs=0,gdt=0,limit=0;
+        rsp::parseMonitorDword(regs,"fs_base",fs);
+        rsp::parseMonitorDword(regs,"gdtr_base",gdt);
+        rsp::parseMonitorDword(regs,"gdtr_lim",limit);
+        return kd::discoverRelocatedX86(read,version,bytes,pcr,fs,gdt,limit);
+    }
     explicit GdbBackend(unsigned id=0):slot(id){}
     ~GdbBackend(){
         {
@@ -413,7 +452,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.40: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.41: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

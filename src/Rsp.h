@@ -158,8 +158,8 @@ inline bool parseMonitorDword(const MonitorRegisters& registers, const std::stri
 }
 // VirtualBox "info cpumguest verbose" uses structured descriptors rather
 // than the flat names returned by IMachineDebugger. Accept only a complete
-// x86 snapshot matching the stopped RSP instruction pointer.
-inline bool parseGuestContext(std::string text, uint64_t pc, MonitorRegisters& output) {
+// x86 snapshot. For stopped reads also require the RSP instruction pointer.
+inline bool parseGuestSnapshot(std::string text, MonitorRegisters& output, const uint64_t* pc=nullptr) {
     if (text.find("error:")!=std::string::npos) return false;
     std::transform(text.begin(),text.end(),text.begin(),
                    [](unsigned char c){return static_cast<char>(std::tolower(c));});
@@ -201,7 +201,7 @@ inline bool parseGuestContext(std::string text, uint64_t pc, MonitorRegisters& o
         }
     }
     uint32_t ip=0;
-    if ((!parseMonitorDword(regs,"eip",ip) && !parseMonitorDword(regs,"rip",ip)) || ip!=pc) return false;
+    if ((!parseMonitorDword(regs,"eip",ip) && !parseMonitorDword(regs,"rip",ip)) || (pc && ip!=*pc)) return false;
     for (std::string name:{"cs","ss","ds","es","fs","gs","ldtr","tr","gdtr","idtr"}) {
         size_t pos=0;
         for (;;) {
@@ -221,6 +221,9 @@ inline bool parseGuestContext(std::string text, uint64_t pc, MonitorRegisters& o
     }
     output.swap(regs);
     return true;
+}
+inline bool parseGuestContext(std::string text, uint64_t pc, MonitorRegisters& output) {
+    return parseGuestSnapshot(std::move(text),output,&pc);
 }
 inline bool parseMonitorSse(const MonitorRegisters& registers, const std::string& name,
                             std::array<uint32_t, 4>& words) {
