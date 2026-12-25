@@ -1260,6 +1260,30 @@ int main() {
             CHECK(wire.output==rsp::frame("M8061c888,1:01")+"+"+
                   rsp::frame("qRcmd,6562202530783830363163383838203078303120")+"++");
         }
+        {
+            // Windows 7 x86, one byte at an odd address. Require a real
+            // readback even when qRcmd returns OK.
+            for (int scenario=0;scenario<9;++scenario) {
+                Fake wire;
+                const uint8_t bytes[]={0,1};
+                const auto address=scenario==6?0x1000u:0x8358cb0du;
+                wire.input="+"+rsp::frame(scenario==2?"E14":scenario==3?"OK":"E81");
+                wire.input+="+"+rsp::frame(scenario==4?"E01":"OK");
+                wire.input+="+"+rsp::frame(scenario==1?"01":scenario==8?"E14":"00");
+                rsp::Client client(wire);
+                size_t completed=99;
+                const bool ok=client.writeStopped(address,bytes,scenario==5?2:1,completed,scenario!=7);
+                CHECK(ok==(scenario==0 || scenario==3));
+                CHECK(completed==(ok?1u:0u));
+                const bool monitorUsed=scenario==0 || scenario==1 || scenario==4 || scenario==8;
+                CHECK((wire.output.find("qRcmd,")!=std::string::npos)==monitorUsed);
+                if (scenario==0) {
+                    CHECK(wire.output==rsp::frame("M8358cb0d,1:00")+"+"+
+                          rsp::frame("qRcmd,6562202530783833353863623064203078303020")+"+"+
+                          rsp::frame("m8358cb0d,1")+"+");
+                }
+            }
+        }
         Fake monitor;
         monitor.input = "+" + consolePacket(monitorText.substr(0, 24)) +
             consolePacket(monitorText.substr(24)) + rsp::frame("OK");

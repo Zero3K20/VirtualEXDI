@@ -495,7 +495,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.44: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.45: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -652,7 +652,7 @@ public:
         // one or more successful chunks (a partial write).
         cache.clear();
         size_t completed=0;
-        bool written=client.write(a,data,n,&completed);
+        bool written=client.writeStopped(a,data,n,completed,!x64);
         traceRspLog();
         if(!written){
             *bytesWritten=static_cast<DWORD>(completed);
