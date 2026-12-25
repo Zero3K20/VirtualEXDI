@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/AutoLaunch.h"
 #include "../src/KdRetry.h"
 #include "../src/SurrogateLifetime.h"
 #include "../src/ProxyStartup.h"
@@ -44,6 +45,78 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            using namespace autolaunch;
+            CHECK(matches(L"TCP",L"Gdb",L"1234",1234));
+            CHECK(matches(L"tcp",L"GDB",L"65535",65535));
+            CHECK(!matches(L"IPC",L"Gdb",L"1234",1234));
+            CHECK(!matches(L"TCP",L"Kd",L"1234",1234));
+            CHECK(!matches(L"TCP",L"Gdb",L"1234",1235));
+            CHECK(!portNumber(L"") && !portNumber(L"65536") && !portNumber(L"12x"));
+            const std::wstring params=options;
+            CHECK(params.substr(0,5)==L"-kx \"" && params.back()==L'"');
+            const auto target=params.substr(5,params.size()-6);
+            const wchar_t* command[]={L"windbg.exe",L"-kx",target.c_str()};
+            CHECK(exdi::isExdiLaunch(3,command));
+            CHECK(target.find(L",Kd=Ioctl")!=std::wstring::npos);
+            CHECK(sessionOptions(0)==params);
+            for(unsigned slot=1;slot<=exdi::sessionSlots;++slot){
+                const auto guid=exdi::sessionClass(slot);
+                CHECK(exdi::sessionSlot(guid.c_str())==static_cast<int>(slot));
+                const auto arg=sessionOptions(slot);
+                const auto provider=arg.substr(5,arg.size()-6);
+                const wchar_t* argv[]={L"windbg.exe",L"-kx",provider.c_str()};
+                unsigned selected=0;
+                CHECK(exdi::isExdiLaunch(3,argv,false,&selected) && selected==slot);
+                CHECK(exdi::channelKey(slot,1234)==exdi::channelKey(slot,4567));
+                CHECK(exdi::channelKey(slot,1234)>65535);
+                CHECK(exdi::channelKey(slot,1234)!=exdi::channelKey(slot-1,1234));
+            }
+            CHECK(exdi::channelKey(0,1234)==1234);
+            CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444900}")==-1);
+            CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444917}")==-1);
+            CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444901}x")==-1);
+            CHECK(exdi::sessionSlot(L"{7b5dca3c-97fc-460d-8b27-425658444901}")==1);
+            const exdi::SessionRoute first{12,111,1234},second{13,222,1235};
+            CHECK(first.matches(111,12) && second.matches(222,13));
+            CHECK(!first.matches(222,13) && !second.matches(222,14));
+            CHECK(!first.matches(111,0) && !second.matches(111,13));
+            std::map<uint32_t,Boot> boots;
+            Listener a,b;
+            a.add(111,true,false,true);
+            b.add(222,true,false,true);
+            CHECK(boots[111].observe(a,12) && boots[222].observe(b,13));
+            boots[111].handled=true;
+            CHECK(!boots[111].observe(a,12) && boots[222].observe(b,13));
+            boots[222].handled=true;
+            CHECK(boots[111].observe(a,14) && !boots[222].observe(b,13));
+            Readiness gate;
+            CHECK(!gate.sample(1234,0,true,0x10));
+            CHECK(!gate.sample(1234,6000,true,1)); // protected, no paging
+            CHECK(!gate.sample(1234,6250,true,0x80010033));
+            CHECK(!gate.sample(1235,6500,true,0x80010033)); // port changed
+            CHECK(gate.sample(1235,6750,true,0x80010033));
+            CHECK(!gate.sample(1235,7000,false,0));
+            CHECK(gate.sample(1235,11750,false,0)); // COM unavailable
+            CHECK(!gate.sample(1235,12000,true,0));
+            Boot state;
+            Listener port;
+            port.add(100,true,false,false); // unrelated interface
+            CHECK(!state.observe(port,1));
+            port.add(123,true,false,true);
+            CHECK(!state.observe(port,0)); // PID not available yet
+            CHECK(state.observe(port,1) && port.ready());
+            CHECK(state.observe(port,1)); // COM metadata arrived later
+            state.handled=true;
+            CHECK(!state.observe({},0) && !state.observe(port,1)); // debugger closed
+            CHECK(state.observe(port,2)); // PID reused, new VM boot
+            Listener busy;
+            busy.add(123,false,true,true); // pre-existing GDB client
+            CHECK(!busy.ready() && !state.observe(busy,2));
+            CHECK(!state.observe(port,2));
+            port.add(456,true,false,true);
+            CHECK(!port.ready() && !state.observe(port,3));
+        }
 #ifdef _WIN32
         {
             // Use a key outside the TCP port range to avoid live sessions.
@@ -832,6 +905,23 @@ int main() {
             rsp::Client unrelated(broken);
             CHECK(!unrelated.attachDuringBoot(capabilities,initial,"i386",[&](unsigned){++retries;return false;}));
             CHECK(retries==1);
+            Fake silent;
+            rsp::Client automatic(silent);
+            CHECK(automatic.attachDuringBoot(capabilities,initial,"i386",[&](unsigned attempt){
+                CHECK(silent.closed && attempt==0);
+                silent.closed=false;
+                silent.input="+"+rsp::frame("PacketSize=4000")+"+"+rsp::frame("S05");
+                return true;
+            },true));
+            CHECK(initial=="S05" && automatic.ok());
+            for(const auto& reply:{rsp::frame("T05thread:01;"),"+"+rsp::frame("PacketSize=4000")}){
+                Fake partial;
+                partial.input=reply;
+                rsp::Client received(partial);
+                CHECK(!received.attachDuringBoot(capabilities,initial,"i386",
+                    [&](unsigned){++retries;return false;},true));
+                CHECK(retries==1);
+            }
             Fake persistent;
             persistent.input=invalid;
             rsp::Client stuck(persistent);

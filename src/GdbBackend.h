@@ -51,6 +51,28 @@ public:
 };
 // Continue runs asynchronously. Instruction steps finish on the calling thread.
 class GdbBackend {
+    const unsigned slot;
+    HANDLE routeHandle=nullptr;
+    exdi::SessionRoute route{};
+    bool loadRoute(){
+        routeHandle=OpenFileMappingW(FILE_MAP_READ,FALSE,exdi::routeName(slot).c_str());
+        if(!routeHandle)return false;
+        auto view=MapViewOfFile(routeHandle,FILE_MAP_READ,0,0,sizeof(route));
+        if(!view)return false;
+        std::memcpy(&route,view,sizeof(route));
+        UnmapViewOfFile(view);
+        return route.matches(route.pid,route.birth);
+    }
+    bool routedPeer(DWORD pid) const {
+        if(!slot)return true;
+        if(!pid || pid!=route.pid)return false;
+        HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        if(!process)return false;
+        FILETIME created{},ended{},kernel{},user{};
+        bool ok=GetProcessTimes(process,&created,&ended,&kernel,&user)!=FALSE;
+        CloseHandle(process);
+        return ok && route.matches(pid,(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime);
+    }
     rsp::TcpStream stream;
     rsp::Client client{stream};
     rsp::PageCache cache;
@@ -205,8 +227,9 @@ class GdbBackend {
     }
     template<class Operation>
     HRESULT withVmDebugger(Operation operation,bool readOnly=false){
-        const auto vm=env(L"EXDIVBOX_VM");
+        const auto vm=slot?std::wstring():env(L"EXDIVBOX_VM");
         const DWORD pid=stream.peerPid();
+        if(!routedPeer(pid))return E_ACCESSDENIED;
         traceAscii(std::string("VirtualBox COM ")+(vm.empty()?"auto-detect":"configured VM")+
                    " GDB peer PID="+std::to_string(pid));
         DWORD mismatch=pid; // changed only on a failed session ownership check
@@ -266,6 +289,7 @@ class GdbBackend {
         return cachedMonitorRegisters.empty()?E_NOTIMPL:S_OK;
     }
 public:
+    explicit GdbBackend(unsigned id=0):slot(id){}
     ~GdbBackend(){
         {
             std::lock_guard<std::mutex> lock(stateMutex);
@@ -273,6 +297,8 @@ public:
         }
         client.cancel();
         if(runThread.joinable())runThread.join();
+        stream.close();
+        if(routeHandle)CloseHandle(routeHandle);
     }
     const exdi::PrintChannel& sessionChannel() const { return prints; }
     void deferDiscovery(){
@@ -301,22 +327,54 @@ public:
         if(attached)return S_OK;
         if(attempted)return E_ABORT;attempted=true;
         auto arch=env(L"EXDIVBOX_ARCH"),layout=env(L"EXDIVBOX_REG_LAYOUT"),port=env(L"EXDIVBOX_PORT");
+        if(slot){
+            if(!loadRoute() || !routedPeer(route.pid)){
+                trace(L"Missing or stale automatic VM route",E_ACCESSDENIED);
+                return E_ACCESSDENIED;
+            }
+            port=std::to_wstring(route.port);
+            traceAscii("Auto session "+std::to_string(slot)+" port="+std::to_string(route.port)+
+                       " VM PID="+std::to_string(route.pid));
+        }
         if(arch.empty())arch=L"x86";
         if(arch!=L"x86"&&arch!=L"x64"){trace(L"Set EXDIVBOX_ARCH=x86 or x64",E_INVALIDARG);return E_INVALIDARG;}
         x64=arch==L"x64";if(layout.empty())layout=arch;if(layout!=L"x86"&&layout!=L"x64")return E_INVALIDARG;wire64=layout==L"x64";if(x64&&!wire64)return E_INVALIDARG;
         unsigned long p=1234;if(!port.empty()){wchar_t* end=nullptr;p=wcstoul(port.c_str(),&end,10);if(!end||*end||!p||p>65535)return E_INVALIDARG;}
         cacheEnabled=env(L"EXDIVBOX_CACHE")==L"1";
         client.enableTrace(env(L"EXDIVBOX_RSP_TRACE")==L"1");
-        if(!stream.open(static_cast<unsigned>(p))){trace(L"TCP loopback connection failed",E_FAIL);return E_FAIL;}
-        std::string features,stop,g,targetXml;
         const auto started=GetTickCount64();
-        auto reopen=[&](unsigned attempt){
-            if(!attempt)trace(L"VirtualBox reported Invalid CPU mode, waiting for early x86 attach");
-            if(GetTickCount64()-started>=5000)return false;
-            Sleep(50);
-            return stream.open(static_cast<unsigned>(p));
+        auto retryStartup=[&](){
+            const unsigned delay=slot?100:50;
+            Sleep(delay);
+            return GetTickCount64()-started<(slot?10000u:5000u);
         };
-        if(!client.attachDuringBoot(features,stop,x64?"amd64":"i386",reopen)){
+        auto connectPeer=[&](){
+            do{
+                if(slot && !routedPeer(route.pid))return false;
+                if(!stream.open(static_cast<unsigned>(p)))continue;
+                if(!slot)return true;
+                // The server end may not yet appear in the TCP ownership table.
+                DWORD owner=stream.peerPid();
+                for(unsigned i=0;!owner && i<10;++i){
+                    Sleep(20);
+                    owner=stream.peerPid();
+                }
+                if(routedPeer(owner))return true;
+                stream.close();
+                if(owner){
+                    trace(L"Automatic VM route does not match TCP owner",E_ACCESSDENIED);
+                    return false;
+                }
+            }while(slot && retryStartup());
+            return false;
+        };
+        if(!connectPeer()){trace(L"TCP loopback connection failed",E_FAIL);return E_FAIL;}
+        std::string features,stop,g,targetXml;
+        auto reopen=[&](unsigned attempt){
+            if(!attempt)trace(L"Waiting for VirtualBox GDB startup negotiation");
+            return retryStartup() && connectPeer();
+        };
+        if(!client.attachDuringBoot(features,stop,x64?"amd64":"i386",reopen,slot!=0)){
             traceAscii(client.lastError());traceRspLog();stream.close();return E_FAIL;
         }
         traceAscii("qSupported: "+features);traceAscii("Stop: "+stop);
@@ -351,11 +409,11 @@ public:
         auto ip=regs.find(x64?"rip":"eip");
         if(ip!=regs.end())lastPc=ip->second;
         if(!x64){
-            if(!prints.connect(static_cast<unsigned>(p),true))
+            if(!prints.connect(exdi::channelKey(slot,static_cast<unsigned>(p)),true))
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.37: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.39: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

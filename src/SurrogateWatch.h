@@ -19,15 +19,15 @@ struct LifetimeGuard {
     ~LifetimeGuard() { ReleaseSRWLockExclusive(&lifetimeLock); }
 };
 
-bool dedicatedSurrogate() {
+bool dedicatedSurrogate(unsigned slot) {
     wchar_t path[MAX_PATH];
     DWORD n=GetModuleFileNameW(nullptr,path,MAX_PATH);
     if (!n || n>=MAX_PATH || !imageNamed(path,L"dllhost.exe")) return false;
     int count=0;
     auto args=CommandLineToArgvW(GetCommandLineW(),&count);
     if (!args) return false;
-    const bool match=count==2 && !_wcsicmp(args[1],
-        L"/Processid:{A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821}");
+    const bool match=count==2 && !_wcsnicmp(args[1],L"/Processid:",11) &&
+        sessionSlot(args[1]+11)==static_cast<int>(slot);
     LocalFree(args);
     return match;
 }
@@ -117,8 +117,9 @@ class ServerLifetime {
     std::shared_ptr<SurrogateLifetime::Client> client=
         std::make_shared<SurrogateLifetime::Client>();
     bool admitted=false,watching=false;
+    unsigned slot;
 public:
-    ServerLifetime() {
+    explicit ServerLifetime(unsigned id):slot(id) {
         LifetimeGuard guard;
         admitted=lifetime.enter(*client);
     }
@@ -134,7 +135,7 @@ public:
     // Resolve the caller once and hold its process handle across PID reuse.
     void observe(const PrintChannel* channel=nullptr) noexcept {
         if (watching) return;
-        if (!dedicatedSurrogate()) {
+        if (!dedicatedSurrogate(slot)) {
             trace(L"Exit watcher skipped outside the dedicated ExdiVBox surrogate");
             return;
         }

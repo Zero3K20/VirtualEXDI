@@ -19,7 +19,7 @@ namespace {
 constexpr wchar_t settings[] = L"SOFTWARE\\ExdiVBox";
 LONG started = 0;
 
-bool eligibleHost(bool allowCommands) {
+bool eligibleHost(bool allowCommands,unsigned* slot=nullptr) {
     wchar_t image[MAX_PATH];
     const DWORD length = GetModuleFileNameW(nullptr, image, MAX_PATH);
     if (!length || length >= MAX_PATH) return false;
@@ -29,7 +29,7 @@ bool eligibleHost(bool allowCommands) {
     int count = 0;
     auto args = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!args) return false;
-    const bool match=exdi::isExdiLaunch(count,args,allowCommands);
+    const bool match=exdi::isExdiLaunch(count,args,allowCommands,slot);
     LocalFree(args);
     return match;
 }
@@ -214,7 +214,7 @@ class StartupEvents final : public DebugBaseEventCallbacks {
         return DEBUG_STATUS_GO;
     }
 public:
-    StartupEvents(ULONGLONG tick,IDebugControl* ctl):start(tick),control(ctl) { control->AddRef(); }
+    StartupEvents(ULONGLONG tick,IDebugControl* ctl,unsigned slot):start(tick),control(ctl),output(slot) { control->AddRef(); }
     ~StartupEvents() { control->Release(); }
     exdi::KernelOutput output;
     exdi::ProxyStartup state;
@@ -316,7 +316,9 @@ HRESULT requestResume(IDebugControl* control,exdi::KernelOutput& output,bool sig
 }
 
 void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
-    auto events=new(std::nothrow) StartupEvents(start,control);
+    unsigned slot=0;
+    if(!eligibleHost(true,&slot))return;
+    auto events=new(std::nothrow) StartupEvents(start,control,slot);
     if (!events) return;
     auto& output=events->output;
     bool startup=enabled() && eligibleHost(false) && !requestedInitialBreak(control);
