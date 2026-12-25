@@ -36,6 +36,39 @@ struct BugCheckRecord {
     bool valid() const { return words[0]!=0; }
 };
 
+// On some x86 kernels the list head can be paged out independently
+// of the data block. Validate every candidate against this boot's VDKG.
+template<class Reader>
+const char* readDebuggerBlock(Reader read,const kd::VersionBlock& version,
+                              std::vector<uint8_t>& block,uint32_t required,
+                              uint32_t symbol=0){
+    auto candidate=[&](uint32_t addr)->const char*{
+        if(addr<0x80000000u || (addr&3u) || addr>0xffffff70u)return "invalid KDBG address";
+        block.resize(0x90);
+        if(!read(addr,block.data(),0x90))return "KDBG header unreadable";
+        const auto size=kd::read32(block,20);
+        uint32_t kernel=0,modules=0;
+        if(kd::read32(block,16)!=0x4742444bu || size<required || size>65536 ||
+           !kd::isKernelPointer(kd::read64(block,24),kernel) || kernel!=version.kernelBase ||
+           !kd::isKernelPointer(kd::read64(block,0x48),modules) || modules!=version.loadedModuleList)
+            return "KDBG signature/size/kernel/module list";
+        if(required>0x90){
+            const auto count=(std::min)(size,728u);
+            if(uint64_t(addr)+count>0x100000000ULL)return "KDBG range";
+            block.resize(count);
+            if(!read(addr+0x90,block.data()+0x90,count-0x90))return "KDBG fields unreadable";
+        }
+        return nullptr;
+    };
+    uint32_t first=0;
+    if(read(version.debuggerDataList,&first,4))return candidate(first);
+    if(symbol && !candidate(symbol))return nullptr;
+    const uint64_t adjacent=uint64_t(version.address)+kd::KD_VERSION_BLOCK_SIZE;
+    if(adjacent<=UINT32_MAX && adjacent!=symbol && !candidate(static_cast<uint32_t>(adjacent)))
+        return nullptr;
+    return "KDBG list head unreadable, no validated fallback";
+}
+
 struct BugCheckWatch {
     bool reported=false;
     uint32_t address=0;
@@ -50,12 +83,8 @@ struct BugCheckWatch {
             return read(static_cast<uint32_t>(addr),out.data(),static_cast<uint32_t>(count));
         };
         if(!kd::discoverX86VersionBlock(copy,version,bytes,pcr))return 0;
-        uint32_t header=0,ptr=0;
-        if(!read(version.debuggerDataList,&header,4) || header<0x80000000u ||
-           (header&3u) || !copy(header,0x90,bytes) || kd::read32(bytes,16)!=0x4742444bu ||
-           kd::read32(bytes,20)<0x90 || kd::read32(bytes,20)>65536 ||
-           kd::read32(bytes,24)!=version.kernelBase ||
-           kd::read32(bytes,0x48)!=version.loadedModuleList ||
+        uint32_t ptr=0;
+        if(readDebuggerBlock(read,version,bytes,0x90) ||
            !kd::isKernelPointer(kd::read64(bytes,0x88),ptr) || (ptr&3u) ||
            ptr>0xffffffecu)return 0;
         // KDDEBUGGER_DATA64.SavedContext is a pointer to the CONTEXT itself.
@@ -162,7 +191,8 @@ struct PrintFields {
 // addresses, while the dynamic slots and both cursor slots are pointers.
 template<class Reader>
 const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=nullptr,
-                          bool* versionFound=nullptr,uint32_t pcr=kd::X86_PCR_ADDRESS) {
+                          bool* versionFound=nullptr,uint32_t pcr=kd::X86_PCR_ADDRESS,
+                          uint32_t symbol=0) {
     kd::VersionBlock version;
     std::vector<uint8_t> block;
     auto bytes=[&](uint64_t address,size_t n,std::vector<uint8_t>& out) {
@@ -173,13 +203,8 @@ const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=
     const bool found=kd::discoverX86VersionBlock(bytes,version,block,pcr);
     if (versionFound) *versionFound=found;
     if (!found) return "KPCR/KD version";
-    uint32_t kdbg=0;
-    if (!read(version.debuggerDataList,&kdbg,4) || kdbg<0x80000000u ||
-        (kdbg&3) || !bytes(kdbg,32,block)) return "KDBG list/header";
+    if(const auto error=readDebuggerBlock(read,version,block,512,symbol))return error;
     const uint32_t size=kd::read32(block,20);
-    if (kd::read32(block,16)!=0x4742444bu || size<512 || size>65536 ||
-        kd::read32(block,24)!=version.kernelBase) return "KDBG signature/size/kernel";
-    if (!bytes(kdbg,(std::min)(size,728u),block)) return "KDBG fields";
     auto pointer=[&](size_t offset,uint32_t& value) {
         return kd::isKernelPointer(kd::read64(block,offset),value);
     };
@@ -188,10 +213,12 @@ const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=
         return pointer(offset,addr) && addr<=0xfffffffcu && read(addr,&value,4);
     };
     PrintCursor c;
-    if (!field(496,c.write)) return "KdPrintWritePointer";
+    uint32_t writeAddress=0;
+    if(!pointer(496,writeAddress) || writeAddress>0xfffffffcu)return "invalid KdPrintWritePointer";
+    if(!read(writeAddress,&c.write,4))return "KDBG found, KdPrintWritePointer unreadable";
     if (!field(504,c.wraps)) return "KdPrintRolloverCount";
     PrintFields f;
-    pointer(496,f.write);
+    f.write=writeAddress;
     pointer(504,f.wraps);
     if (size>=728 && field(712,c.base) && field(720,c.size) && c.valid()) {
         pointer(712,f.base);

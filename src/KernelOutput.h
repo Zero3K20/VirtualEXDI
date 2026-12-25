@@ -114,7 +114,16 @@ class KernelOutput {
         };
         const char* api=lookup(mem,symbols,now,false);
         const char* pdb=api?lookup(mem,symbols,now,true):nullptr;
-        const char* raw=pdb?discoverPrint(reader,now,nullptr,nullptr,channel.pcrBase()):nullptr;
+        const char* raw=nullptr;
+        if(pdb){
+            ULONG64 addr=0;
+            uint32_t symbol=0;
+            if(symbols && symbols->GetOffsetByName("nt!KdDebuggerDataBlock",&addr)==S_OK)
+                kd::isKernelPointer(addr,symbol);
+            failedAddress=0;
+            raw=discoverPrint(reader,now,nullptr,nullptr,channel.pcrBase(),symbol);
+            if(!raw)failedAddress=0;
+        }
         const bool first=!cursor.valid();
         if (raw || !collectPrint(cursor,now,reader,data,lost)) {
             char detail[320];
@@ -126,7 +135,7 @@ class KernelOutput {
             if (failedAddress) {
                 const size_t used=std::strlen(detail);
                 std::snprintf(detail+used,sizeof(detail)-used,
-                              " Last read at %08X returned 0x%08lX (%lu/%lu bytes).",
+                              " Failed read at %08X returned 0x%08lX (%lu/%lu bytes).",
                               failedAddress,static_cast<unsigned long>(lastHr),
                               static_cast<unsigned long>(transferred),static_cast<unsigned long>(requested));
             }

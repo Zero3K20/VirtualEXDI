@@ -705,6 +705,38 @@ int main() {
             exdi::PrintCursor c;
             CHECK(!exdi::discoverPrint(load,c));
             CHECK(c.base==0x80520000 && c.size==4096 && c.wraps==3 && c.write==0x80520020);
+            // Windows 7 SP1 x86 trace. Recreate the observed version block
+            // and missing list page. KDBG contents and cursor data are synthetic.
+            {
+                const uint32_t winPcr=0x80b97000,versionAddr=0x83547dc0,winBlock=0x83547de8;
+                store32(winPcr+0x1c,winPcr);
+                store32(winPcr+0x34,versionAddr);
+                const uint32_t words[]={0x1db1000f,0x00030006,0x030c014c,0x2f,
+                    0x8340e000,0xffffffff,0x83564730,0xffffffff,0x83794fec,0xffffffff};
+                for(unsigned i=0;i<10;++i)store32(versionAddr+4*i,words[i]);
+                for(unsigned i=0;i<0x318;++i)memory[winBlock+i]=memory[block+i];
+                store32(winBlock+24,0x8340e000);
+                store32(winBlock+0x48,0x83564730);
+                store32(winBlock+496,0x83792000);
+                exdi::PrintCursor winCursor;
+                CHECK(std::string(exdi::discoverPrint(load,winCursor,nullptr,nullptr,winPcr))==
+                      "KDBG found, KdPrintWritePointer unreadable");
+                CHECK(exdi::BugCheckWatch{}.locate(load,winPcr)==0x80511000);
+                store32(0x83792000,0x80520020);
+                CHECK(!exdi::discoverPrint(load,winCursor,nullptr,nullptr,winPcr));
+                CHECK(winCursor.write==0x80520020);
+                const uint32_t named=0x83550000;
+                for(unsigned i=0;i<0x318;++i)memory[named+i]=memory[winBlock+i];
+                store32(winBlock+0x48,0x83564734);
+                CHECK(!exdi::BugCheckWatch{}.locate(load,winPcr));
+                CHECK(exdi::discoverPrint(load,winCursor,nullptr,nullptr,winPcr));
+                CHECK(!exdi::discoverPrint(load,winCursor,nullptr,nullptr,winPcr,named));
+                store32(named+16,0);
+                CHECK(exdi::discoverPrint(load,winCursor,nullptr,nullptr,winPcr,named));
+                store32(0x83794fec,block); // readable but belongs to another kernel
+                store32(winBlock+0x48,0x83564730);
+                CHECK(exdi::discoverPrint(load,winCursor,nullptr,nullptr,winPcr));
+            }
             exdi::PrintFields fields;
             CHECK(!exdi::discoverPrint(load,c,&fields));
             store32(0x80520020,0x64636261);
