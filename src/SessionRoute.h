@@ -41,6 +41,29 @@ struct SessionRoute {
         return pid && birth && pid==actual && birth==stamp && port && port<=65535;
     }
 };
+// Keep SessionRoute at offset zero for readers that only need the endpoint.
+struct LaunchInfo {
+    SessionRoute route{};
+    wchar_t vm[512]{};
+    void setName(const std::wstring& text){
+        size_t i=0;
+        for(;i<text.size() && i+1<512;++i)vm[i]=text[i]<32?L' ':text[i];
+        vm[i]=0;
+    }
+    std::wstring name() const {
+        size_t n=0;
+        while(n<512 && vm[n])++n;
+        return n?std::wstring(vm,n):L"VM-"+std::to_wstring(route.pid);
+    }
+    std::wstring stem() const {
+        auto label=name().substr(0,64);
+        for(auto& ch:label)
+            if(ch<32 || std::wcschr(L"<>:\"/\\|?*",ch))ch=L'_';
+        if(!label.empty() && label.back()>=0xd800 && label.back()<=0xdbff)label.pop_back();
+        return L"ExdiVBox-"+label+L"-"+std::to_wstring(route.port)+L"-"+
+               std::to_wstring(route.birth);
+    }
+};
 inline std::wstring routeName(unsigned slot){
     return L"Local\\ExdiVBox.Route.v1."+std::to_wstring(slot);
 }

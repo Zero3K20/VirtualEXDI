@@ -12,6 +12,7 @@
 #include <thread>
 #include <chrono>
 #include "PrintChannel.h"
+#include "AutoLog.h"
 #include "KdRetrySymbols.h"
 
 inline std::wstring env(const wchar_t* key){
@@ -35,7 +36,13 @@ inline bool wideToUtf8(const std::wstring& input,std::string& output){
 }
 inline void trace(const wchar_t* msg,HRESULT hr=S_OK) noexcept {
     wchar_t line[768];_snwprintf_s(line,_countof(line),_TRUNCATE,L"ExdiVBox [%lu] %s : 0x%08lX\r\n",GetCurrentProcessId(),msg,static_cast<unsigned long>(hr));OutputDebugStringW(line);
-    try {auto path=env(L"EXDIVBOX_LOG");if(path.empty())return;HANDLE h=CreateFileW(path.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return;char utf8[3072];int n=WideCharToMultiByte(CP_UTF8,0,line,-1,utf8,sizeof(utf8),nullptr,nullptr);DWORD wrote;if(n>1)WriteFile(h,utf8,n-1,&wrote,nullptr);CloseHandle(h);}catch(...){}
+    try {
+        char utf8[3072];
+        int n=WideCharToMultiByte(CP_UTF8,0,line,-1,utf8,sizeof(utf8),nullptr,nullptr);
+        if(n<=1 || exdi::autoLog.write(utf8,n-1))return;
+        auto path=env(L"EXDIVBOX_LOG");
+        if(!path.empty())exdi::appendLog(path,utf8,n-1);
+    }catch(...){}
 }
 inline void traceAscii(const std::string& s,HRESULT hr=S_OK){std::wstring w(s.begin(),s.end());trace(w.c_str(),hr);}
 template<class T> class ComRef {
@@ -452,7 +459,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.41: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.43: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

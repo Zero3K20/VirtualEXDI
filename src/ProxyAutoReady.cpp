@@ -12,6 +12,7 @@
 #include <vector>
 #include "ProxyStartup.h"
 #include "KernelOutput.h"
+#include "AutoLog.h"
 
 extern "C" HRESULT STDAPICALLTYPE ExdiMidlGetClassObject(REFCLSID, REFIID, void**);
 
@@ -49,6 +50,7 @@ void logResult(const char* message, HRESULT hr=S_OK) {
         static_cast<unsigned long>(hr));
     if (n<=0) return;
     OutputDebugStringA(line);
+    if(exdi::autoLog.write(line,static_cast<DWORD>(n)))return;
     wchar_t path[MAX_PATH]{};
     DWORD size=sizeof(path);
     if (RegGetValueW(HKEY_LOCAL_MACHINE,settings,L"EXDIVBOX_LOG",RRF_RT_REG_SZ,
@@ -451,6 +453,8 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
 
 DWORD WINAPI worker(void* context) {
     const ULONGLONG start=GetTickCount64();
+    unsigned slot=0;
+    if(eligibleHost(true,&slot))exdi::autoLog.select(slot);
     HMODULE engine=nullptr;
     if (GetModuleHandleExW(0,L"dbgeng.dll",&engine)) {
         auto create=reinterpret_cast<decltype(&DebugCreate)>(GetProcAddress(engine,"DebugCreate"));
