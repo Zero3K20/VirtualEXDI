@@ -90,6 +90,15 @@ int main() {
             CHECK(!boots[111].observe(a,12) && boots[222].observe(b,13));
             boots[222].handled=true;
             CHECK(boots[111].observe(a,14) && !boots[222].observe(b,13));
+            Readiness gate;
+            CHECK(!gate.sample(1234,0,true,0x10));
+            CHECK(!gate.sample(1234,6000,true,1)); // protected, no paging
+            CHECK(!gate.sample(1234,6250,true,0x80010033));
+            CHECK(!gate.sample(1235,6500,true,0x80010033)); // port changed
+            CHECK(gate.sample(1235,6750,true,0x80010033));
+            CHECK(!gate.sample(1235,7000,false,0));
+            CHECK(gate.sample(1235,11750,false,0)); // COM unavailable
+            CHECK(!gate.sample(1235,12000,true,0));
             Boot state;
             Listener port;
             port.add(100,true,false,false); // unrelated interface
@@ -896,6 +905,23 @@ int main() {
             rsp::Client unrelated(broken);
             CHECK(!unrelated.attachDuringBoot(capabilities,initial,"i386",[&](unsigned){++retries;return false;}));
             CHECK(retries==1);
+            Fake silent;
+            rsp::Client automatic(silent);
+            CHECK(automatic.attachDuringBoot(capabilities,initial,"i386",[&](unsigned attempt){
+                CHECK(silent.closed && attempt==0);
+                silent.closed=false;
+                silent.input="+"+rsp::frame("PacketSize=4000")+"+"+rsp::frame("S05");
+                return true;
+            },true));
+            CHECK(initial=="S05" && automatic.ok());
+            for(const auto& reply:{rsp::frame("T05thread:01;"),"+"+rsp::frame("PacketSize=4000")}){
+                Fake partial;
+                partial.input=reply;
+                rsp::Client received(partial);
+                CHECK(!received.attachDuringBoot(capabilities,initial,"i386",
+                    [&](unsigned){++retries;return false;},true));
+                CHECK(retries==1);
+            }
             Fake persistent;
             persistent.input=invalid;
             rsp::Client stuck(persistent);

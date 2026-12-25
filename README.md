@@ -1,4 +1,4 @@
-# ExdiVBox 0.3.38 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.39 — legacy EXDI / VirtualBox GDB backend (VS 2019)
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -73,6 +73,8 @@ Each eligible x86 VM needs its own TCP GDB stub port. One installation supports 
 
 Start either or both VMs normally. Every 250 ms the watcher checks the TCP table without connecting. It matches the process with the VirtualBox COM session and `VBoxInternal/DBGC/gdb` TCP provider, Gdb stub type and port. It skips occupied stubs, ambiguous listeners and bindings that exclude localhost. If all slots are occupied, new eligible VMs wait until a slot is free.
 
+The watcher waits for two consecutive CPU 0 samples with protected mode and paging enabled (CR0.PE and CR0.PG). This avoids launching during BIOS startup. If VirtualBox cannot supply CR0 for five seconds with the same listener, the watcher falls back to the verified port. No test connection occupies the stub. To update an installed watcher, repeat step 3 after rebuilding.
+
 Each WinDbg gets `-kx "exdi:clsid={session-specific GUID},Kd=Ioctl"`. The watcher passes a private reservation for that VM's PID, creation time and port. The server checks TCP ownership again before GDB negotiation, including after early-boot reconnects. A missing or stale reservation fails the attach. The original CLSID and manual port settings remain available to `launch.cmd`.
 
 Each automatic session has its own COM surrogate, control callbacks, KdPrint channel and bug-check monitor. Automatic sessions use buffer capture instead of sharing one configured serial pipe. Output set to `off` stays off. The diagnostic log remains shared. Match each `Auto session` line to its port, VM PID and server PID. To verify isolation, interrupt one VM while the other runs, close its debugger, then confirm that the second debugger can still interrupt and resume its own guest.
@@ -113,7 +115,7 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 After a successful local EXDI connection, the ExdiVBox surrogate watches the calling `windbg.exe` process. No launcher or registry change is needed. The watcher checks the host executable and ExdiVBox AppID and holds a handle to the original debugger process. Detaching while leaving WinDbg open does not trigger the watcher.
 
-Rebuild **both DLLs** for 0.3.38. If RPC cannot identify the client (for example 0x800706BD), the proxy in classic WinDbg publishes its PID through the same session mapping used for attach decisions. This requires the direct ExdiVBox `-kx` invocation and a VDKG request. The exit watcher can start even if kernel discovery fails. The server waits up to 60 seconds for the PID and checks the process image before monitoring it. This works independently of auto-resume and print output.
+Rebuild **both DLLs** for 0.3.39. If RPC cannot identify the client (for example 0x800706BD), the proxy in classic WinDbg publishes its PID through the same session mapping used for attach decisions. This requires the direct ExdiVBox `-kx` invocation and a VDKG request. The exit watcher can start even if kernel discovery fails. The server waits up to 60 seconds for the PID and checks the process image before monitoring it. This works independently of auto-resume and print output.
 
 After WinDbg exits, COM has 1.5 seconds to close the host normally. If the dedicated host is still running and no other ExdiVBox object or server lock needs it, the host terminates itself. This last step bypasses normal DLL cleanup. If busy, the watcher retries for up to five more seconds. If the caller or surrogate cannot be verified, normal COM lifetime rules apply. Keep the registered AppIDs exclusive to ExdiVBox.
 
@@ -151,7 +153,7 @@ At x86 kernel discovery ExdiVBox cross-checks the KPCR self pointer and the GDT 
 
 ### Breaking on x86 bug checks
 
-Rebuild and register both 0.3.38 DLLs together. The shared channel is now v10. With the direct WinDbg EXDI command line and a validated kernel, the running worker checks the first word of KiBugCheckData about every 40 ms, independently of print capture. It verifies the KDBG pointer and nonzero code a second time before requesting a WinDbg interrupt. A zero sample rearms the monitor. Continuing the same crash does not request another break.
+Rebuild and register both 0.3.39 DLLs together. The shared channel is now v10. With the direct WinDbg EXDI command line and a validated kernel, the running worker checks the first word of KiBugCheckData about every 40 ms, independently of print capture. It verifies the KDBG pointer and nonzero code a second time before requesting a WinDbg interrupt. A zero sample rearms the monitor. Continuing the same crash does not request another break.
 
 Look for `KiBugCheckData detected code=`, `Halt sent RSP interrupt`, `Run worker received stop` and a successful Halt notification. Check `.bugcheck` and `kb` at the prompt. This samples a running VM, so the stop can be later than the call to KeBugCheckEx. It needs a readable KDBG and a responsive VirtualBox stub. A rapid reset can happen between samples.
 
@@ -185,7 +187,7 @@ FreeLoader prints “You need to connect a debugger on port COM1” for a serial
 
 #### Host-side ReactOS KD retry reduction (default)
 
-Rebuild and register both 0.3.38 DLLs. Keep the existing WinDbg command and ReactOS boot entry. Put the matching private `ntoskrnl.pdb` in a local directory on WinDbg's symbol path before connecting, for example `D:\reactos\output-VS-i386\msvc_pdb`. This feature checks flat directories on fixed drives from the initial symbol path (up to 4095 ANSI bytes). It skips symbol servers and never opens a PDB path from the guest.
+Rebuild and register both 0.3.39 DLLs. Keep the existing WinDbg command and ReactOS boot entry. Put the matching private `ntoskrnl.pdb` in a local directory on WinDbg's symbol path before connecting, for example `D:\reactos\output-VS-i386\msvc_pdb`. This feature checks flat directories on fixed drives from the initial symbol path (up to 4095 ANSI bytes). It skips symbol servers and never opens a PDB path from the guest.
 
 On the first Run from a plain x86 attach the server reads the kernel PE debug directory, matches its RSDS GUID and age to the local PDB and checks a ReactOS symbol and the live KdVersionBlock address. It resolves `nt!KdpContext` and validates the full 32-bit KdpDefaultRetries field. Only the default value 20 qualifies. The server writes one byte through GDB and verifies the full field reads 1. If VirtualBox rejects this one-byte GDB write with `E81`, ExdiVBox checks the kernel identity and count again and tries the VirtualBox `eb` monitor command once. A monitor OK reply alone does not establish success. Other errors and ordinary WinDbg memory edits do not use this fallback. Look for `ReactOS KdpDefaultRetries verified 20 -> 1` or `KD retries skipped` in the EXDI log.
 
@@ -204,7 +206,7 @@ The guest module reports no serial debugger and returns immediately for KD packe
 
 ### Early boot on x86
 
-If VirtualBox replies with `error: Invalid CPU mode` during initial negotiation, ExdiVBox retries that connection at 50 ms intervals for up to 100 retries, with a five-second retry window. This requires a listening GDB stub. Established sessions and unrelated connection failures are never retried by this path.
+If VirtualBox replies with `error: Invalid CPU mode` during initial negotiation, ExdiVBox retries that connection at 50 ms intervals for up to 100 retries, with a five-second retry window. Automatic launches use a ten-second retry window with 100 ms intervals, also covering TCP connection failures and disconnects before the first negotiation byte. The server rejects a mismatched TCP owner. It never retries an established session or replays a run, step or write.
 
 To stay paused at the first accepted stop for this launch, use
 
@@ -216,7 +218,7 @@ The proxy also defers to `-d` and the engine's initial break options. This prese
 
 ### Automatic resume in classic WinDbg
 
-Version 0.3.38 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
+Version 0.3.39 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
 
 ```bat
 windbg.exe -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
@@ -226,7 +228,7 @@ Automatic resume is enabled by default for this command line. Close WinDbg befor
 
 The proxy starts one worker after its generated class factory succeeds in windbg.exe. It requires the ExdiVBox CLSID in the direct -kx argument. Attaching through the GUI after launching WinDbg, other debuggers, the surrogate and the probe utilities retain manual control. No DbgEng import library is required. Rebuild and register both DLLs together.
 
-**Experimental event handling in 0.3.38.** VirtualBox still halts on GDB attach. The server reports that halt so WinDbg can request VDKG and read the kernel. After VDKG succeeds, the proxy can return DEBUG_STATUS_GO from the first matching kernel image event while WinDbg processes it. This lets the engine issue Run before displaying a prompt. The proxy arms KdPrint collection before returning, including when no stopped inspection occurs. The event must match the validated x86 kernel base and an unused plain attach trap.
+**Experimental event handling in 0.3.39.** VirtualBox still halts on GDB attach. The server reports that halt so WinDbg can request VDKG and read the kernel. After VDKG succeeds, the proxy can return DEBUG_STATUS_GO from the first matching kernel image event while WinDbg processes it. This lets the engine issue Run before displaying a prompt. The proxy arms KdPrint collection before returning, including when no stopped inspection occurs. The event must match the validated x86 kernel base and an unused plain attach trap.
 
 If the image event is missed but WinDbg reports a completed break, the proxy checks the server’s validated kernel base and unused attach stop. It requests GO immediately after dispatch, without the two nt memory probes or a stopped KdPrint read. If the callback is missing after successful discovery, the polling fallback checks nt readability for up to 60 seconds. Once the image callback requests continuation, the fallback is disabled so a debugger stop cannot trigger a second continue. Later Ctrl+Break stops stay under manual control. Start a fresh WinDbg process for a new automatic attach.
 

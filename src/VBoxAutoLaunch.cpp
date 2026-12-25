@@ -7,6 +7,7 @@
 #include <shlobj.h>
 #include "VirtualBoxApi.h"
 #include "AutoLaunch.h"
+#include "Rsp.h"
 #include <cstring>
 #include <set>
 
@@ -149,6 +150,16 @@ unsigned configured(DWORD pid){
                    extra(vm.get(),L"VBoxInternal/DBGC/gdb/StubType"),port,number)?number:0;
 }
 
+bool guestReady(Boot& boot,unsigned port){
+    rsp::MonitorRegisters registers;
+    const auto hr=vboxapi::withDebugger(L"",boot.pid,[&](IDispatch* debugger){
+        return vboxapi::getRegisters(debugger,0,registers);
+    });
+    uint32_t cr0=0;
+    const bool known=SUCCEEDED(hr) && rsp::parseMonitorDword(registers,"cr0",cr0);
+    return boot.readiness.sample(port,GetTickCount64(),known,cr0);
+}
+
 int watch(const std::wstring& debugger){
     Handle stop{CreateEventW(nullptr,TRUE,FALSE,stopName)};
     if(!stop.h)return 1;
@@ -174,19 +185,31 @@ int watch(const std::wstring& debugger){
             const auto port=configured(pid);
             auto found=endpoints.find(port);
             if(!port || found==endpoints.end() || found->second.owner!=pid ||
-               !boot.observe(found->second,started))continue;
+               !boot.observe(found->second,started)){
+                boot.readiness={};
+                continue;
+            }
+            if(!guestReady(boot,port))continue;
             const auto current=inspect()[port];
             if(current.owner!=pid || !boot.observe(current,started) || !current.ready() ||
-               birth(pid)!=started || WaitForSingleObject(stop.h,0)!=WAIT_TIMEOUT)continue;
+               birth(pid)!=started || WaitForSingleObject(stop.h,0)!=WAIT_TIMEOUT){
+                boot.readiness={};
+                continue;
+            }
             const auto result=launchVm(debugger,{started,pid,port});
             boot.handled=result!=LaunchResult::Full;
             if(result==LaunchResult::Failed)
                 OutputDebugStringW(L"ExdiVBox: automatic WinDbg launch failed");
         }
         for(auto it=boots.begin();it!=boots.end();){
-            if(!candidates.count(it->first) && birth(it->first)!=it->second.created)
-                it=boots.erase(it);
-            else ++it;
+            if(!candidates.count(it->first)){
+                it->second.readiness={};
+                if(birth(it->first)!=it->second.created){
+                    it=boots.erase(it);
+                    continue;
+                }
+            }
+            ++it;
         }
     }
     return 0;

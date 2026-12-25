@@ -443,6 +443,7 @@ class Client {
     Stream& stream;
     bool healthy = true;
     bool negotiating = false;
+    bool awaitingGreeting = false;
     std::string greeting;
     size_t packetSize = 1024;
     std::string error;
@@ -534,6 +535,7 @@ class Client {
     bool waitForAck(char& ack, bool& nak) {
         for (unsigned i = 0; i < 64; ++i) {
             if (!stream.receive(ack)) return fail("Send/ACK timed out or connection closed");
+            if (negotiating) awaitingGreeting=false;
             if (ack == '+') { record("RX ACK +"); nak = false; return true; }
             if (ack == '-') { record("RX NAK -"); nak = true; return true; }
             if (ack == '$') {
@@ -712,6 +714,7 @@ public:
             "vfork-events+;exec-events+;vContSupported+;QThreadEvents+;QThreadOptions+;"
             "no-resumed+;memory-tagging+;xmlRegisters=" + registerXml + ";error-message+";
         greeting.clear();
+        awaitingGreeting=true;
         negotiating=true;
         const bool supported=request(query, features);
         negotiating=false;
@@ -737,10 +740,11 @@ public:
     // write or step after losing an established connection.
     template<class Reopen>
     bool attachDuringBoot(std::string& features,std::string& stop,
-                          const std::string& layout,Reopen reopen) {
+                          const std::string& layout,Reopen reopen,bool automatic=false) {
         for (unsigned attempt=0;;++attempt) {
             if (initialize(features,stop,layout)) return true;
-            if (greeting.find("error: Invalid CPU mode")==std::string::npos ||
+            const bool invalidMode=greeting.find("error: Invalid CPU mode")!=std::string::npos;
+            if ((!invalidMode && !(automatic && awaitingGreeting)) || !stopNotification.empty() ||
                 attempt>=100 || !reopen(attempt)) return false;
             healthy=true;
             earlyReplies.clear();

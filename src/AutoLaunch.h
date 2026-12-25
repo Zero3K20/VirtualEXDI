@@ -44,16 +44,36 @@ inline bool matches(const std::wstring& provider,const std::wstring& type,
            portNumber(port)==expected;
 }
 
+// A listening socket can precede CPU initialization. Require consecutive
+// paged x86 samples, or a stable listener if COM cannot expose CR0.
+struct Readiness {
+    unsigned port=0;
+    uint64_t since=0;
+    bool paged=false;
+    bool sample(unsigned current,uint64_t now,bool known,uint32_t cr0) {
+        if(current!=port){
+            port=current;
+            since=now;
+            paged=false;
+        }
+        const bool previous=paged;
+        paged=known && (cr0 & 0x80000001u)==0x80000001u;
+        if(known)since=now;
+        return known ? previous && paged : now-since>=5000;
+    }
+};
+
 // A paused VM, a replaced listener and a closing debugger all keep the
 // same VM process. Only a new process is a new opportunity to launch.
 struct Boot {
     uint32_t pid=0;
     uint64_t created=0;
     bool handled=false;
+    Readiness readiness;
     bool observe(const Listener& endpoint,uint64_t birth) {
         if(!endpoint.owner || endpoint.ambiguous || !birth)return false;
         if(pid!=endpoint.owner || birth!=created){
-            pid=endpoint.owner; created=birth; handled=false;
+            pid=endpoint.owner; created=birth; handled=false; readiness={};
         }
         if(endpoint.busy)handled=true;
         return !handled;
