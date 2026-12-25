@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/AutoLaunch.h"
 #include "../src/KdRetry.h"
 #include "../src/SurrogateLifetime.h"
 #include "../src/ProxyStartup.h"
@@ -44,6 +45,38 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            using namespace autolaunch;
+            CHECK(matches(L"TCP",L"Gdb",L"1234",1234));
+            CHECK(matches(L"tcp",L"GDB",L"65535",65535));
+            CHECK(!matches(L"IPC",L"Gdb",L"1234",1234));
+            CHECK(!matches(L"TCP",L"Kd",L"1234",1234));
+            CHECK(!matches(L"TCP",L"Gdb",L"1234",1235));
+            CHECK(!portNumber(L"") && !portNumber(L"65536") && !portNumber(L"12x"));
+            const std::wstring params=options;
+            CHECK(params.substr(0,5)==L"-kx \"" && params.back()==L'"');
+            const auto target=params.substr(5,params.size()-6);
+            const wchar_t* command[]={L"windbg.exe",L"-kx",target.c_str()};
+            CHECK(exdi::isExdiLaunch(3,command));
+            CHECK(target.find(L",Kd=Ioctl")!=std::wstring::npos);
+            Boot state;
+            Listener port;
+            port.add(100,true,false,false); // unrelated interface
+            CHECK(!state.observe(port,1));
+            port.add(123,true,false,true);
+            CHECK(!state.observe(port,0)); // PID not available yet
+            CHECK(state.observe(port,1) && port.ready());
+            CHECK(state.observe(port,1)); // COM metadata arrived later
+            state.handled=true;
+            CHECK(!state.observe({},0) && !state.observe(port,1)); // debugger closed
+            CHECK(state.observe(port,2)); // PID reused, new VM boot
+            Listener busy;
+            busy.add(123,false,true,true); // pre-existing GDB client
+            CHECK(!busy.ready() && !state.observe(busy,2));
+            CHECK(!state.observe(port,2));
+            port.add(456,true,false,true);
+            CHECK(!port.ready() && !state.observe(port,3));
+        }
 #ifdef _WIN32
         {
             // Use a key outside the TCP port range to avoid live sessions.

@@ -6,6 +6,7 @@ set "KEY=HKLM\SOFTWARE\ExdiVBox"
 if /i "%~1"=="--debug-output" goto debugOutput
 if /i "%~1"=="--auto-resume" goto autoResume
 if /i "%~1"=="--kd-retries" goto kdRetries
+if /i "%~1"=="--auto-launch" goto autoLaunch
 set "ARCH=%~1"
 if not defined ARCH set "ARCH=x86"
 if /i not "%ARCH%"=="x86" if /i not "%ARCH%"=="x64" (echo Guest architecture must be x86 or x64.& exit /b 2)
@@ -46,6 +47,19 @@ exit /b 2
 :saveOutput
 call :setSetting EXDIVBOX_DEBUG_OUTPUT "%SOURCE%" || exit /b 1
 echo Restart WinDbg to apply the new kernel output setting.
+exit /b 0
+
+:autoLaunch
+set "WATCH=%~dp0out\x64\Release\VBoxAutoLaunch.exe"
+if not exist "%WATCH%" (echo Build x64 Release first.& exit /b 1)
+if "%~2"=="" (echo Usage: configure.cmd --auto-launch "path-to-windbg.exe" or off& exit /b 2)
+if /i "%~2"=="off" (
+    "%WATCH%" --disable
+) else (
+    "%WATCH%" --enable "%~f2"
+)
+if errorlevel 1 exit /b 1
+echo WinDbg auto-launch setting updated for this Windows user.
 exit /b 0
 
 :kdRetries

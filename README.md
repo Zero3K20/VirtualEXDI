@@ -53,6 +53,30 @@ configure.cmd x86 1234 "%CD%\\exdivbox.log" "Windows Server 2003"
 
 `configure.cmd` calls the included `VBoxConfig.exe`, which writes the GDB provider, stub type, port, and GUI debugger setting through `IMachine::setExtraData`. It takes a shared lock, writes through the session machine and unlocks before returning. If the helper fails, check the reported operation, key and VirtualBox exception details. The script leaves existing ExdiVBox registry settings unchanged on helper failure, though earlier VM keys may already have been written. No `VBoxManage` command is required. Run this before starting the VM; the GDB stub settings take effect on the next VM start. Then start the VM and confirm that the listener is available on TCP port 1234. Keep the port firewalled/loopback-only. The supplied release reports prior testing of the RSP transport against VirtualBox 6.1.97 r150532; this does not verify the full EXDI server or WinDbg integration.
 
+## Start classic WinDbg automatically
+
+Build `build.cmd x64 Release` and register the EXDI DLLs as described below. If the VM already has the GDB settings from VBoxConfig, no VM changes are needed. From a **normal command prompt as the VirtualBox user**, enable the watcher once with the absolute path to classic WinDbg:
+
+```bat
+configure.cmd --auto-launch "C:\Debuggers\windbg.exe"
+```
+
+Start the VM normally from VirtualBox Manager or the command line. The watcher opens WinDbg with:
+
+```bat
+windbg.exe -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
+```
+
+The x64 helper checks the configured x86 EXDI port (default 1234) every 250 ms. It checks the Windows TCP table without connecting, then matches the listener PID with the VirtualBox COM session and the VM's `VBoxInternal/DBGC/gdb` TCP provider, Gdb stub type and port. A configured VM name or UUID limits launches to that VM. With automatic VM selection, any matching registered VM can use the configured port. The watcher never changes the machine-wide port. Other ports, bindings that exclude localhost, and occupied stubs are skipped.
+
+Enabling starts the watcher immediately, including for an already running eligible VM. It copies the helper to `%LOCALAPPDATA%\ExdiVBox` and adds `ExdiVBoxAutoLaunch` to the current user's Windows Run key for future sign-ins. It launches once per VM process while watching. Closing WinDbg, pausing or resetting the guest does not reopen it. Power off and start the VM again for another automatic launch. Rerun the enable command to update the installed helper or change debugger paths. To stop it and remove the sign-in entry without closing the VM or WinDbg:
+
+```bat
+configure.cmd --auto-launch off
+```
+
+For manual launch and ComProbe tests, disable the watcher first so they have exclusive use of the stub.
+
 ## Register and test
 
 Run an elevated command prompt:
