@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/KdPresence.h"
 #include "../src/AutoLaunch.h"
 #include "../src/KdRetry.h"
 #include "../src/SurrogateLifetime.h"
@@ -45,6 +46,43 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            using namespace exdi::presence;
+            constexpr uint32_t base=0x90000000u,nt=0x80,iat=nt+216;
+            std::vector<uint8_t> image(0x3000,0);
+            auto put=[&](unsigned offset,uint32_t word){
+                for(unsigned j=0;j<4;++j)image.at(offset+j)=uint8_t(word>>(8*j));
+            };
+            put(0,0x5a4d); put(60,nt); put(nt,0x4550); put(nt+4,0x14c);
+            put(nt+20,224); put(nt+24,0x10b); put(nt+116,16);
+            put(iat,0xffc); put(iat+4,16);
+            Addresses targets{};
+            targets[Absent]=0x835aab0d; targets[Refresh]=0x83401234; targets[PrintEx]=0x83405678;
+            put(0xffc,targets[Absent]); put(0x1000,targets[PrintEx]);
+            put(0x1004,targets[Refresh]); put(0x1008,0);
+            bool missing=false;
+            auto read=[&](uint32_t addr,void* dest,uint32_t count){
+                CHECK(addr>=base && uint64_t(addr-base)+count<=image.size());
+                if(missing && addr==base+0xffc)return false;
+                std::memcpy(dest,image.data()+(addr-base),count);
+                return true;
+            };
+            auto scan=[&](){return inspect(base,0x3000,targets,read);};
+            auto result=scan();
+            CHECK(result.matched() && !result.issue && result.slots[Absent]==base+0xffc);
+            CHECK(result.slots[PrintEx]==base+0x1000 && result.slots[Refresh]==base+0x1004);
+            CHECK(!result.slots[Enabled]); // unresolved symbols must never match padding
+            missing=true;
+            result=scan();
+            CHECK(result.issue && !result.slots[Absent] && result.slots[PrintEx]);
+            missing=false;
+            CHECK(!inspect(base,0x3000,Addresses{},read).matched());
+            CHECK(inspect(0xfffff000u,0x3000,targets,read).issue);
+            put(iat+4,0xfffffff0u); CHECK(scan().issue);
+            put(iat+4,16); put(iat,0x2ffc); CHECK(scan().issue);
+            put(iat,0xffc); put(nt+24,0x20b); CHECK(scan().issue);
+            put(60,0xfffffff0u); CHECK(scan().issue);
+        }
         {
             using namespace autolaunch;
             CHECK(matches(L"TCP",L"Gdb",L"1234",1234));

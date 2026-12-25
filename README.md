@@ -279,6 +279,21 @@ Unregister with:
 unregister.cmd x64 Release
 ```
 
+## Check driver imports for debugger presence
+
+For a stopped x86 kernel in classic x64 WinDbg, use the optional read-only extension. Build it with `build-presence.cmd` in a VS 2019 **x64 Native Tools Command Prompt** from the project directory. This builds only `out\x64\Release\ExdiKd.dll`. No EXDI registration change or guest installation is required.
+
+With kernel symbols loaded, break into the guest. Adjust the host path as needed.
+
+```text
+.load D:\ExdiVBox\out\x64\Release\ExdiKd.dll
+!exdikd.kdpresence
+```
+
+For a single driver, use its module name from `lm`, for example `!exdikd.kdpresence pcntn5m`. A full scan reads loaded kernel modules over EXDI and can be slow. Ctrl+Break requests cancellation between modules. If drivers are missing from `lm`, refresh the module list with `.reload` before scanning.
+
+The command reads the current values of `nt!KdDebuggerEnabled` and `nt!KdDebuggerNotPresent`. It compares resolved x86 import address table entries with those symbols, `KdRefreshDebuggerNotPresent` and the DbgPrint family. The printed addresses identify import slots in the driver. A driver that imports both a presence check and a print routine is worth inspecting first. A match cannot establish whether a specific call ran or a condition suppressed it. Missing symbols, unavailable pages, indirect calls and dynamically resolved functions can leave gaps. The command reports incomplete scans and never changes the KD flags, print filters or execution state.
+
 ## Configuration and diagnostics
 
 | Variable | Default | Meaning |
