@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include "SessionRoute.h"
+#include "Rsp.h"
 
 namespace autolaunch {
 inline constexpr wchar_t options[] =
@@ -61,22 +62,35 @@ inline bool matches(const std::wstring& provider,const std::wstring& type,
            portNumber(port)==expected;
 }
 
-// A listening socket can precede CPU initialization. Require consecutive
-// paged x86 samples, or a stable listener if COM cannot expose CR0.
+// Paging alone can be temporary in the Windows boot manager. Look for
+// NT's kernel FS or its user-mode selectors with a kernel GDT.
+enum class CpuState { Unknown, Booting, Ready };
+inline CpuState inspectCpu(const rsp::MonitorRegisters& regs){
+    uint32_t cr0=0,cs=0,fs=0,gdt=0,base=0,ip=0,flags=0;
+    const bool paged=rsp::parseMonitorDword(regs,"cr0",cr0);
+    if(paged && (cr0&0x80000001u)!=0x80000001u)return CpuState::Booting;
+    if(!rsp::parseMonitorDword(regs,"cs",cs))return CpuState::Unknown;
+    if(cs!=8 && cs!=0x1b)return CpuState::Booting;
+    if(rsp::parseMonitorDword(regs,"cs_attr",flags) && !(flags&0x4000u))
+        return CpuState::Booting;
+    if(!rsp::parseMonitorDword(regs,"fs",fs))return CpuState::Unknown;
+    if(fs!=(cs==8?0x30u:0x3bu))return CpuState::Booting;
+    if(rsp::parseMonitorDword(regs,"gdtr_base",gdt))
+        return gdt>=0x80000000u ? CpuState::Ready : CpuState::Booting;
+    if(cs==8 && rsp::parseMonitorDword(regs,"fs_base",base))
+        return base>=0x80000000u ? CpuState::Ready : CpuState::Booting;
+    if(paged && cs==8 && (rsp::parseMonitorDword(regs,"eip",ip) ||
+                          rsp::parseMonitorDword(regs,"rip",ip)))
+        return ip>=0x80000000u ? CpuState::Ready : CpuState::Booting;
+    return CpuState::Unknown;
+}
+
 struct Readiness {
     unsigned port=0;
-    uint64_t since=0;
-    bool paged=false;
-    bool sample(unsigned current,uint64_t now,bool known,uint32_t cr0) {
-        if(current!=port){
-            port=current;
-            since=now;
-            paged=false;
-        }
-        const bool previous=paged;
-        paged=known && (cr0 & 0x80000001u)==0x80000001u;
-        if(known)since=now;
-        return known ? previous && paged : now-since>=5000;
+    bool sample(unsigned current,CpuState state){
+        const bool consecutive=current && current==port;
+        port=state==CpuState::Ready ? current : 0;
+        return consecutive && port;
     }
 };
 

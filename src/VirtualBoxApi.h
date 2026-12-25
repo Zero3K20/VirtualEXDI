@@ -184,6 +184,21 @@ inline bool toUtf8(BSTR input, std::string& output) {
                                &output[0], required, nullptr, nullptr) == required;
 }
 
+// Read a standalone CPU snapshot when getRegisters omits segment fields.
+inline bool guestInfo(IDispatch* debugger,std::string& text) {
+    VARIANTARG args[2]{};
+    args[0].vt=args[1].vt=VT_BSTR;
+    args[0].bstrVal=SysAllocString(L"verbose");
+    args[1].bstrVal=SysAllocString(L"cpumguest");
+    VARIANT result{};
+    const bool ok=args[0].bstrVal && args[1].bstrVal &&
+        SUCCEEDED(invoke(debugger,L"info",DISPATCH_METHOD,&result,args,2)) &&
+        result.vt==VT_BSTR && toUtf8(result.bstrVal,text);
+    VariantClear(&result);
+    for(auto& arg:args)VariantClear(&arg);
+    return ok;
+}
+
 inline HRESULT getRegisters(IDispatch* debugger, ULONG cpuId,
                             std::map<std::string, std::string>& registers) {
     registers.clear();

@@ -139,4 +139,18 @@ bool discoverX86VersionBlock(Reader read, VersionBlock& result,
         return false;
     return parseVersionBlock(versionBytes, address, result);
 }
+
+// Try the current kernel FS and the ring-zero PCR selector. A user FS
+// identifies the TEB, so GDT discovery must also work from user mode.
+template<class Reader>
+bool discoverRelocatedX86(Reader read,VersionBlock& version,std::vector<uint8_t>& bytes,
+                          uint32_t& pcr,uint32_t fs,uint32_t gdt,uint32_t limit){
+    auto probe=[&](uint32_t candidate){
+        if(!candidate || candidate==pcr ||
+           !discoverX86VersionBlock(read,version,bytes,candidate))return false;
+        pcr=candidate;
+        return true;
+    };
+    return probe(fs) || probe(x86PcrFromGdt(read,gdt,limit));
+}
 }
