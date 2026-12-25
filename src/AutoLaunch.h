@@ -1,10 +1,15 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include "SessionRoute.h"
 
 namespace autolaunch {
 inline constexpr wchar_t options[] =
     L"-kx \"exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl\"";
+
+inline std::wstring sessionOptions(unsigned slot){
+    return L"-kx \"exdi:clsid="+exdi::sessionClass(slot)+L",Kd=Ioctl\"";
+}
 
 inline unsigned portNumber(const std::wstring& text) {
     unsigned value=0;

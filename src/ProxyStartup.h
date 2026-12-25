@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "SessionRoute.h"
 #include <cwchar>
 #include <string>
 
@@ -31,15 +32,23 @@ inline bool sameOption(const wchar_t* text, const wchar_t* option, bool prefix=f
     }
     return !*text || (prefix && *text==L',');
 }
-inline bool isExdiLaunch(int count, const wchar_t* const* args, bool allowCommands=false) {
+inline bool isExdiLaunch(int count, const wchar_t* const* args, bool allowCommands=false,unsigned* selected=nullptr) {
     bool match=false;
     for(int i=1;i<count;++i) {
         if (!allowCommands && (sameOption(args[i],L"-b") || sameOption(args[i],L"-d") ||
             sameOption(args[i],L"-c") || sameOption(args[i],L"-cf") ||
             sameOption(args[i],L"-cfr"))) return false;
         if (sameOption(args[i],L"-kx") && i+1<count) {
-            match=sameOption(args[++i],
-                L"exdi:clsid={a8dbef92-8f0a-4a29-87f6-ffaa88a8c821}",true);
+            const wchar_t* target=args[++i];
+            match=false;
+            if(!classText(target,L"EXDI:CLSID=",11))continue;
+            target+=11;
+            if(std::wcscspn(target,L",")!=38)continue;
+            wchar_t id[39]{};
+            std::wmemcpy(id,target,38);
+            const int slot=sessionSlot(id);
+            match=slot>=0;
+            if(match && selected)*selected=static_cast<unsigned>(slot);
         }
     }
     return match;

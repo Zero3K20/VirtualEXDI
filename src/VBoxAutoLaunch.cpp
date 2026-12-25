@@ -7,6 +7,8 @@
 #include <shlobj.h>
 #include "VirtualBoxApi.h"
 #include "AutoLaunch.h"
+#include <cstring>
+#include <set>
 
 namespace {
 using namespace autolaunch;
@@ -18,14 +20,31 @@ struct Handle {
     ~Handle(){if(h)CloseHandle(h);}
 };
 
-bool launch(const std::wstring& path,const std::wstring& args){
+bool launch(const std::wstring& path,const std::wstring& args,HANDLE route=nullptr){
     std::wstring command=L"\""+path+L"\" "+args;
-    STARTUPINFOW startup{};
-    startup.cb=sizeof(startup);
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb=route?sizeof(startup):sizeof(STARTUPINFOW);
+    // Keep only this reservation alive in WinDbg, even if the watcher exits.
+    std::vector<BYTE> buffer;
+    if(route){
+        SIZE_T bytes=0;
+        InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
+        if(!bytes)return false;
+        buffer.resize(bytes);
+        startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+        if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&bytes))return false;
+        if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      &route,sizeof(route),nullptr,nullptr)){
+            DeleteProcThreadAttributeList(startup.lpAttributeList);
+            return false;
+        }
+    }
     PROCESS_INFORMATION child{};
     const auto folder=path.substr(0,path.find_last_of(L"\\/")+1);
-    if(!CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,
-                       folder.c_str(),&startup,&child))return false;
+    const BOOL started=CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,route!=nullptr,
+        route?EXTENDED_STARTUPINFO_PRESENT:0,nullptr,folder.c_str(),&startup.StartupInfo,&child);
+    if(route)DeleteProcThreadAttributeList(startup.lpAttributeList);
+    if(!started)return false;
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
     return true;
@@ -40,7 +59,27 @@ std::wstring setting(const wchar_t* key,const wchar_t* fallback){
     return rc==ERROR_SUCCESS?text:L"";
 }
 
-Listener inspect(unsigned port){
+enum class LaunchResult { Started, Full, Failed };
+LaunchResult launchVm(const std::wstring& path,const exdi::SessionRoute& target){
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
+    for(unsigned slot=1;slot<=exdi::sessionSlots;++slot){
+        const auto key=exdi::routeName(slot);
+        Handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE,&security,PAGE_READWRITE,
+                        0,sizeof(target),key.c_str())};
+        const auto error=GetLastError();
+        if(!mapping.h)return LaunchResult::Failed;
+        if(error==ERROR_ALREADY_EXISTS)continue;
+        auto view=MapViewOfFile(mapping.h,FILE_MAP_WRITE,0,0,sizeof(target));
+        if(!view)return LaunchResult::Failed;
+        std::memcpy(view,&target,sizeof(target));
+        UnmapViewOfFile(view);
+        return launch(path,sessionOptions(slot),mapping.h)?LaunchResult::Started:LaunchResult::Failed;
+    }
+    return LaunchResult::Full;
+}
+
+using Endpoints=std::map<unsigned,Listener>;
+Endpoints inspect(){
     DWORD bytes=0;
     std::vector<DWORD> table;
     for(int i=0;i<4;++i){
@@ -52,13 +91,18 @@ Listener inspect(unsigned port){
         }
         if(rc!=NO_ERROR || table.empty())return {};
         const auto tcp=reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(table.data());
-        Listener result;
+        Endpoints result;
         for(DWORD j=0;j<tcp->dwNumEntries;++j){
             const auto& row=tcp->table[j];
-            if(ntohs(static_cast<u_short>(row.dwLocalPort))!=port)continue;
-            result.add(row.dwOwningPid,row.dwState==MIB_TCP_STATE_LISTEN,
-                       row.dwState==MIB_TCP_STATE_ESTAB || row.dwState==MIB_TCP_STATE_SYN_RCVD,
-                       !row.dwLocalAddr || row.dwLocalAddr==htonl(INADDR_LOOPBACK));
+            if(row.dwLocalAddr && row.dwLocalAddr!=htonl(INADDR_LOOPBACK) &&
+               row.dwState==MIB_TCP_STATE_LISTEN)continue;
+            const auto port=ntohs(static_cast<u_short>(row.dwLocalPort));
+            if(!port || (row.dwState!=MIB_TCP_STATE_LISTEN && row.dwState!=MIB_TCP_STATE_ESTAB &&
+                         row.dwState!=MIB_TCP_STATE_SYN_RCVD))continue;
+            // A remote peer on a wildcard listener can also occupy the stub.
+            result[port].add(row.dwOwningPid,row.dwState==MIB_TCP_STATE_LISTEN,
+                             row.dwState!=MIB_TCP_STATE_LISTEN,
+                             !row.dwLocalAddr || row.dwLocalAddr==htonl(INADDR_LOOPBACK));
         }
         return result;
     }
@@ -94,17 +138,15 @@ std::wstring extra(IDispatch* vm,const wchar_t* key){
     return value;
 }
 
-bool configured(DWORD pid,unsigned port){
+unsigned configured(DWORD pid){
     using namespace vboxapi;
     DispatchRef client,box,vm;
-    if(FAILED(createClient(client,box)))return false;
-    const auto selected=setting(L"EXDIVBOX_VM",L"");
-    const HRESULT hr=selected.empty()?machineByPid(box.get(),pid,vm):
-        findMachine(box.get(),selected,vm);
-    return SUCCEEDED(hr) && ownsConnection(vm.get(),pid) &&
-        matches(extra(vm.get(),L"VBoxInternal/DBGC/gdb/Provider"),
-                extra(vm.get(),L"VBoxInternal/DBGC/gdb/StubType"),
-                extra(vm.get(),L"VBoxInternal/DBGC/gdb/Port"),port);
+    if(FAILED(createClient(client,box)) || FAILED(machineByPid(box.get(),pid,vm)) ||
+       !ownsConnection(vm.get(),pid))return 0;
+    const auto port=extra(vm.get(),L"VBoxInternal/DBGC/gdb/Port");
+    const unsigned number=portNumber(port);
+    return matches(extra(vm.get(),L"VBoxInternal/DBGC/gdb/Provider"),
+                   extra(vm.get(),L"VBoxInternal/DBGC/gdb/StubType"),port,number)?number:0;
 }
 
 int watch(const std::wstring& debugger){
@@ -113,27 +155,39 @@ int watch(const std::wstring& debugger){
     if(GetLastError()==ERROR_ALREADY_EXISTS)return 0;
     vboxapi::ComApartment com;
     if(FAILED(com.initialize()))return 1;
-    Boot boot;
-    DWORD delay=0;
-    while(WaitForSingleObject(stop.h,delay)==WAIT_TIMEOUT){
-        delay=250;
-        const auto port=portNumber(setting(L"EXDIVBOX_PORT",L"1234"));
-        if(!port || setting(L"EXDIVBOX_ARCH",L"x86")!=L"x86")continue;
-        auto endpoint=inspect(port);
-        if(!endpoint.owner || endpoint.ambiguous)continue;
-        const auto started=birth(endpoint.owner);
-        if(!boot.observe(endpoint,started))continue;
-        // A listener can appear before Main exposes sessionPID. Retry until
-        // the same VM owns the configured listener and no client is attached.
-        if(!configured(endpoint.owner,port)){delay=1000;continue;}
-        const auto current=inspect(port);
-        if(current.owner!=endpoint.owner || !boot.observe(current,started) || !current.ready() ||
-           birth(current.owner)!=started ||
-           WaitForSingleObject(stop.h,0)!=WAIT_TIMEOUT)continue;
-        boot.handled=true;
-        if(!launch(debugger,options))
-            MessageBoxW(nullptr,L"Could not start WinDbg. Check the configured executable path.",
-                        name,MB_ICONERROR);
+    std::map<DWORD,Boot> boots;
+    while(WaitForSingleObject(stop.h,250)==WAIT_TIMEOUT){
+        if(setting(L"EXDIVBOX_ARCH",L"x86")!=L"x86")continue;
+        const auto endpoints=inspect();
+        // A VM can own unrelated listeners. Query VirtualBox only once
+        // per process, and only inspect the port that VM configured.
+        std::set<DWORD> candidates;
+        for(const auto& entry:endpoints){
+            const auto pid=entry.second.owner;
+            if(pid && !entry.second.ambiguous)candidates.insert(pid);
+        }
+        for(DWORD pid:candidates){
+            const auto started=birth(pid);
+            if(!started)continue;
+            auto& boot=boots[pid];
+            if(boot.handled && boot.created==started)continue;
+            const auto port=configured(pid);
+            auto found=endpoints.find(port);
+            if(!port || found==endpoints.end() || found->second.owner!=pid ||
+               !boot.observe(found->second,started))continue;
+            const auto current=inspect()[port];
+            if(current.owner!=pid || !boot.observe(current,started) || !current.ready() ||
+               birth(pid)!=started || WaitForSingleObject(stop.h,0)!=WAIT_TIMEOUT)continue;
+            const auto result=launchVm(debugger,{started,pid,port});
+            boot.handled=result!=LaunchResult::Full;
+            if(result==LaunchResult::Failed)
+                OutputDebugStringW(L"ExdiVBox: automatic WinDbg launch failed");
+        }
+        for(auto it=boots.begin();it!=boots.end();){
+            if(!candidates.count(it->first) && birth(it->first)!=it->second.created)
+                it=boots.erase(it);
+            else ++it;
+        }
     }
     return 0;
 }

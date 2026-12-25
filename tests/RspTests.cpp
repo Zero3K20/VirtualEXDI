@@ -59,6 +59,37 @@ int main() {
             const wchar_t* command[]={L"windbg.exe",L"-kx",target.c_str()};
             CHECK(exdi::isExdiLaunch(3,command));
             CHECK(target.find(L",Kd=Ioctl")!=std::wstring::npos);
+            CHECK(sessionOptions(0)==params);
+            for(unsigned slot=1;slot<=exdi::sessionSlots;++slot){
+                const auto guid=exdi::sessionClass(slot);
+                CHECK(exdi::sessionSlot(guid.c_str())==static_cast<int>(slot));
+                const auto arg=sessionOptions(slot);
+                const auto provider=arg.substr(5,arg.size()-6);
+                const wchar_t* argv[]={L"windbg.exe",L"-kx",provider.c_str()};
+                unsigned selected=0;
+                CHECK(exdi::isExdiLaunch(3,argv,false,&selected) && selected==slot);
+                CHECK(exdi::channelKey(slot,1234)==exdi::channelKey(slot,4567));
+                CHECK(exdi::channelKey(slot,1234)>65535);
+                CHECK(exdi::channelKey(slot,1234)!=exdi::channelKey(slot-1,1234));
+            }
+            CHECK(exdi::channelKey(0,1234)==1234);
+            CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444900}")==-1);
+            CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444917}")==-1);
+            CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444901}x")==-1);
+            CHECK(exdi::sessionSlot(L"{7b5dca3c-97fc-460d-8b27-425658444901}")==1);
+            const exdi::SessionRoute first{12,111,1234},second{13,222,1235};
+            CHECK(first.matches(111,12) && second.matches(222,13));
+            CHECK(!first.matches(222,13) && !second.matches(222,14));
+            CHECK(!first.matches(111,0) && !second.matches(111,13));
+            std::map<uint32_t,Boot> boots;
+            Listener a,b;
+            a.add(111,true,false,true);
+            b.add(222,true,false,true);
+            CHECK(boots[111].observe(a,12) && boots[222].observe(b,13));
+            boots[111].handled=true;
+            CHECK(!boots[111].observe(a,12) && boots[222].observe(b,13));
+            boots[222].handled=true;
+            CHECK(boots[111].observe(a,14) && !boots[222].observe(b,13));
             Boot state;
             Listener port;
             port.add(100,true,false,false); // unrelated interface

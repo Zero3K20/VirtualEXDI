@@ -151,18 +151,22 @@ class KernelOutput {
         retryAt=GetTickCount64()+1000;
     }
 public:
-    KernelOutput() {
+    explicit KernelOutput(unsigned slot=0) {
         wchar_t number[16]{};
         DWORD bytes=sizeof(number);
         if (RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\ExdiVBox",L"EXDIVBOX_PORT",
                          RRF_RT_REG_SZ,nullptr,number,&bytes)==ERROR_SUCCESS)
             port=wcstoul(number,nullptr,10);
+        port=channelKey(slot,port);
         DWORD size=sizeof(source);
         LONG rc=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\ExdiVBox",L"EXDIVBOX_DEBUG_OUTPUT",
                              RRF_RT_REG_SZ,nullptr,source,&size);
         if (rc==ERROR_FILE_NOT_FOUND) wcscpy_s(source,L"buffer");
         else if (rc!=ERROR_SUCCESS || (_wcsicmp(source,L"buffer") &&
                  (_wcsnicmp(source,L"\\\\.\\pipe\\",9) || !source[9]))) source[0]=0;
+        // A machine-wide serial pipe cannot identify a VM. Keep the
+        // per-session KdPrint ring for automatic sessions in serial mode.
+        if(slot && live())wcscpy_s(source,L"buffer");
     }
     ~KernelOutput() { disconnect(); }
     KernelOutput(const KernelOutput&)=delete;
