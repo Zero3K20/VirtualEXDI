@@ -10,6 +10,7 @@
 #include "Rsp.h"
 #include <cstring>
 #include <set>
+#include <list>
 
 namespace {
 using namespace autolaunch;
@@ -18,10 +19,13 @@ constexpr wchar_t name[]=L"ExdiVBoxAutoLaunch";
 constexpr wchar_t stopName[]=L"Local\\ExdiVBoxAutoLaunch.Stop";
 struct Handle {
     HANDLE h;
+    explicit Handle(HANDLE value=nullptr):h(value){}
+    Handle(const Handle&)=delete;
+    Handle& operator=(const Handle&)=delete;
     ~Handle(){if(h)CloseHandle(h);}
 };
 
-bool launch(const std::wstring& path,const std::wstring& args,HANDLE route=nullptr){
+bool launch(const std::wstring& path,const std::wstring& args,HANDLE route=nullptr,Handle* retained=nullptr){
     std::wstring command=L"\""+path+L"\" "+args;
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb=route?sizeof(startup):sizeof(STARTUPINFOW);
@@ -47,7 +51,8 @@ bool launch(const std::wstring& path,const std::wstring& args,HANDLE route=nullp
     if(route)DeleteProcThreadAttributeList(startup.lpAttributeList);
     if(!started)return false;
     CloseHandle(child.hThread);
-    CloseHandle(child.hProcess);
+    if(retained)retained->h=child.hProcess;
+    else CloseHandle(child.hProcess);
     return true;
 }
 
@@ -60,8 +65,48 @@ std::wstring setting(const wchar_t* key,const wchar_t* fallback){
     return rc==ERROR_SUCCESS?text:L"";
 }
 
+struct Session {
+    Handle vm,debugger;
+    Shutdown shutdown;
+    bool posted=false;
+
+    static BOOL CALLBACK closeWindow(HWND window,LPARAM param){
+        auto& session=*reinterpret_cast<Session*>(param);
+        DWORD pid=0;
+        GetWindowThreadProcessId(window,&pid);
+        if(!pid || pid!=GetProcessId(session.debugger.h) || !IsWindowVisible(window) ||
+           GetWindow(window,GW_OWNER) || WaitForSingleObject(session.debugger.h,0)!=WAIT_TIMEOUT)
+            return TRUE;
+        if(!PostMessageW(window,WM_CLOSE,0,0))return TRUE;
+        session.posted=true;
+        return FALSE;
+    }
+
+    bool finished(){
+        const auto child=WaitForSingleObject(debugger.h,0);
+        if(child==WAIT_FAILED)return true;
+        switch(shutdown.poll(WaitForSingleObject(vm.h,0)==WAIT_OBJECT_0,
+                             child==WAIT_OBJECT_0,GetTickCount64())){
+        case ExitAction::Release:return true;
+        case ExitAction::RequestClose:
+            // The VM can exit before the debugger has created its frame.
+            if(!posted)EnumWindows(closeWindow,reinterpret_cast<LPARAM>(this));
+            break;
+        case ExitAction::EndChild:
+            // EXDI may be blocked in a call after the VM disappears.
+            // Only use the original handle returned by CreateProcess.
+            if(!TerminateProcess(debugger.h,ERROR_PROCESS_ABORTED) &&
+               WaitForSingleObject(debugger.h,0)==WAIT_TIMEOUT)
+                OutputDebugStringW(L"ExdiVBox: could not close automatic WinDbg session");
+            return true;
+        case ExitAction::Watch:break;
+        }
+        return false;
+    }
+};
+
 enum class LaunchResult { Started, Full, Failed };
-LaunchResult launchVm(const std::wstring& path,const exdi::SessionRoute& target){
+LaunchResult launchVm(const std::wstring& path,const exdi::SessionRoute& target,Handle& child){
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
     for(unsigned slot=1;slot<=exdi::sessionSlots;++slot){
         const auto key=exdi::routeName(slot);
@@ -74,7 +119,7 @@ LaunchResult launchVm(const std::wstring& path,const exdi::SessionRoute& target)
         if(!view)return LaunchResult::Failed;
         std::memcpy(view,&target,sizeof(target));
         UnmapViewOfFile(view);
-        return launch(path,sessionOptions(slot),mapping.h)?LaunchResult::Started:LaunchResult::Failed;
+        return launch(path,L"-Q "+sessionOptions(slot),mapping.h,&child)?LaunchResult::Started:LaunchResult::Failed;
     }
     return LaunchResult::Full;
 }
@@ -110,8 +155,7 @@ Endpoints inspect(){
     return {};
 }
 
-uint64_t birth(DWORD pid){
-    Handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid)};
+uint64_t processBirth(const Handle& process){
     FILETIME start{},exit{},kernel{},user{};
     if(!process.h || !GetProcessTimes(process.h,&start,&exit,&kernel,&user))return 0;
     wchar_t path[1024]{};
@@ -122,6 +166,10 @@ uint64_t birth(DWORD pid){
         _wcsicmp(leaf+1,L"VBoxHeadless.exe") && _wcsicmp(leaf+1,L"VBoxSDL.exe") &&
         _wcsicmp(leaf+1,L"VirtualBox.exe")))return 0;
     return (uint64_t(start.dwHighDateTime)<<32)|start.dwLowDateTime;
+}
+
+uint64_t birth(DWORD pid){
+    return processBirth(Handle{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid)});
 }
 
 std::wstring extra(IDispatch* vm,const wchar_t* key){
@@ -167,7 +215,12 @@ int watch(const std::wstring& debugger){
     vboxapi::ComApartment com;
     if(FAILED(com.initialize()))return 1;
     std::map<DWORD,Boot> boots;
+    std::list<Session> sessions;
     while(WaitForSingleObject(stop.h,250)==WAIT_TIMEOUT){
+        for(auto it=sessions.begin();it!=sessions.end();){
+            if(it->finished())it=sessions.erase(it);
+            else ++it;
+        }
         if(setting(L"EXDIVBOX_ARCH",L"x86")!=L"x86")continue;
         const auto endpoints=inspect();
         // A VM can own unrelated listeners. Query VirtualBox only once
@@ -196,7 +249,14 @@ int watch(const std::wstring& debugger){
                 boot.readiness={};
                 continue;
             }
-            const auto result=launchVm(debugger,{started,pid,port});
+            auto& session=sessions.emplace_back();
+            session.vm.h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
+            if(processBirth(session.vm)!=started || WaitForSingleObject(session.vm.h,0)!=WAIT_TIMEOUT){
+                sessions.pop_back();
+                continue;
+            }
+            const auto result=launchVm(debugger,{started,pid,port},session.debugger);
+            if(result!=LaunchResult::Started)sessions.pop_back();
             boot.handled=result!=LaunchResult::Full;
             if(result==LaunchResult::Failed)
                 OutputDebugStringW(L"ExdiVBox: automatic WinDbg launch failed");
