@@ -216,7 +216,7 @@ class StartupEvents final : public DebugBaseEventCallbacks {
         return DEBUG_STATUS_GO;
     }
 public:
-    StartupEvents(ULONGLONG tick,IDebugControl* ctl,unsigned slot):start(tick),control(ctl),output(slot) { control->AddRef(); }
+    StartupEvents(ULONGLONG tick,IDebugControl* ctl,unsigned slot):start(tick),control(ctl),output(slot,logResult) { control->AddRef(); }
     ~StartupEvents() { control->Release(); }
     exdi::KernelOutput output;
     exdi::ProxyStartup state;
@@ -335,9 +335,11 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     if (startup) logResult("Waiting for EXDI kernel image event");
     if (output.active()) logResult("Kernel output monitor enabled");
     bool identified=false;
+    ULONGLONG statusDeadline=0;
     while (!events->ended) {
         hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? 5 : 100);
-        if (FAILED(hr) || events->ended) break;
+        if (FAILED(hr)) { logResult("DispatchCallbacks failed",hr); break; }
+        if (events->ended) break;
         const auto elapsed=GetTickCount64()-start;
         if (startup && (events->state.finished() || elapsed>=exdi::ProxyStartup::timeoutMs)) {
             if (events->early) awaitingRun=true;
@@ -345,10 +347,18 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             startup=false;
         }
         ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
-        if (control->GetExecutionStatus(&status)!=S_OK) {
-            if ((connected && !startup && !awaitingRun) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
+        hr=control->GetExecutionStatus(&status);
+        if (hr!=S_OK) {
+            if (connected && !startup && !awaitingRun) {
+                if (!statusDeadline) {
+                    logResult("GetExecutionStatus failed, retrying",hr);
+                    statusDeadline=elapsed+2000;
+                }
+                if (elapsed>=statusDeadline) break;
+            } else if (elapsed>=exdi::ProxyStartup::timeoutMs) break;
             continue;
         }
+        statusDeadline=0;
         if (status==DEBUG_STATUS_NO_DEBUGGEE) {
             if ((connected && !startup && !awaitingRun) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
             continue;
@@ -439,6 +449,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         events->state.cancel();
         startup=false;
     }
+    if (output.active()) logResult("Kernel output monitor stopped",hr);
     const HRESULT removed=client->SetEventCallbacks(nullptr);
     events->Release();
     if (removed!=S_OK) {

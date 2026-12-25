@@ -177,9 +177,12 @@ class GdbBackend {
         auto nextCheck=std::chrono::steady_clock::now();
         auto nextRetry=nextCheck;
         auto nextDescriptor=nextCheck;
+        auto checkDelivery=nextCheck;
+        bool waiting=false,quiet=false;
+        bool sampled=false,published=false,overwritten=false,retrying=false;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
-              && stream.idle(prints.ready()?(std::min)(poller.delay,50u):20u)) {
+              && stream.idle(prints.pollDelay(poller.delay))) {
             try {
                 const auto now=std::chrono::steady_clock::now();
                 // Only the run worker owns RSP receives. Retry the standard
@@ -227,7 +230,14 @@ class GdbBackend {
                     nextRetry=now+std::chrono::milliseconds(retries.done?150:50);
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
-                if(!prints.ready())continue;
+                if(!prints.ready()) {
+                    if(waiting && now>=checkDelivery) {
+                        trace(L"KdPrint batch still awaiting proxy acknowledgement after 2 seconds");
+                        waiting=false;
+                    }
+                    continue;
+                }
+                waiting=false;
                 auto cursor=prints.previous();
                 std::string data;
                 bool lost=false;
@@ -238,8 +248,34 @@ class GdbBackend {
                 if(missing!=poller.kernelMissing)
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
                                                L"KdPrint guest kernel rediscovered");
+                if(result==exdi::PrintPoller::Result::Retry) {
+                    if(!retrying)trace(L"KdPrint sample unavailable, retrying");
+                    retrying=true;
+                    continue;
+                }
+                if(!sampled || retrying) {
+                    traceAscii("KdPrint sample base=0x"+rsp::hex(cursor.base)+
+                               " size="+std::to_string(cursor.size)+" write=0x"+rsp::hex(cursor.write)+
+                               " wraps="+std::to_string(cursor.wraps)+" bytes="+std::to_string(data.size()));
+                    checkDelivery=now+std::chrono::seconds(10);
+                    quiet=false;
+                    sampled=true;
+                    retrying=false;
+                }
+                if(!published && !quiet && sampled && now>=checkDelivery && data.empty()) {
+                    trace(L"KdPrint polling active, no new bytes observed");
+                    quiet=true;
+                }
                 if(result==exdi::PrintPoller::Result::Publish) {
                     prints.send(cursor,data,lost);
+                    waiting=true;
+                    checkDelivery=now+std::chrono::seconds(2);
+                    if(!published && !data.empty()) {
+                        traceAscii("KdPrint published bytes="+std::to_string(data.size()));
+                        published=true;
+                    }
+                    if(lost && !overwritten)trace(L"KdPrint earlier bytes lost or buffer reset");
+                    overwritten=lost;
                     if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
@@ -459,7 +495,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.43: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.44: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
