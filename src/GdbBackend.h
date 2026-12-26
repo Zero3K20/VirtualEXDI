@@ -219,7 +219,7 @@ class GdbBackend {
         auto nextDescriptor=nextCheck;
         auto checkDelivery=nextCheck;
         bool waiting=false,quiet=false;
-        bool sampled=false,published=false,overwritten=false,retrying=false;
+        bool sampled=false,published=false,retrying=false;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
               && stream.idle(prints.pollDelay(poller.delay))) {
@@ -293,7 +293,6 @@ class GdbBackend {
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
                                                L"KdPrint guest kernel rediscovered");
                 if(result==exdi::PrintPoller::Result::Retry) {
-                    if(!retrying)trace(L"KdPrint sample unavailable, retrying");
                     retrying=true;
                     continue;
                 }
@@ -318,8 +317,6 @@ class GdbBackend {
                         traceAscii("KdPrint published bytes="+std::to_string(data.size()));
                         published=true;
                     }
-                    if(lost && !overwritten)trace(L"KdPrint earlier bytes lost or buffer reset");
-                    overwritten=lost;
                     if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
