@@ -4,7 +4,6 @@
 #include <string>
 #include <vector>
 #include <map>
-#include <deque>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -395,6 +394,11 @@ inline bool parseTargetXml(const std::string& xml, std::vector<RegisterInfo>& re
     }
     return !regs.empty();
 }
+// EFLAGS bit 1 is fixed, bits 22..31 are reserved. A delayed
+// memory reply must never be published as stopped x86 flags.
+inline bool validX86Flags(uint64_t flags) {
+    return (flags&2u)!=0 && flags<0x400000u;
+}
 inline bool decodeRegisterPacket(const std::string& packet, const std::vector<RegisterInfo>& description, Registers& out) {
     out.clear();
     size_t offset = 0;
@@ -451,7 +455,6 @@ class Client {
     size_t packetSize = 1024;
     std::string error;
     std::string stopNotification;
-    std::deque<std::string> earlyReplies;
     bool tracing = false;
     bool captureConsole = false;
     std::string consoleOutput;
@@ -541,13 +544,16 @@ class Client {
             if (negotiating) awaitingGreeting=false;
             if (ack == '+') { record("RX ACK +"); nak = false; return true; }
             if (ack == '-') { record("RX NAK -"); nak = true; return true; }
-            if (ack == '$') {
+            if (ack == '$' || ack == '%') {
                 // Some VirtualBox GDB stubs send the initial Txx stop reply before
                 // acknowledging qSupported. Consume and ACK it, then keep waiting.
                 std::string unsolicited;
                 if (!packet(ack, unsolicited)) return false;
                 if (stopReply(unsolicited)) stopNotification = unsolicited;
-                else earlyReplies.push_back(unsolicited);
+                // This client always uses ACK mode with one outstanding
+                // command. A pre-ACK packet can be console output or a late
+                // reply to a live read. It cannot satisfy the new request.
+                else record("Ignored pre-ACK packet: " + printable(unsolicited));
                 continue;
             }
             // Ignore line noise/control bytes while waiting for the ACK.
@@ -590,45 +596,39 @@ public:
             response.swap(stopNotification);
             return true;
         }
-        if (!earlyReplies.empty()) {
-            response = earlyReplies.front();
-            earlyReplies.pop_front();
-        } else {
-            char first = ack;
-            // VirtualBox may split a single printf into many small O packets.
-            const unsigned packetLimit=captureConsole ? 4096u : 64u;
-            for (unsigned i = 0; i < packetLimit; ++i) {
-                if (!packet(first, response)) return false;
-                // A stop notification may race with an ordinary command reply.
-                // Both '?' and 's' expect the stop itself as their reply.
-                if (stopReply(response) && cmd != "?" && cmd != "s") {
-                    stopNotification = response;
-                    record("Deferred asynchronous stop notification: " + printable(response));
-                    if (!stream.receive(first)) return fail("No response after stop notification");
+        char first = ack;
+        // VirtualBox may split a single printf into many small O packets.
+        const unsigned packetLimit=captureConsole ? 4096u : 64u;
+        for (unsigned i = 0; i < packetLimit; ++i) {
+            if (!packet(first, response)) return false;
+            // A stop notification may race with an ordinary command reply.
+            // Both '?' and 's' expect the stop itself as their reply.
+            if (stopReply(response) && cmd != "?" && cmd != "s") {
+                stopNotification = response;
+                record("Deferred asynchronous stop notification: " + printable(response));
+                if (!stream.receive(first)) return fail("No response after stop notification");
+                continue;
+            }
+            if (response.size() > 1 && response[0] == 'O' && response != "OK") {
+                std::vector<uint8_t> console;
+                if (decodeHex(response.substr(1), console)) {
+                    if (captureConsole) {
+                        if (consoleOutput.size() <= 1024 * 1024 - console.size())
+                            consoleOutput.append(console.begin(), console.end());
+                        else
+                            return fail("Monitor command output exceeded the limit");
+                        record("Monitor console output: " +
+                               printable(std::string(console.begin(), console.end())));
+                    } else {
+                        record("Deferred console output packet");
+                    }
+                    if (!stream.receive(first)) return fail("No response after console output");
                     continue;
                 }
-                if (response.size() > 1 && response[0] == 'O' && response != "OK") {
-                    std::vector<uint8_t> console;
-                    if (decodeHex(response.substr(1), console)) {
-                        if (captureConsole) {
-                            if (consoleOutput.size() <= 1024 * 1024 - console.size())
-                                consoleOutput.append(console.begin(), console.end());
-                            else
-                                return fail("Monitor command output exceeded the limit");
-                            record("Monitor console output: " +
-                                   printable(std::string(console.begin(), console.end())));
-                        } else {
-                            record("Deferred console output packet");
-                        }
-                        if (!stream.receive(first)) return fail("No response after console output");
-                        continue;
-                    }
-                }
-                return true;
             }
-            return fail("Too many asynchronous RSP packets");
+            return true;
         }
-        return true;
+        return fail("Too many asynchronous RSP packets");
     }
 
     enum class StepResult { Stopped, Rejected, Failed };
@@ -750,7 +750,6 @@ public:
             if ((!invalidMode && !(automatic && awaitingGreeting)) || !stopNotification.empty() ||
                 attempt>=100 || !reopen(attempt)) return false;
             healthy=true;
-            earlyReplies.clear();
             stopNotification.clear();
             features.clear();
             stop.clear();
@@ -803,7 +802,9 @@ public:
             Registers decoded;
             const bool valid=layout.empty()?coreRegisters(packet,wire64,guest64,decoded)
                                            :decodeRegisterPacket(packet,layout,decoded);
-            if(valid && decoded.count(ip)){
+            const bool flagsOk=guest64 || !decoded.count("eflags") ||
+                               validX86Flags(decoded.at("eflags"));
+            if(valid && flagsOk && decoded.count(ip)){
                 if(decoded.count("eflags"))decoded["rflags"]=decoded.at("eflags");
                 fresh.swap(decoded);
                 return attempt?StopRead::Retried:StopRead::Bulk;

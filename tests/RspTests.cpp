@@ -1186,6 +1186,40 @@ int main() {
         CHECK(runClient.request("g", decoded) && decoded == makeRegs(false));
         CHECK(running.output.find(rsp::frame("c")) != std::string::npos);
 
+        // VBox Win7 watch stop. The last live ring reply precedes the
+        // ACK of g. Keep the stop and consume only the post-ACK g packet.
+        {
+            const std::string bulk="08000000F9E350834CA7588365000000B0E4400565000000"
+                                   "244C7C9B244C7C9B33E45083020201000800000010000000";
+            const std::string ring="E5907C830000000000907C8300100000";
+            std::vector<rsp::RegisterInfo> layout;
+            unsigned index=0;
+            for(auto name:{"eax","ebx","ecx","edx","esi","edi","ebp","esp","eip","eflags","cs","ss"})
+                layout.push_back({name,32,index++});
+            Fake wire;
+            wire.input=rsp::frame("O5F")+rsp::frame("O4E4F54")+rsp::frame("T05thread:01;")+
+                "+"+rsp::frame(ring)+rsp::frame(ring)+"+"+rsp::frame(bulk)+
+                rsp::frame("33E45083")+"+"+rsp::frame("00305A84")+
+                rsp::frame("00305A84")+"+"+rsp::frame("244C7C9B");
+            rsp::Client session(wire);
+            std::string data,halt;
+            CHECK(session.request("m837ca000,10",data) && data==ring);
+            CHECK(session.waitStop(halt) && halt=="T05thread:01;");
+            rsp::Registers state;
+            CHECK(session.stoppedRegisters(layout,false,false,state)==rsp::Client::StopRead::Bulk);
+            CHECK(state.at("eip")==0x8350e433 && state.at("ebp")==0x9b7c4c24 &&
+                  state.at("esp")==0x9b7c4c24 && state.at("eflags")==0x10202);
+            CHECK(session.request("m845a301c,4",data) && data=="00305A84");
+            uint64_t stack=0;
+            CHECK(session.readRegister(7,32,stack) && stack==0x9b7c4c24);
+            CHECK(wire.offset==wire.input.size());
+            auto shifted=bulk;
+            shifted.replace(9*8,8,"00305A84");
+            wire.input+="+"+rsp::frame(shifted)+"+"+rsp::frame(bulk);
+            CHECK(session.stoppedRegisters(layout,false,false,state)==rsp::Client::StopRead::Retried);
+            CHECK(state.at("eflags")==0x10202 && !rsp::validX86Flags(0x845a3000));
+        }
+
         // A very fast target can stop before the continue packet ACK arrives.
         Fake fastStop;
         fastStop.input = rsp::frame("T05thread:01;") + "+" +

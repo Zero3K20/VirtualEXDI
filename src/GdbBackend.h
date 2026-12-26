@@ -624,7 +624,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.53: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.54: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -677,6 +677,14 @@ public:
             },fetched);
         traceRspLog();
         if(!available)return E_NOTIMPL;
+        for(size_t i=0;i<count;i++){
+            if(!x64 && std::strcmp(keys[i],"eflags")==0 && !rsp::validX86Flags(fetched[i])){
+                regs.erase("eflags");
+                regs.erase("rflags");
+                trace(L"Rejected invalid stopped x86 EFLAGS",E_FAIL);
+                return E_FAIL;
+            }
+        }
         for(size_t i=0;i<count;i++)values[i]=fetched[i];
         return S_OK;
     }
