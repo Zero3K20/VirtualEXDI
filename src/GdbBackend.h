@@ -624,7 +624,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.52: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.54: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -677,6 +677,14 @@ public:
             },fetched);
         traceRspLog();
         if(!available)return E_NOTIMPL;
+        for(size_t i=0;i<count;i++){
+            if(!x64 && std::strcmp(keys[i],"eflags")==0 && !rsp::validX86Flags(fetched[i])){
+                regs.erase("eflags");
+                regs.erase("rflags");
+                trace(L"Rejected invalid stopped x86 EFLAGS",E_FAIL);
+                return E_FAIL;
+            }
+        }
         for(size_t i=0;i<count;i++)values[i]=fetched[i];
         return S_OK;
     }
@@ -899,6 +907,35 @@ public:
         traceAscii("Step stop="+stop+" PC=0x"+rsp::hex(pc));
         return S_OK;
     }
+    bool pendingRegisters=false;
+    HRESULT refreshStoppedRegisters(rsp::Registers& fresh){
+        using R=rsp::Client::StopRead;
+        const auto status=client.stoppedRegisters(targetRegisters,wire64,x64,fresh);
+        if(status==R::Disconnected)return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+        if(status==R::Retried)trace(L"Recovered stopped registers on second g read");
+        if(status==R::Individual)trace(L"Recovered stopped PC through individual register read");
+        if(status!=R::Invalid)return S_OK;
+        if(!x64){
+            rsp::MonitorRegisters snapshot;
+            const auto hr=withVmDebugger([&](IDispatch* debugger){
+                return readX86Snapshot(debugger,snapshot);
+            },true);
+            uint32_t pc=0;
+            if(SUCCEEDED(hr) && (rsp::parseMonitorDword(snapshot,"eip",pc) ||
+                                rsp::parseMonitorDword(snapshot,"rip",pc))){
+                fresh["eip"]=pc;
+                for(auto key:{"eax","ebx","ecx","edx","esi","edi","esp","ebp","eflags","cs","ss","ds","es","fs","gs"}){
+                    uint32_t value=0;
+                    if(rsp::parseMonitorDword(snapshot,key,value))fresh[key]=value;
+                }
+                if(fresh.count("eflags"))fresh["rflags"]=fresh.at("eflags");
+                trace(L"Recovered stopped x86 PC through VirtualBox COM");
+                return S_OK;
+            }
+        }
+        trace(L"Stopped register snapshot unavailable, Halt can retry");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
     HRESULT run(){
         {
             std::lock_guard<std::mutex> stateLock(stateMutex);
@@ -925,6 +962,7 @@ public:
             }
         }
         watchStop=false;
+        pendingRegisters=false;
         prints.signalWatch(false);
         interruptPending=false;
         if(prints.attachStop()==exdi::AttachStop::Initial && !x64 && prints.debuggerPid()){
@@ -969,27 +1007,12 @@ public:
                 exdi::BugCheckRecord record;
                 HRESULT result=S_OK;
                 rsp::Registers freshRegisters;
+                // Start a separate trace before g. Running memory polls can
+                // fill the 512-event trace long before the watchpoint hits.
+                const auto liveEvents=client.takeTraceLog();
                 if(stopped){
-                    std::string packet;
-                    if(!client.request("g",packet)){
-                        stopped=false;
-                        result=HRESULT_FROM_WIN32(ERROR_READ_FAULT);
-                    }else{
-                        client.clearStopNotification();
-                        bool decoded=!targetRegisters.empty()
-                            ?rsp::decodeRegisterPacket(packet,targetRegisters,freshRegisters)
-                            :rsp::coreRegisters(packet,wire64,x64,freshRegisters);
-                        if(!decoded){
-                            stopped=false;
-                            result=HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-                        }else if(freshRegisters.find("eflags")!=freshRegisters.end()){
-                            freshRegisters["rflags"]=freshRegisters["eflags"];
-                        }
-                        if(stopped&&freshRegisters.find(x64?"rip":"eip")==freshRegisters.end()){
-                            stopped=false;
-                            result=HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-                        }
-                    }
+                    result=refreshStoppedRegisters(freshRegisters);
+                    stopped=SUCCEEDED(result);
                 }else{
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
@@ -1010,7 +1033,8 @@ public:
                 {
                     std::lock_guard<std::mutex> stateLock(stateMutex);
                     crashStop=record;
-                    watchStop=stopped && !record.valid() && watches.hit(stop,userStopRequested);
+                    pendingRegisters=result==HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                    watchStop=(stopped || pendingRegisters) && !record.valid() && watches.hit(stop,userStopRequested);
                     if(watchStop){
                         userStopRequested=false;
                         const bool inferred=stop.find("watch:")==std::string::npos;
@@ -1043,7 +1067,8 @@ public:
                     }
                 }
                 stateChanged.notify_all();
-                if(!stopped)trace(L"GDB run-control connection failed",result);
+                if(!stopped)trace(L"GDB run-control stop processing failed",result);
+                for(const auto& event:liveEvents)traceAscii("RSP: "+event);
                 for(const auto& event:events)traceAscii("RSP: "+event);
             });
         }catch(...){
@@ -1059,6 +1084,19 @@ public:
     }
     HRESULT halt(){
         std::unique_lock<std::mutex> lock(stateMutex);
+        if(!running && pendingRegisters){
+            // The stub already reported a stop. A manual break must not
+            // re-send Ctrl+C or permanently return the first decode error.
+            rsp::Registers fresh;
+            runResult=refreshStoppedRegisters(fresh);
+            traceRspLog();
+            pendingRegisters=runResult==HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            if(FAILED(runResult))return runResult;
+            regs.swap(fresh);
+            lastPc=regs.at(x64?"rip":"eip");
+            cache.clear();
+            runError=false;
+        }
         if(!running)return runError?runResult:S_OK;
         userStopRequested=true;
         interruptPending=true;
