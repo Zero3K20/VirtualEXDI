@@ -783,11 +783,43 @@ public:
     bool readRegister(unsigned regnum, size_t bitsize, uint64_t& value) {
         if (!bitsize || bitsize > 64 || bitsize % 8) return false;
         std::string reply;
-        if (!request("p" + hex(regnum), reply) || reply.empty() || reply[0] == 'E') return false;
+        if (!request("p" + hex(regnum), reply) || reply.size()!=bitsize/4) return false;
         uint64_t decoded = 0;
-        if (!little(reply, 0, bitsize / 8, decoded) || reply.size() != bitsize / 4) return false;
+        if (!little(reply, 0, bitsize / 8, decoded)) return false;
         value = decoded;
         return true;
+    }
+    // A T/S stop is independent of the following register reply. Retry only
+    // reads on a synchronized connection. Never replay the continue.
+    enum class StopRead { Bulk, Retried, Individual, Invalid, Disconnected };
+    StopRead stoppedRegisters(const std::vector<RegisterInfo>& layout,bool wire64,
+                              bool guest64,Registers& fresh) {
+        fresh.clear();
+        const std::string ip=guest64?"rip":"eip";
+        for(unsigned attempt=0;attempt<2;++attempt){
+            std::string packet;
+            if(!request("g",packet))return StopRead::Disconnected;
+            clearStopNotification();
+            Registers decoded;
+            const bool valid=layout.empty()?coreRegisters(packet,wire64,guest64,decoded)
+                                           :decodeRegisterPacket(packet,layout,decoded);
+            if(valid && decoded.count(ip)){
+                if(decoded.count("eflags"))decoded["rflags"]=decoded.at("eflags");
+                fresh.swap(decoded);
+                return attempt?StopRead::Retried:StopRead::Bulk;
+            }
+            record("Invalid stopped g reply, length="+std::to_string(packet.size()));
+        }
+        // regGroup fetches remaining registers on demand using target.xml.
+        for(const auto& reg:layout)if(reg.name==ip){
+            uint64_t value=0;
+            if(!readRegister(reg.regnum,reg.bitsize,value))
+                return healthy?StopRead::Invalid:StopRead::Disconnected;
+            clearStopNotification();
+            fresh[ip]=value;
+            return StopRead::Individual;
+        }
+        return StopRead::Invalid;
     }
     bool writeRegister(unsigned regnum, size_t bitsize, uint64_t value) {
         if (!healthy) {

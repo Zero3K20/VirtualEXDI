@@ -48,6 +48,46 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 int main() {
     try {
         {
+            // Replay the Z4/T05 sequence with different failures after the
+            // stop. The original trace filled before the g response.
+            using R=rsp::Client::StopRead;
+            const std::vector<rsp::RegisterInfo> layout={{"eax",32,0},{"eip",32,8}};
+            auto reply=[](const std::string& s){return "+"+rsp::frame(s);};
+            const auto good=reply("01000000E4F45083");
+            for(unsigned scenario=0;scenario<5;++scenario){
+                Fake wire;
+                wire.input=reply("OK")+"+"+rsp::frame("T05thread:01;");
+                if(scenario==0)wire.input+=good;
+                if(scenario==1)wire.input+=reply("E1F")+good;
+                if(scenario==2)wire.input+=reply("FFFFFFFF")+reply("")+reply("E4F45083");
+                if(scenario==3)wire.input+=reply("xxxxxxxx")+reply("OK")+reply("E01")+good;
+                rsp::Client client(wire);
+                exdi::DebugWatches watches;
+                exdi::DebugContext dr;
+                dr.address[0]=0x8355374c;dr.dr7=0xf0401;
+                CHECK(watches.set(client,dr)==exdi::Watchpoints::Result::Ok);
+                CHECK(client.resume("c"));
+                std::string stop;
+                CHECK(client.waitStop(stop) && watches.hit(stop,false));
+                rsp::Registers fresh={{"eip",0x914cc5d6}};
+                auto result=client.stoppedRegisters(layout,false,false,fresh);
+                if(scenario==4){
+                    CHECK(result==R::Disconnected && fresh.empty() && !client.ok());
+                    continue;
+                }
+                if(scenario==3){
+                    CHECK(result==R::Invalid && fresh.empty() && client.ok());
+                    result=client.stoppedRegisters(layout,false,false,fresh);
+                }
+                CHECK(result==(scenario==2?R::Individual:scenario==1?R::Retried:R::Bulk));
+                CHECK(fresh.at("eip")==0x8350f4e4 && (watches.get().dr6&1));
+                CHECK((fresh.count("eax")!=0)==(scenario!=2));
+                CHECK(wire.output.find(rsp::frame("Z4,8355374c,4"))==0);
+                CHECK(wire.output.find(rsp::frame("c"))==wire.output.rfind(rsp::frame("c")));
+                CHECK(wire.output.find(char(3))==std::string::npos);
+            }
+        }
+        {
             using W=exdi::Watchpoints;
             using R=W::Result;
             Fake wire;
