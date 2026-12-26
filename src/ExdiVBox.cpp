@@ -1,4 +1,4 @@
-// ExdiVBox 0.3.49: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.50: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "SurrogateWatch.h"
 #include "ExdiLegacyAbi.h"
@@ -121,7 +121,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.49 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.50 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -164,10 +164,10 @@ public:
         if(!p)return E_POINTER;
         ZeroMemory(p,sizeof(*p));
         uint64_t ip=0;
-        if(!vbox.lastCrash(ip))return EXDI_E_NOLASTEXCEPTION;
-        p->dwCode=EXCEPTION_BREAKPOINT;
+        p->dwCode=vbox.lastException(ip);
+        if(!p->dwCode)return EXDI_E_NOLASTEXCEPTION;
         p->Address=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
-        trace(L"GetLastException returned bug-check breakpoint");
+        trace(p->dwCode==EXCEPTION_SINGLE_STEP?L"GetLastException returned data breakpoint":L"GetLastException returned bug-check breakpoint");
         return S_OK;
     )}
     API Run() override {GUARDED(
@@ -184,7 +184,7 @@ public:
         hr=vbox.runStatus(running,failed,userStop,ip,exception);if(FAILED(hr))return hr;
         if(running||failed)return E_FAIL;
         haltNotificationPending=false;
-        if(exception)trace(L"Reporting bug check as EXDI breakpoint exception");
+        if(exception==EXCEPTION_BREAKPOINT)trace(L"Reporting bug check as EXDI breakpoint exception");
         IeXdiClientNotifyRunChg* listener=runListener.get();
         if(listener){
             listener->AddRef();
@@ -213,8 +213,9 @@ public:
         ComRef<IeXdiClientNotifyRunChg> listener;
         listener=runListener.get();
         if(listener){
-            HRESULT notified=listener->NotifyRunStateChange(rsHalted,vbox.lastWatchStop()?hrBp:(trap?hrStep:hrException),
-                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(pc)),0);
+            const bool watch=vbox.lastWatchStop();
+            HRESULT notified=listener->NotifyRunStateChange(rsHalted,watch?hrBp:(trap?hrStep:hrException),
+                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(pc)),watch?EXCEPTION_SINGLE_STEP:0);
             trace(L"Step state notification",notified);
         }
         trace(L"IeXdiServer::DoSingleStep completed");
@@ -804,7 +805,7 @@ static HRESULT registerClass(const std::wstring& id){
     const auto appPath=L"Software\\Classes\\AppID\\"+id;
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,keyPath.c_str(),0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.49 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.50 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.

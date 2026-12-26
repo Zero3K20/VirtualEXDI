@@ -223,6 +223,8 @@ class GdbBackend {
         auto nextCheck=std::chrono::steady_clock::now();
         auto nextRetry=nextCheck;
         auto nextPresence=nextCheck;
+        auto nextProbe=nextCheck;
+        bool probeFlag=false;
         bool probePresencePcr=false;
         auto nextDescriptor=nextCheck;
         auto checkDelivery=nextCheck;
@@ -278,11 +280,16 @@ class GdbBackend {
                     }
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
-                if(emulatePresence && !watches.armed() && prints.kernelBase() && !crash.latched && now>=nextPresence){
-                    const auto result=updatePresence(false);
-                    probePresencePcr=result==PresenceResult::Pending;
-                    const bool ready=result==PresenceResult::Present || result==PresenceResult::Cleared;
-                    nextPresence=now+std::chrono::milliseconds(ready?250:1000);
+                if(emulatePresence && !watches.armed() && prints.kernelBase() && !crash.latched &&
+                   (now>=nextPresence || (probeFlag && now>=nextProbe))){
+                    nextProbe=now+std::chrono::milliseconds(10);
+                    if(now>=nextPresence || presence.needsValidation(read)){
+                        if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                        const auto result=updatePresence(false);
+                        probePresencePcr=result==PresenceResult::Pending;
+                        probeFlag=result==PresenceResult::Present || result==PresenceResult::Cleared;
+                        nextPresence=now+std::chrono::milliseconds(probeFlag?250:1000);
+                    }
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
                 if(retryEnabled && prints.kernelBase() && now>=nextRetry && !crash.latched){
@@ -617,7 +624,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.49: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.50: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -886,7 +893,7 @@ public:
         lastPc=regs.at(x64?"rip":"eip");
         pc=lastPc;
         userStopRequested=false;
-        watchStop=stop.find("watch:")!=std::string::npos && watches.hit(stop,false);
+        watchStop=watches.hit(stop,true); // require an explicit watch address on step
         prints.signalWatch(false);
         trap=stop.compare(1,2,"05")==0;
         traceAscii("Step stop="+stop+" PC=0x"+rsp::hex(pc));
@@ -998,8 +1005,18 @@ public:
                     watchStop=stopped && !record.valid() && watches.hit(stop,userStopRequested);
                     if(watchStop){
                         userStopRequested=false;
-                        trace(L"Data breakpoint trap received");
-                        prints.signalWatch(true);
+                        const bool inferred=stop.find("watch:")==std::string::npos;
+                        const auto& dr=watches.get();
+                        std::string details=inferred?"Possible data breakpoint (generic trap)":"Data breakpoint";
+                        for(auto key:{"eip","eax"}){
+                            const auto it=freshRegisters.find(key);
+                            if(it!=freshRegisters.end())details+=" "+std::string(key)+"=0x"+rsp::hex(it->second);
+                        }
+                        details+=" DR6=0x"+rsp::hex(dr.dr6);
+                        for(unsigned i=0;i<4;++i)if(dr.dr6&(1u<<i))
+                            details+=" DR"+std::to_string(i)+"=0x"+rsp::hex(dr.address[i]);
+                        traceAscii(details);
+                        prints.signalWatch(true,inferred);
                     }
                     if(stopped){
                         regs.swap(freshRegisters);
@@ -1059,11 +1076,15 @@ public:
         }
         return runError?runResult:S_OK;
     }
-    bool lastCrash(uint64_t& pc) {
+    DWORD exceptionLocked() const {
+        if(running || runError)return 0;
+        if(crashStop.valid())return EXCEPTION_BREAKPOINT;
+        return watchStop?EXCEPTION_SINGLE_STEP:0;
+    }
+    DWORD lastException(uint64_t& pc) {
         std::lock_guard<std::mutex> lock(stateMutex);
-        if(running || runError || !crashStop.valid())return false;
-        pc=crashStop.eventPc(lastPc);
-        return true;
+        pc=crashStop.valid()?crashStop.eventPc(lastPc):lastPc;
+        return exceptionLocked();
     }
     HRESULT runStatus(bool& isRunning,bool& failed,bool& userStop,uint64_t& pc,DWORD& exception){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -1072,9 +1093,9 @@ public:
         failed=runError;
         // EXDI carries a breakpoint exception, not the STOP number.
         // DbgEng reads the actual five bug-check words from guest memory.
-        exception=(!running && !runError && crashStop.valid())?EXCEPTION_BREAKPOINT:0;
+        exception=exceptionLocked();
         userStop=userStopRequested && !exception;
-        pc=exception?crashStop.eventPc(lastPc):lastPc;
+        pc=exception==EXCEPTION_BREAKPOINT?crashStop.eventPc(lastPc):lastPc;
         return S_OK;
     }
 };

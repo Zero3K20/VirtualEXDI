@@ -91,6 +91,9 @@ int main() {
             CHECK(watches.set(client,dr)==R::Ok);
             CHECK(wire.output==rsp::frame("Z2,835c5b0d,1")+"+");
             CHECK(watches.hit("T05thread:01;",false) && (watches.get().dr6&15)==1);
+            CHECK(!watches.hit("T05thread:01;",true) && !(watches.get().dr6&15));
+            CHECK(watches.hit("T05watch:835c5b0d;",true) && (watches.get().dr6&15)==1);
+            CHECK(!watches.hit("T05swbreak:;",false) && !(watches.get().dr6&15));
             CHECK(watches.set(client,dr)==R::Ok && !(watches.get().dr6&15));
             const exdi::WatchSpec same{dr.address[0],1,false};
             CHECK(watches.change(client,same,true)==R::Ok && watches.available()==3);
@@ -281,7 +284,9 @@ int main() {
             server.requestSymbols(true);
             CHECK(proxy.takeSymbols());
             server.signalWatch(true);
-            CHECK(proxy.pendingWatch() && !proxy.pendingBugCheck());
+            CHECK(proxy.pendingWatch()==1 && !proxy.pendingBugCheck());
+            server.signalWatch(true,true);
+            CHECK(proxy.pendingWatch()==2 && proxy.pendingWatch()==2);
             proxy.signalWatch(false);
             CHECK(!server.pendingWatch());
             server.signalBugCheck(0xdeadbeef);
@@ -768,7 +773,13 @@ int main() {
                 watch={};writes=0;memory[flag]=1;
                 CHECK(poll()==Result::Cleared && memory[flag]==0 && writes==1);
                 CHECK(poll()==Result::Present && writes==1);
+                CHECK(!watch.needsValidation(load));
+                CHECK(watch.needsValidation([](uint32_t,void*,uint32_t){return false;}));
                 memory[flag]=1;
+                CHECK(watch.needsValidation(load) && writes==1);
+                memory[enabled]=0;
+                CHECK(poll()==Result::Disabled && writes==1);
+                memory[enabled]=1;
                 CHECK(poll()==Result::Cleared && writes==2);
                 CHECK(poll(true)==Result::Restored && memory[flag]==1 && writes==3);
                 CHECK(poll(true)==Result::Restored && writes==3);

@@ -335,7 +335,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     if (startup) logResult("Waiting for EXDI kernel image event");
     if (output.active()) logResult("Kernel output monitor enabled");
     bool identified=false;
-    ULONGLONG statusDeadline=0;
+    ULONGLONG statusDeadline=0,watchRetry=0;
     while (!events->ended) {
         hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? 5 : 100);
         if (FAILED(hr)) { logResult("DispatchCallbacks failed",hr); break; }
@@ -377,16 +377,22 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             if (!identified && elapsed>=exdi::ProxyStartup::timeoutMs) identified=true;
         }
         if(identified && (status==DEBUG_STATUS_BREAK || !wasStopped))output.offerSymbols(client);
-        const bool watchHit=output.pendingWatch();
-        if (watchHit && status==DEBUG_STATUS_BREAK)output.acknowledgeWatch();
-        if ((watchHit || output.pendingBugCheck()) && (status==DEBUG_STATUS_GO ||
+        const auto watchHit=output.pendingWatch();
+        if (!watchHit)watchRetry=0;
+        if (watchHit && status==DEBUG_STATUS_BREAK) {
+            const char* message=watchHit==2?
+                "[ExdiVBox] Possible data breakpoint (generic VirtualBox trap). Check DR6 and ub @eip.\n":
+                "[ExdiVBox] Data breakpoint hit. Check DR6 and ub @eip.\n";
+            if(control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"%s",message)==S_OK)
+                output.acknowledgeWatch();
+        }
+        if (((watchHit && elapsed>=watchRetry) || output.pendingBugCheck()) && (status==DEBUG_STATUS_GO ||
             status==DEBUG_STATUS_GO_HANDLED || status==DEBUG_STATUS_GO_NOT_HANDLED)) {
             const HRESULT interrupt=control->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
             logResult(watchHit?"Data breakpoint requested WinDbg break":"KiBugCheckData requested WinDbg break",interrupt);
-            if (interrupt==S_OK) {
-                if(watchHit)output.acknowledgeWatch();
-                else output.acknowledgeBugCheck();
-            }
+            // SetInterrupt accepts a request. Wait for an actual break before acknowledgement.
+            if(watchHit)watchRetry=elapsed+1000;
+            else if(interrupt==S_OK)output.acknowledgeBugCheck();
         }
         output.pump(control,client);
         const bool stopped=status==DEBUG_STATUS_BREAK;

@@ -69,6 +69,13 @@ struct PresenceWatch {
     uint64_t uptime=0;
     bool owned=false;
     uint8_t original=2; // unknown until both KD flags are valid
+    // Between full identity checks, sample only the last validated byte.
+    // A changed or unreadable value always goes through update before writing.
+    template<class Read>
+    bool needsValidation(Read read) const {
+        uint8_t value=0;
+        return !image.flag || !read(image.flag,&value,1) || value!=0;
+    }
     template<class Read,class Write>
     Result update(uint32_t pcr,bool restore,Read read,Write write) {
         if(restore && !owned)return Result::Restored;

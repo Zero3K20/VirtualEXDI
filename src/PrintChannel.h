@@ -156,11 +156,11 @@ public:
         return box && address && static_cast<uint32_t>(InterlockedCompareExchange(
             &box->savedContext,0,static_cast<LONG>(address)))==address;
     }
-    void signalWatch(bool hit) {
-        if(box)InterlockedExchange(&box->watchStop,hit?1:0);
+    void signalWatch(bool hit,bool inferred=false) {
+        if(box)InterlockedExchange(&box->watchStop,hit?(inferred?2:1):0);
     }
-    bool pendingWatch() const {
-        return box && InterlockedCompareExchange(&box->watchStop,0,0)!=0;
+    LONG pendingWatch() const {
+        return box?InterlockedCompareExchange(&box->watchStop,0,0):0;
     }
     void signalBugCheck(uint32_t code) {
         if(box)InterlockedExchange(&box->bugCheck,static_cast<LONG>(code));
