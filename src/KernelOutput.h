@@ -42,6 +42,7 @@ class KernelOutput {
         try {
             // Finish the local batch before acknowledging another mailbox.
             if (!deliver(ctl,client)) return false;
+            if (channel.receiveUser(pending) && !deliver(ctl,client)) return false;
             if (!streaming) return true;
             bool lost=false;
             if (!channel.receive(cursor,pending,lost)) {

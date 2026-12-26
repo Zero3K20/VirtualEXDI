@@ -16,6 +16,8 @@
 #include "KdRetrySymbols.h"
 #include "KdPresence.h"
 #include "Watchpoints.h"
+#include "UserPrint.h"
+#include "UserPrintDiscovery.h"
 
 inline std::wstring env(const wchar_t* key){
     DWORD n=GetEnvironmentVariableW(key,nullptr,0);
@@ -112,6 +114,73 @@ class GdbBackend {
     std::mutex liveRead;
     std::atomic<bool> interruptPending{false}, awaitingStop{false};
     exdi::DebugWatches watches;
+    exdi::UserPrint userPrint;
+    exdi::UserPrintDiscovery discovery;
+    std::atomic<bool> userCapture{false};
+    uint32_t blockedSite=0;
+    bool lostUser=false,liveRejected=false,refreshPrintPcr=false;
+    bool closingPrint=false; // protected by liveRead
+    std::chrono::steady_clock::time_point nextDiscovery{};
+    template<class Read>
+    void armUserPrint(Read read,bool live){
+        if(x64 || watches.armed() || !prints.debuggerPid() || !prints.kernelBase() ||
+           crashStop.valid() || crash.latched || !prints.ready())return;
+        kd::VersionBlock block;
+        std::vector<uint8_t> bytes;
+        auto probe=[&](uint64_t a,size_t n,std::vector<uint8_t>& out){
+            out.resize(n);
+            return read(static_cast<uint32_t>(a),out.data(),static_cast<uint32_t>(n));
+        };
+        if(!kd::discoverX86VersionBlock(probe,block,bytes,guestPcr) ||
+           block.kernelBase!=prints.kernelBase()){
+            // A reboot can move both the kernel and the boot processor PCR.
+            if(discovery.kernel && !interruptPending && client.lastStopNotification().empty()){
+                refreshPrintPcr=true;
+                std::lock_guard<std::mutex> guard(liveRead);
+                if(!interruptPending && userPrint.site)disarmUserPrint();
+            }
+            return;
+        }
+        refreshPrintPcr=false;
+        uint32_t tick[3]{},entry=0;
+        if(block.minorVersion!=7601){
+            if(!userPrint.site)return;
+        }else if(!read(0xffdf0008u,tick,12) || tick[1]!=tick[2] ||
+                 !read(0xffdf0300u,&entry,4))return;
+        if(discovery.identify(block.kernelBase,entry,(uint64_t(tick[1])<<32)|tick[0])){
+            blockedSite=0;
+            liveRejected=false;
+        }
+        if(userPrint.site && userPrint.site!=discovery.site){
+            std::lock_guard<std::mutex> guard(liveRead);
+            if(interruptPending || !client.lastStopNotification().empty() || !disarmUserPrint())return;
+        }
+        if(!entry || userPrint.site || discovery.unsupported || (live && liveRejected))return;
+        auto address=discovery.resolve(read);
+        if(discovery.unsupported)trace(L"User DbgPrint: unsupported ntdll layout, leaving capture inactive");
+        if(!address || address==blockedSite)return;
+        uint32_t verify=0;
+        if(!read(0xffdf0300u,&verify,4) || entry!=verify)return;
+        std::lock_guard<std::mutex> guard(liveRead);
+        if(closingPrint || interruptPending || !client.lastStopNotification().empty())return;
+        if(!userPrint.set(client,address)){
+            if(live)liveRejected=true;
+            else blockedSite=address;
+            trace(live?L"User DbgPrint: live Z1 rejected, retrying at next Run":
+                       L"User DbgPrint: Z1 unavailable, capture disabled");
+            return;
+        }
+        userCapture=true;
+        traceAscii("User DbgPrint armed at 0x"+rsp::hex(address));
+    }
+    bool disarmUserPrint(){
+        if(!userPrint.set(client,0)){
+            trace(L"User DbgPrint: could not remove Z1, refusing to resume");
+            return false;
+        }
+        userCapture=false;
+        return true;
+    }
     bool watchStop=false;
     exdi::PresenceWatch presence;
     using PresenceResult=exdi::PresenceWatch::Result;
@@ -238,8 +307,8 @@ class GdbBackend {
                 // Only the run worker owns RSP receives. Retry the standard
                 // boot PCR without interrupting the VM or relying on KdPrint.
                 const bool early=prints.discoveryDeferred();
-                if((early && now>=nextCheck) || (probePresencePcr && now>=nextDescriptor)){
-                    probePresencePcr=false;
+                if((early && now>=nextCheck) || ((probePresencePcr || refreshPrintPcr) && now>=nextDescriptor)){
+                    probePresencePcr=refreshPrintPcr=false;
                     if(early)nextCheck=now+std::chrono::milliseconds(100);
                     const auto oldPcr=guestPcr;
                     kd::VersionBlock version;
@@ -266,7 +335,7 @@ class GdbBackend {
                         crash.address=0;
                         // Arm the refresh only after checking the stopped mapping.
                         prints.publishKernel(version.kernelBase,guestPcr);
-                        trace(early?L"Early attach: guest KdVersionBlock ready":L"KD presence: guest kernel relocated");
+                        trace(early?L"Early attach: guest KdVersionBlock ready":L"Guest kernel relocated");
                         nextCheck=now;
                     }
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
@@ -278,6 +347,11 @@ class GdbBackend {
                         traceAscii("KiBugCheckData detected code=0x"+rsp::hex(code));
                         prints.signalBugCheck(code);
                     }
+                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                }
+                if(!x64 && now>=nextDiscovery){
+                    nextDiscovery=now+std::chrono::seconds(1);
+                    armUserPrint(read,true);
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
                 if(emulatePresence && !watches.armed() && prints.kernelBase() && !crash.latched &&
@@ -485,11 +559,17 @@ public:
         try {
             std::lock_guard<std::mutex> cleanup(presenceCleanup);
             const bool restore=emulatePresence.exchange(false);
-            if(!restore && freeWatchpoints()==4)return;
+            {
+                // Serialize teardown with the last live discovery transaction.
+                std::lock_guard<std::mutex> guard(liveRead);
+                closingPrint=true;
+            }
+            if(!restore && freeWatchpoints()==4 && !userCapture)return;
             // Drain the run worker before issuing any teardown RSP requests.
             if(FAILED(halt())){trace(L"EXDI disconnected before watchpoint and presence cleanup");return;}
             std::lock_guard<std::mutex> lock(stateMutex);
             if(running)return;
+            disarmUserPrint();
             watches.clear(client);
             if(watches.armed())trace(L"Some data breakpoints could not be removed on disconnect");
             if(!restore || !presence.owned)return;
@@ -624,7 +704,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.54: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.57: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -936,6 +1016,64 @@ public:
         trace(L"Stopped register snapshot unavailable, Halt can retry");
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
+    // Only the run worker handles internal stops. Drop the execute breakpoint
+    // before exposing any stop to WinDbg, including Ctrl+Break and failed steps.
+    bool waitForDebuggerStop(std::string& stop){
+        for(;;){
+            const bool received=waitWithOutput(stop);
+            awaitingStop=false;
+            if(!received || !userPrint.site)return received;
+            const auto address=userPrint.site;
+            // Keep cleanup active through the temporary disarm/step window.
+            if(!userPrint.set(client,0)){
+                trace(L"User DbgPrint: Z1 removal failed, returning control to WinDbg");
+                return true;
+            }
+            if(!client.lastStopNotification().empty())return true;
+            if(interruptPending || crash.latched || prints.pendingBugCheck() ||
+               !exdi::UserPrint::trap(stop))return true;
+            rsp::Registers snapshot;
+            if(FAILED(refreshStoppedRegisters(snapshot)) || !snapshot.count("eip") ||
+               snapshot.at("eip")!=address)return true;
+            blockedSite=address;
+            std::string line;
+            auto read=[this](uint32_t a,uint32_t n,std::vector<uint8_t>& bytes){
+                return !interruptPending && client.read(a,n,bytes);
+            };
+            if(!exdi::UserPrint{address}.decode(snapshot,read,line) ||
+               !client.lastStopNotification().empty()){
+                trace(L"User DbgPrint: unverified stop, leaving target stopped");
+                return true;
+            }
+            if(!prints.sendUser(line)){
+                if(!lostUser)trace(L"User DbgPrint: proxy busy, dropped message");
+                lostUser=true;
+            }else lostUser=false;
+            if(interruptPending)return true;
+            // Execute just the verified push eax. Never retry a missing stop.
+            if(!client.request("s",stop))return false;
+            rsp::Registers after;
+            if(!exdi::UserPrint::trap(stop) || FAILED(refreshStoppedRegisters(after)) ||
+               !exdi::UserPrint::stepped(address,snapshot.at("esp"),stop,after) ||
+               !client.lastStopNotification().empty()){
+                trace(L"User DbgPrint: unexpected step, returning control to WinDbg");
+                return true;
+            }
+            blockedSite=0;
+            std::lock_guard<std::mutex> guard(liveRead);
+            if(interruptPending)return true;
+            if(!userPrint.set(client,address)){
+                trace(L"User DbgPrint: rearm failed, leaving target stopped");
+                return true;
+            }
+            if(interruptPending || !client.lastStopNotification().empty()){
+                disarmUserPrint();
+                return true;
+            }
+            if(!client.resume("c"))return false;
+            awaitingStop=true;
+        }
+    }
     HRESULT run(){
         {
             std::lock_guard<std::mutex> stateLock(stateMutex);
@@ -979,6 +1117,16 @@ public:
         }
         if(emulatePresence && !watches.armed() && prints.kernelBase() && !crashStop.valid())
             updatePresence(false);
+        if(!disarmUserPrint())return E_FAIL;
+        try {
+            armUserPrint([this](uint32_t a,void* dest,uint32_t n){
+                std::vector<uint8_t> bytes;
+                if(!client.read(a,n,bytes) || bytes.size()!=n)return false;
+                std::memcpy(dest,bytes.data(),n);
+                return true;
+            },false);
+        }
+        catch(...) { return E_FAIL; }
         prints.retireAttach();
         crashStop={};
         prints.requestSymbols(false);
@@ -999,8 +1147,11 @@ public:
         try {
             runThread=std::thread([this]{
                 std::string stop;
-                bool stopped=waitWithOutput(stop);
+                bool stopped=false;
+                try { stopped=waitForDebuggerStop(stop); }
+                catch(...) { trace(L"Run worker failed during stop processing"); }
                 awaitingStop=false;
+                if(!userPrint.site)userCapture=false;
                 prints.signalBugCheck(0);
                 if(stopped)traceAscii("Run worker received stop: "+stop);
                 else traceAscii("Run worker failed: "+client.lastError());
