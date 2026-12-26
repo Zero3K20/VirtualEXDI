@@ -138,7 +138,11 @@ class GdbBackend {
                 size_t completed=0;
                 return allowed() && client.writeWithByteFallback(address,&value,1,completed,true) && completed==1;
             };
+            const bool sharedWasOwned=presence.sharedOwned;
             auto result=presence.update(guestPcr,restore,read,write);
+            if(!restore && presence.sharedOwned && (!sharedWasOwned || lastPresence==PresenceResult::Failed) &&
+               (result==PresenceResult::Cleared || result==PresenceResult::Present))
+                trace(L"KD presence: Windows 7 shared debugger bits verified in both mappings");
             if(restore || lastPresence!=result){
                 switch(result){
                 case PresenceResult::Cleared: trace(L"KD presence: KdDebuggerNotPresent cleared and verified");break;
@@ -492,7 +496,7 @@ public:
             if(running)return;
             watches.clear(client);
             if(watches.armed())trace(L"Some data breakpoints could not be removed on disconnect");
-            if(!restore || !presence.owned)return;
+            if(!restore || !presence.ownsChanges())return;
             cache.clear();
             if(updatePresence(true)!=PresenceResult::Restored)
                 trace(L"KD presence: restoration could not be verified");
@@ -624,7 +628,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.54: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.55: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

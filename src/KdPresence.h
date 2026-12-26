@@ -68,17 +68,44 @@ struct PresenceWatch {
     PresenceExports image{};
     uint64_t uptime=0;
     bool owned=false;
+    // Windows 7 SP1 x86 ntdll tests (SharedUserData[0x2d4] & 3) == 3.
+    // Only modify the presence bit via the kernel mapping, never bit 0.
+    static constexpr uint32_t sharedFlag=0xffdf02d4u;
+    static constexpr uint32_t userFlag=0x7ffe02d4u;
+    uint16_t build=0;
+    bool sharedOwned=false;
+    uint8_t originalSharedBit=0xff;
+    bool ownsChanges() const {return owned || sharedOwned;}
+    template<class Read,class Write>
+    Result updateShared(bool restore,Read read,Write write){
+        if(build!=7601 || (restore && !sharedOwned))return Result::Present;
+        uint8_t value=0,alias=0;
+        if(!read(sharedFlag,&value,1) || !read(userFlag,&alias,1) || alias!=value)
+            return Result::Pending;
+        if(!restore && !(value&1u))return Result::Disabled;
+        if(originalSharedBit==0xff)originalSharedBit=value&2u;
+        const auto desired=static_cast<uint8_t>((value&~2u)|(restore?originalSharedBit:2u));
+        if(desired!=value){
+            if(!write(sharedFlag,desired))return Result::Failed;
+            sharedOwned=true;
+            if(!read(sharedFlag,&value,1) || value!=desired ||
+               !read(userFlag,&alias,1) || alias!=desired)return Result::Failed;
+        }
+        if(restore)sharedOwned=false;
+        return Result::Present;
+    }
     uint8_t original=2; // unknown until both KD flags are valid
     // Between full identity checks, sample only the last validated byte.
     // A changed or unreadable value always goes through update before writing.
     template<class Read>
     bool needsValidation(Read read) const {
         uint8_t value=0;
-        return !image.flag || !read(image.flag,&value,1) || value!=0;
+        return !image.flag || !read(image.flag,&value,1) || value!=0 ||
+               (build==7601 && (!read(sharedFlag,&value,1) || (value&3u)!=3u));
     }
     template<class Read,class Write>
     Result update(uint32_t pcr,bool restore,Read read,Write write) {
-        if(restore && !owned)return Result::Restored;
+        if(restore && !ownsChanges())return Result::Restored;
         auto copy=[&](uint64_t addr,size_t n,std::vector<uint8_t>& bytes){
             bytes.resize(n);
             return read(static_cast<uint32_t>(addr),bytes.data(),static_cast<uint32_t>(n));
@@ -90,11 +117,10 @@ struct PresenceWatch {
         if(!kd::discoverX86VersionBlock(copy,block,data,pcr) ||
            !read(0xffdf0008u,tick,12) || tick[1]!=tick[2])return Result::Pending;
         const uint64_t now=(uint64_t(tick[1])<<32)|tick[0];
-        if(image.base!=block.kernelBase || image.version!=block.address || now<uptime){
+        if(image.base!=block.kernelBase || image.version!=block.address || build!=block.minorVersion || now<uptime){
             if(restore)return Result::Changed;
-            image={};
-            owned=false;
-            original=2;
+            *this={};
+            build=block.minorVersion;
         }
         uptime=now;
         if(!image.flag || restore){
@@ -107,21 +133,26 @@ struct PresenceWatch {
         uint8_t enabled=0,value=0;
         if(!read(image.slot,&rva,4))return Result::Pending;
         if(rva!=image.flag-image.base){
-            if(!restore){image={};owned=false;original=2;}
+            if(!restore)*this={};
             return Result::Changed;
         }
         if(!read(image.enabled,&enabled,1) || !read(image.flag,&value,1))return Result::Pending;
         if(enabled!=1 || value>1)return Result::Disabled;
         if(original==2)original=value;
-        if(restore && value==original){owned=false;return Result::Restored;}
-        if(!restore && !value)return Result::Present;
-        // Preserve the first valid value even after repeated guest resets.
-        const uint8_t desired=restore?original:0;
-        if(!write(image.flag,desired))return Result::Failed;
-        owned=true;
-        if(!read(image.flag,&value,1) || value!=desired)return Result::Failed;
-        owned=!restore;
-        return restore?Result::Restored:Result::Cleared;
+        bool cleared=false;
+        if((restore && owned) || (!restore && value)){
+            const uint8_t desired=restore?original:0;
+            if(value!=desired){
+                if(!write(image.flag,desired))return Result::Failed;
+                owned=true;
+                if(!read(image.flag,&value,1) || value!=desired)return Result::Failed;
+                cleared=true;
+            }
+            owned=!restore;
+        }
+        const auto shared=updateShared(restore,read,write);
+        if(shared!=Result::Present)return shared;
+        return restore?Result::Restored:(cleared?Result::Cleared:Result::Present);
     }
 };
 }

@@ -868,6 +868,53 @@ int main() {
                 store32(nt+248+36,0xc0000040);
                 memory[flag]=2;
                 CHECK(poll()==Result::Disabled && writes==5);
+                // Same low-bit check as the Windows 7 SP1 x86 ntdll trace.
+                const auto shared=Watch::sharedFlag,user=Watch::userFlag;
+                memory[flag]=0;
+                memory[shared]=memory[user]=1;
+                unsigned edits=0;
+                auto win=[&](bool restore=false){
+                    return watch.update(0xffdff000,restore,load,[&](uint32_t a,uint8_t v){
+                        if(a==flag)return send(a,v);
+                        CHECK(a==shared);
+                        ++edits;
+                        memory[shared]=memory[user]=v;
+                        return true;
+                    });
+                };
+                CHECK(win()==Result::Present && !edits); // 3790
+                store32(0x806014a0,0x1db1000f);
+                CHECK(win()==Result::Present && memory[user]==3 && edits==1);
+                CHECK(watch.sharedOwned && !watch.owned && watch.ownsChanges());
+                CHECK(!watch.needsValidation(load) && win()==Result::Present && edits==1);
+                memory[shared]=memory[user]=0x81;
+                CHECK(watch.needsValidation(load));
+                CHECK(win()==Result::Present && memory[user]==0x83 && edits==2);
+                CHECK(win(true)==Result::Restored && memory[user]==0x81 && edits==3);
+                watch={};
+                memory[shared]=memory[user]=3;
+                CHECK(win()==Result::Present && !watch.ownsChanges() && edits==3);
+                memory[shared]=memory[user]=1;
+                CHECK(win()==Result::Present && memory[user]==3);
+                CHECK(win(true)==Result::Restored && memory[user]==3);
+                watch={};
+                memory[shared]=memory[user]=0;
+                CHECK(win()==Result::Disabled && !watch.ownsChanges());
+                memory[shared]=1;
+                CHECK(win()==Result::Pending && !watch.ownsChanges());
+                memory[user]=1;
+                watch={}; // Fresh session with both flags initially absent.
+                memory[flag]=1;
+                CHECK(win()==Result::Cleared && memory[user]==3 && !memory[flag]);
+                store32(0x806014a0,0x0ece000c);
+                CHECK(win(true)==Result::Changed && memory[user]==3 && !memory[flag]);
+                store32(0x806014a0,0x1db1000f);
+                CHECK(win(true)==Result::Restored && memory[user]==1 && memory[flag]==1);
+                CHECK(!watch.ownsChanges());
+                watch={};memory[flag]=0;
+                CHECK(watch.update(0xffdff000,false,load,[](uint32_t,uint8_t){return true;})==Result::Failed);
+                CHECK(win(true)==Result::Restored && !watch.ownsChanges());
+                store32(0x806014a0,0x0ece000c);
             }
             store32(0x8061c8b0,block);
             for(unsigned i=0;i<0x318;i++)memory[block+i]=0;
