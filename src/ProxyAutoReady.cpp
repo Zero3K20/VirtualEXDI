@@ -377,11 +377,16 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             if (!identified && elapsed>=exdi::ProxyStartup::timeoutMs) identified=true;
         }
         if(identified && (status==DEBUG_STATUS_BREAK || !wasStopped))output.offerSymbols(client);
-        if (output.pendingBugCheck() && (status==DEBUG_STATUS_GO ||
+        const bool watchHit=output.pendingWatch();
+        if (watchHit && status==DEBUG_STATUS_BREAK)output.acknowledgeWatch();
+        if ((watchHit || output.pendingBugCheck()) && (status==DEBUG_STATUS_GO ||
             status==DEBUG_STATUS_GO_HANDLED || status==DEBUG_STATUS_GO_NOT_HANDLED)) {
             const HRESULT interrupt=control->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
-            logResult("KiBugCheckData requested WinDbg break",interrupt);
-            if (interrupt==S_OK) output.acknowledgeBugCheck();
+            logResult(watchHit?"Data breakpoint requested WinDbg break":"KiBugCheckData requested WinDbg break",interrupt);
+            if (interrupt==S_OK) {
+                if(watchHit)output.acknowledgeWatch();
+                else output.acknowledgeBugCheck();
+            }
         }
         output.pump(control,client);
         const bool stopped=status==DEBUG_STATUS_BREAK;

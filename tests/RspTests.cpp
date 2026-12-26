@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/Watchpoints.h"
 #include "../src/AutoLaunch.h"
 #include "../src/KdRetry.h"
 #include "../src/KdPresence.h"
@@ -46,6 +47,37 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            using W=exdi::Watchpoints;
+            using R=W::Result;
+            Fake wire;
+            rsp::Client client(wire);
+            W active;
+            const exdi::WatchSpec one{0x835c5b0d,1,false};
+            const exdi::WatchSpec pair{0x835c5b0c,2,true};
+            CHECK(active.available()==4 && !active.hit("T05thread:01;",false));
+            CHECK(active.change(client,{1,2,false},true)==R::Invalid && wire.output.empty());
+            wire.input="+"+rsp::frame("E22")+"+"+rsp::frame("OK");
+            CHECK(active.change(client,one,true)==R::Rejected && !active.armed());
+            CHECK(active.change(client,one,true)==R::Ok && active.available()==3);
+            CHECK(active.change(client,one,true)==R::Duplicate);
+            CHECK(wire.output==rsp::frame("Z2,835c5b0d,1")+"+"+rsp::frame("Z2,835c5b0d,1")+"+");
+            CHECK(active.hit("T05thread:01;",false) && !active.hit("T05thread:01;",true));
+            CHECK(active.hit("T05watch:835c5b0d;thread:01;",false));
+            CHECK(!active.hit("T05watch:835c5b0c;",false));
+            CHECK(!active.hit("T05swbreak:;",false) && !active.hit("S02",false));
+            wire.input+="+"+rsp::frame("")+"+"+rsp::frame("OK");
+            CHECK(active.change(client,one,false)==R::Rejected && active.armed());
+            CHECK(active.change(client,one,false)==R::Ok && !active.armed());
+            CHECK(wire.output.find(rsp::frame("z2,835c5b0d,1"))!=std::string::npos);
+            for(unsigned i=0;i<8;++i)wire.input+="+"+rsp::frame("OK");
+            CHECK(active.change(client,pair,true)==R::Ok);
+            CHECK(active.hit("T05awatch:835c5b0d;",false));
+            for(unsigned i=0;i<3;++i)CHECK(active.change(client,{0x1000+4*i,4,false},true)==R::Ok);
+            CHECK(active.change(client,one,true)==R::Full && !active.available());
+            active.clear(client);
+            CHECK(!active.armed() && wire.output.find(rsp::frame("z4,835c5b0c,2"))!=std::string::npos);
+        }
         {
             using namespace autolaunch;
             CHECK(matches(L"TCP",L"Gdb",L"1234",1234));
@@ -205,6 +237,10 @@ int main() {
             CHECK(!proxy.takeSymbols());
             server.requestSymbols(true);
             CHECK(proxy.takeSymbols());
+            server.signalWatch(true);
+            CHECK(proxy.pendingWatch() && !proxy.pendingBugCheck());
+            proxy.signalWatch(false);
+            CHECK(!server.pendingWatch());
             server.signalBugCheck(0xdeadbeef);
             CHECK(proxy.pendingBugCheck()==0xdeadbeef);
             proxy.signalBugCheck(0);
@@ -1574,7 +1610,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

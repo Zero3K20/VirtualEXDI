@@ -15,6 +15,7 @@
 #include "AutoLog.h"
 #include "KdRetrySymbols.h"
 #include "KdPresence.h"
+#include "Watchpoints.h"
 
 inline std::wstring env(const wchar_t* key){
     DWORD n=GetEnvironmentVariableW(key,nullptr,0);
@@ -110,6 +111,8 @@ class GdbBackend {
     }
     std::mutex liveRead;
     std::atomic<bool> interruptPending{false}, awaitingStop{false};
+    exdi::Watchpoints watches;
+    bool watchStop=false;
     exdi::PresenceWatch presence;
     using PresenceResult=exdi::PresenceWatch::Result;
     PresenceResult lastPresence=PresenceResult::Changed;
@@ -275,7 +278,7 @@ class GdbBackend {
                     }
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
-                if(emulatePresence && prints.kernelBase() && !crash.latched && now>=nextPresence){
+                if(emulatePresence && !watches.armed() && prints.kernelBase() && !crash.latched && now>=nextPresence){
                     const auto result=updatePresence(false);
                     probePresencePcr=result==PresenceResult::Pending;
                     const bool ready=result==PresenceResult::Present || result==PresenceResult::Cleared;
@@ -429,18 +432,44 @@ public:
         return kd::discoverRelocatedX86(read,version,bytes,pcr,fs,gdt,limit);
     }
     explicit GdbBackend(unsigned id=0):slot(id){}
+    unsigned freeWatchpoints(){
+        std::lock_guard<std::mutex> lock(stateMutex);
+        return watches.available();
+    }
+    HRESULT changeWatch(exdi::WatchSpec spec,bool enable){
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if(x64 || !attached || !client.ok())return E_UNEXPECTED;
+        using R=exdi::Watchpoints::Result;
+        const auto result=watches.change(client,spec,enable);
+        traceRspLog();
+        if(result==R::Ok){trace(enable?L"Data breakpoint armed":L"Data breakpoint removed");return S_OK;}
+        trace(L"VirtualBox data breakpoint request failed",E_FAIL);
+        if(result==R::Full)return HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES);
+        if(result==R::Duplicate)return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        if(result==R::Rejected)return E_NOTIMPL;
+        return result==R::Invalid?E_INVALIDARG:E_FAIL;
+    }
+    bool lastWatchStop(){
+        std::lock_guard<std::mutex> lock(stateMutex);
+        return !running && !runError && watchStop;
+    }
     void disconnectPresence() noexcept {
         try {
             std::lock_guard<std::mutex> cleanup(presenceCleanup);
-            if(!emulatePresence.exchange(false))return;
+            const bool restore=emulatePresence.exchange(false);
+            if(!restore && freeWatchpoints()==4)return;
             // Drain the run worker before issuing any teardown RSP requests.
-            if(FAILED(halt())){trace(L"KD presence: disconnected before cleanup");return;}
+            if(FAILED(halt())){trace(L"EXDI disconnected before watchpoint and presence cleanup");return;}
             std::lock_guard<std::mutex> lock(stateMutex);
-            if(!presence.owned)return;
+            if(running)return;
+            watches.clear(client);
+            if(watches.armed())trace(L"Some data breakpoints could not be removed on disconnect");
+            if(!restore || !presence.owned)return;
             cache.clear();
-            if(running || updatePresence(true)!=PresenceResult::Restored)
+            if(updatePresence(true)!=PresenceResult::Restored)
                 trace(L"KD presence: restoration could not be verified");
-        } catch(...) {trace(L"KD presence: cleanup failed");}
+        } catch(...) {trace(L"EXDI watchpoint or presence cleanup failed");}
     }
     ~GdbBackend(){
         disconnectPresence();
@@ -568,7 +597,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.47: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.48: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -837,6 +866,8 @@ public:
         lastPc=regs.at(x64?"rip":"eip");
         pc=lastPc;
         userStopRequested=false;
+        watchStop=stop.find("watch:")!=std::string::npos && watches.hit(stop,false);
+        prints.signalWatch(false);
         trap=stop.compare(1,2,"05")==0;
         traceAscii("Step stop="+stop+" PC=0x"+rsp::hex(pc));
         return S_OK;
@@ -866,6 +897,8 @@ public:
             default: trace(L"Attach Run without a recorded proxy request"); break;
             }
         }
+        watchStop=false;
+        prints.signalWatch(false);
         interruptPending=false;
         if(prints.attachStop()==exdi::AttachStop::Initial && !x64 && prints.debuggerPid()){
             retryEnabled=env(L"EXDIVBOX_KD_RETRIES")!=L"0";
@@ -879,7 +912,7 @@ public:
                 });
             }
         }
-        if(emulatePresence && prints.kernelBase() && !crashStop.valid())
+        if(emulatePresence && !watches.armed() && prints.kernelBase() && !crashStop.valid())
             updatePresence(false);
         prints.retireAttach();
         crashStop={};
@@ -942,6 +975,12 @@ public:
                 {
                     std::lock_guard<std::mutex> stateLock(stateMutex);
                     crashStop=record;
+                    watchStop=stopped && !record.valid() && watches.hit(stop,userStopRequested);
+                    if(watchStop){
+                        userStopRequested=false;
+                        trace(L"Data breakpoint trap received");
+                        prints.signalWatch(true);
+                    }
                     if(stopped){
                         regs.swap(freshRegisters);
                         auto ip=regs.find(x64?"rip":"eip");

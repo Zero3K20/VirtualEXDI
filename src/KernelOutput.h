@@ -262,6 +262,8 @@ public:
     uint32_t pendingContext() const { return channel.pendingContext(); }
     uint32_t contextIp() const { return channel.contextIp(); }
     bool claimContext(uint32_t address) { return channel.claimContext(address); }
+    bool pendingWatch() const { return channel.pendingWatch(); }
+    void acknowledgeWatch() { channel.signalWatch(false); }
     uint32_t pendingBugCheck() const { return channel.pendingBugCheck(); }
     void acknowledgeBugCheck() { channel.signalBugCheck(0); }
     bool polling() const { return streaming; }
