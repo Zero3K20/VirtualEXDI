@@ -140,6 +140,23 @@ bool discoverX86VersionBlock(Reader read, VersionBlock& result,
     return parseVersionBlock(versionBytes, address, result);
 }
 
+// A stop can expose user pages while the previous kernel mapping is
+// inaccessible. Never discard DbgEng's module list on the strength of a
+// previously published kernel base alone. Use fresh, uncached reads.
+template<class Reader>
+bool canReloadX86(Reader read,uint32_t pcr,uint32_t expectedBase){
+    VersionBlock version;
+    std::vector<uint8_t> bytes;
+    if(!expectedBase || !discoverX86VersionBlock(read,version,bytes,pcr) ||
+       version.kernelBase!=expectedBase)return false;
+    auto linked=[&](uint32_t head){
+        if(head>0xfffffffcu || !read(head,4,bytes) || bytes.size()!=4)return false;
+        const auto first=read32(bytes,0);
+        return first>=0x80000000u && !(first&3u) && first!=head;
+    };
+    return linked(version.debuggerDataList) && linked(version.loadedModuleList);
+}
+
 // Try the current kernel FS and the ring-zero PCR selector. A user FS
 // identifies the TEB, so GDT discovery must also work from user mode.
 template<class Reader>

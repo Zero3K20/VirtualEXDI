@@ -649,6 +649,36 @@ int main() {
             CHECK(writes==2);
         }
 
+        // Windows 7 x86 trace: early empty list, E1F reading SelfPcr at
+        // one user stop, then readable kernel memory at the next user stop.
+        {
+            constexpr uint32_t pcr=0x80b97000,base=0x8344e000;
+            uint64_t unavailable=0;
+            bool initialized=false;
+            auto read=[&](uint64_t address,size_t count,std::vector<uint8_t>& out){
+                if(address==unavailable)return false;
+                const char* hex=nullptr;
+                switch(address){
+                    case 0x80b9701c: hex="0070B980";break;
+                    case 0x80b97034: hex="C07D5883";break;
+                    case 0x83587dc0: hex="0F00B11D060003004C010C032F00000000E04483FFFFFFFF30475A83FFFFFFFFEC4F7D83FFFFFFFF";break;
+                    case 0x837d4fec: hex="E87D5883";break;
+                    case 0x835a4730: hex=initialized?"98AC4385":"00000000";break;
+                    default:return false;
+                }
+                return rsp::decodeHex(hex,out) && out.size()==count;
+            };
+            CHECK(!kd::canReloadX86(read,pcr,base));
+            initialized=true;
+            for(auto address:{0x80b9701cu,0x80b97034u,0x83587dc0u,0x837d4fecu,0x835a4730u}){
+                unavailable=address;
+                CHECK(!kd::canReloadX86(read,pcr,base));
+            }
+            unavailable=0;
+            CHECK(!kd::canReloadX86(read,pcr,base+4096));
+            CHECK(kd::canReloadX86(read,pcr,base));
+        }
+
         // Reproduce a failed mffdff034,4 with a relocated x86 PCR. The
         // alternate addresses are synthetic, not inferred from a failed read.
         {

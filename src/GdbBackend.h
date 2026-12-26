@@ -264,7 +264,7 @@ class GdbBackend {
                         poller={};
                         poller.pcr=guestPcr;
                         crash.address=0;
-                        prints.requestSymbols(true);
+                        // Arm the refresh only after checking the stopped mapping.
                         prints.publishKernel(version.kernelBase,guestPcr);
                         trace(early?L"Early attach: guest KdVersionBlock ready":L"KD presence: guest kernel relocated");
                         nextCheck=now;
@@ -624,7 +624,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.50: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.52: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -993,9 +993,17 @@ public:
                 }else{
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
+                bool reloadReady=false;
                 if(stopped && prints.kernelBase()){
                     try { record=captureCrash(freshRegisters); }
                     catch(...) { trace(L"Could not sample halted KiBugCheckData"); }
+                    try {
+                        reloadReady=kd::canReloadX86([this](uint64_t addr,size_t n,std::vector<uint8_t>& out){
+                            return client.read(addr,n,out);
+                        },guestPcr,prints.kernelBase());
+                    } catch(...) { reloadReady=false; }
+                    if(!reloadReady)
+                        trace(L"Automatic .reload deferred: kernel or list heads unavailable at this stop");
                 }
                 // Do not hold up Halt while flushing hundreds of live-read log entries.
                 const auto events=client.takeTraceLog();
@@ -1031,7 +1039,7 @@ public:
                     running=false;
                     if(stopped){
                         prints.publishContext(record.context,record.contextIp);
-                        prints.requestSymbols(true);
+                        prints.requestSymbols(reloadReady);
                     }
                 }
                 stateChanged.notify_all();
