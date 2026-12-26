@@ -111,7 +111,7 @@ class GdbBackend {
     }
     std::mutex liveRead;
     std::atomic<bool> interruptPending{false}, awaitingStop{false};
-    exdi::Watchpoints watches;
+    exdi::DebugWatches watches;
     bool watchStop=false;
     exdi::PresenceWatch presence;
     using PresenceResult=exdi::PresenceWatch::Result;
@@ -432,6 +432,26 @@ public:
         return kd::discoverRelocatedX86(read,version,bytes,pcr,fs,gdt,limit);
     }
     explicit GdbBackend(unsigned id=0):slot(id){}
+    HRESULT debugContext(exdi::DebugContext& context,bool write){
+        HRESULT hr=ensure();
+        if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if(runError)return runResult;
+        if(!write){context=watches.get();return S_OK;}
+        traceAscii("SetContext x86 DR7=0x"+rsp::hex(context.dr7)+" DR0=0x"+rsp::hex(context.address[0]));
+        const auto result=watches.set(client,context);
+        traceRspLog();
+        using R=exdi::Watchpoints::Result;
+        if(result==R::Ok){
+            traceAscii("SetContext watchpoints armed="+std::to_string(4-watches.available()));
+            return S_OK;
+        }
+        traceAscii("SetContext watchpoint update failed, result="+std::to_string(static_cast<int>(result)),E_FAIL);
+        if(result==R::Invalid || result==R::Rejected)return E_NOTIMPL;
+        if(result==R::Full)return HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES);
+        return E_FAIL;
+    }
     unsigned freeWatchpoints(){
         std::lock_guard<std::mutex> lock(stateMutex);
         return watches.available();
@@ -597,7 +617,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.48: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.49: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
