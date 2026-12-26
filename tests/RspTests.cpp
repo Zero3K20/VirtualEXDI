@@ -4,8 +4,6 @@
 #include <cstring>
 #include "../src/Watchpoints.h"
 #include "../src/AutoLaunch.h"
-#include "../src/KdRetry.h"
-#include "../src/KdPresence.h"
 #include "../src/SurrogateLifetime.h"
 #include "../src/ProxyStartup.h"
 #include "../src/KernelPrint.h"
@@ -390,13 +388,9 @@ int main() {
             CHECK(!server.sendUser(std::string(545,'x')));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
-            CHECK(!proxy.publishPaths("too early"));
             server.beginDiscovery();
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.kernelBase());
-            CHECK(!server.hasPaths() && !proxy.publishPaths(""));
-            CHECK(proxy.publishPaths("D:/reactos/pdb") && server.hasPaths());
-            CHECK(proxy.publishPaths("later") && server.symbolPaths()=="D:/reactos/pdb");
             CHECK(!proxy.discoveryDeferred());
             server.deferDiscovery();
             CHECK(proxy.discoveryDeferred());
@@ -705,95 +699,6 @@ int main() {
             }, version, discoveredBytes));
         CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
 
-        {
-            using R=exdi::RetryResult;
-            constexpr uint32_t base=0x80800000, pcr=kd::X86_PCR_ADDRESS;
-            constexpr uint32_t address=base+0x3000;
-            std::vector<uint8_t> image(0x4000);
-            auto set=[&](size_t offset,uint32_t v){std::memcpy(image.data()+offset,&v,4);};
-            set(0,0x5a4d); set(60,0x80); set(0x80,0x4550); set(0x84,0x14c);
-            set(0x80+20,224); set(0x80+24,0x10b); set(0x80+80,0x26d000);
-            set(0x80+116,16); set(0x80+168,0x400); set(0x80+172,28);
-            set(0x40c,2); set(0x410,36); set(0x414,0x600);
-            set(0x600,0x53445352); set(0x604,42); set(0x614,1);
-            set(0x3000,20); image[0x3004]=1;
-            bool present=true;
-            int writes=0,lookups=0;
-            auto read=[&](uint32_t a,void* dest,uint32_t n){
-                if(!present)return false;
-                if(a==pcr+0x34 && n==4)std::memcpy(dest,pcrPointer.data(),4);
-                else if(a==0x808973b8 && n==versionBlock.size())std::memcpy(dest,versionBlock.data(),n);
-                else if(a>=base && uint64_t(a-base)+n<=image.size())std::memcpy(dest,image.data()+a-base,n);
-                else return false;
-                return true;
-            };
-            auto resolve=[&](const exdi::RetryImage& id,uint32_t v){
-                ++lookups;
-                CHECK(v==0x808973b8 && id.base==base);
-                return (id.id[0]==42 && id.id[16]==1)?address:0u;
-            };
-            auto write=[&](uint32_t a){
-                CHECK(a==address);
-                ++writes; image[0x3000]=1; return true;
-            };
-            exdi::RetryWatch watch;
-            CHECK(watch.check(pcr,read,resolve,write)==R::Applied);
-            CHECK(image[0x3004]==1 && writes==1);
-            CHECK(watch.check(pcr,read,resolve,write)==R::Pending && lookups==1);
-            present=false;
-            CHECK(watch.check(pcr,read,resolve,write)==R::Pending);
-            present=true; set(0x3000,0);
-            CHECK(watch.check(pcr,read,resolve,write)==R::Pending);
-            set(0x3000,20);
-            CHECK(watch.check(pcr,read,resolve,write)==R::Applied && writes==2 && lookups==2);
-            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::Already);
-            set(0x3000,0x114);
-            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::Unexpected);
-            set(0x3000,20); set(0x614,2);
-            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::MissingSymbols);
-            set(0x614,1);
-            CHECK(exdi::RetryWatch{}.check(pcr,read,[&](const auto&,uint32_t){
-                set(0x604,43);return address;
-            },write)==R::Unexpected);
-            set(0x604,42);
-            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,[](uint32_t){return false;})==R::Failed);
-            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,[](uint32_t){return true;})==R::Failed);
-            // Reproduce the VBox M rejection, then simulate guest readback
-            // independently of the console reply (even an error can say OK).
-            for(unsigned scenario=0;scenario<6;++scenario){
-                set(0x3000,20);
-                set(0x604,42);
-                Fake wire;
-                wire.input="+"+rsp::frame(scenario==1?"E14":"E81")+"+"+rsp::frame("OK");
-                rsp::Client client(wire);
-                unsigned calls=0;
-                auto send=[&](uint32_t addr,bool monitor,bool& rejected){
-                    ++calls;
-                    if(!monitor){
-                        const uint8_t one=1;
-                        const bool ok=client.write(addr,&one,1,nullptr,&rejected);
-                        if(scenario==2)set(0x3000,7);
-                        if(scenario==3)set(0x604,77);
-                        if(scenario==5)set(0x3000,1);
-                        return ok;
-                    }
-                    std::string output;
-                    const bool ok=client.monitorRetryByte(addr,output);
-                    if(scenario==0)set(0x3000,1);
-                    return ok;
-                };
-                const auto result=exdi::RetryWatch{}.apply(pcr,read,resolve,send);
-                CHECK((result==R::Applied)==(scenario==0));
-                CHECK((result==R::Already)==(scenario==5));
-                CHECK(calls==((scenario==0 || scenario==4)?2u:1u));
-                CHECK((wire.output.find("qRcmd,")!=std::string::npos)==(calls==2));
-                CHECK(image[0x3004]==1);
-            }
-            set(0x414,0xfffffff0);
-            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::MissingImage);
-            CHECK(writes==2);
-        }
-
         // Windows 7 x86 trace: early empty list, E1F reading SelfPcr at
         // one user stop, then readable kernel memory at the next user stop.
         {
@@ -906,74 +811,6 @@ int main() {
             std::vector<uint8_t> recorded;
             CHECK(rsp::decodeHex("0C00CE0E060002004C010C033100000000004080FFFFFFFF00E56080FFFFFFFFB0C86180FFFFFFFF",recorded));
             for(uint32_t i=0;i<recorded.size();++i)memory[0x806014a0+i]=recorded[i];
-            {
-                // Synthetic PE32 data exports at a relocated, odd flag address.
-                constexpr uint32_t base=0x80400000,dir=base+0x2000,nt=base+128;
-                constexpr uint32_t flag=base+0x3001,enabled=flag-1;
-                for(unsigned i=0;i<512;++i)memory[base+i]=0;
-                for(unsigned i=0;i<256;++i)memory[dir+i]=0;
-                store32(base,0x5a4d);store32(base+60,128);
-                store32(nt,0x4550);store32(nt+4,0x1014c);
-                store32(nt+20,224);store32(nt+24,0x10b);
-                store32(nt+80,0x300000);store32(nt+116,16);
-                store32(nt+120,0x2000);store32(nt+124,256);
-                store32(nt+248+8,4096);store32(nt+248+12,0x3000);
-                store32(nt+248+36,0xc0000040);
-                store32(dir+20,2);store32(dir+24,2);
-                store32(dir+28,0x2040);store32(dir+32,0x2050);store32(dir+36,0x2060);
-                store32(dir+64,enabled-base);store32(dir+68,flag-base);
-                store32(dir+80,0x2070);store32(dir+84,0x2090);store32(dir+96,0x10000);
-                auto name=[&](uint32_t a,const char* text){
-                    while(*text)memory[a++]=static_cast<uint8_t>(*text++);
-                };
-                name(dir+112,"KdDebuggerEnabled");name(dir+144,"KdDebuggerNotPresent");
-                store32(0xffdf0008,100);store32(0xffdf000c,0);store32(0xffdf0010,0);
-                using Watch=exdi::PresenceWatch;
-                using Result=Watch::Result;
-                Watch watch;
-                unsigned writes=0;
-                auto send=[&](uint32_t a,uint8_t value){
-                    CHECK(a==flag);
-                    ++writes;
-                    memory[a]=value;
-                    return true;
-                };
-                auto poll=[&](bool restore=false){return watch.update(0xffdff000,restore,load,send);};
-                memory[enabled]=0;memory[flag]=1;
-                CHECK(poll()==Result::Disabled && !writes);
-                memory[enabled]=1;memory[flag]=0;
-                CHECK(poll()==Result::Present && poll(true)==Result::Restored && !writes);
-                memory[flag]=1;
-                CHECK(poll()==Result::Cleared && poll(true)==Result::Restored && !memory[flag]);
-                watch={};writes=0;memory[flag]=1;
-                CHECK(poll()==Result::Cleared && memory[flag]==0 && writes==1);
-                CHECK(poll()==Result::Present && writes==1);
-                CHECK(!watch.needsValidation(load));
-                CHECK(watch.needsValidation([](uint32_t,void*,uint32_t){return false;}));
-                memory[flag]=1;
-                CHECK(watch.needsValidation(load) && writes==1);
-                memory[enabled]=0;
-                CHECK(poll()==Result::Disabled && writes==1);
-                memory[enabled]=1;
-                CHECK(poll()==Result::Cleared && writes==2);
-                CHECK(poll(true)==Result::Restored && memory[flag]==1 && writes==3);
-                CHECK(poll(true)==Result::Restored && writes==3);
-                CHECK(poll()==Result::Cleared);
-                store32(0xffdf0008,1);
-                CHECK(poll(true)==Result::Changed && !memory[flag]);
-                CHECK(poll()==Result::Present && !watch.owned);
-                memory[flag]=1;
-                CHECK(watch.update(0xffdff000,false,load,[](uint32_t,uint8_t){return true;})==Result::Failed);
-                CHECK(poll()==Result::Cleared);
-                store32(dir+68,0x2010);
-                CHECK(poll()==Result::Changed && poll()==Result::Unavailable);
-                store32(dir+68,flag-base);
-                store32(nt+248+36,0xe0000040);
-                CHECK(poll()==Result::Unavailable);
-                store32(nt+248+36,0xc0000040);
-                memory[flag]=2;
-                CHECK(poll()==Result::Disabled && writes==5);
-            }
             store32(0x8061c8b0,block);
             for(unsigned i=0;i<0x318;i++)memory[block+i]=0;
             store32(block+16,0x4742444b);
@@ -1625,18 +1462,6 @@ int main() {
             CHECK(!rsp::parseGuestContext(response.substr(0,response.find("tr  =")),0x80364f91,recovered));
             CHECK(!rsp::parseGuestContext("error: VERR_FILE_NOT_FOUND",0x80364f91,recovered));
             CHECK(cpu.request("m1000,1",response) && response=="12");
-        }
-        {
-            Fake wire;
-            wire.input="+"+rsp::frame("E81")+"+"+consolePacket("error: VERR_TEST")+rsp::frame("OK");
-            rsp::Client client(wire);
-            const uint8_t one=1;
-            bool rejected=false;
-            CHECK(!client.write(0x8061c888,&one,1,nullptr,&rejected) && rejected);
-            std::string output;
-            CHECK(client.monitorRetryByte(0x8061c888,output) && output=="error: VERR_TEST");
-            CHECK(wire.output==rsp::frame("M8061c888,1:01")+"+"+
-                  rsp::frame("qRcmd,6562202530783830363163383838203078303120")+"++");
         }
         {
             // Windows 7 x86, one byte at an odd address. Require a real

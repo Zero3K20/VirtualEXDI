@@ -891,13 +891,6 @@ public:
         }
         return true;
     }
-    // VBox may return OK with an error in console output. The caller
-    // always verifies the entire ULONG through a fresh memory read.
-    bool monitorRetryByte(uint32_t address,std::string& output) {
-        if(address<0x80000000u || (address&3u) || !stopNotification.empty())return false;
-        // The final space accommodates stubs that drop the last character.
-        return monitorCommand("eb %0x"+hex(address)+" 0x01 ",output);
-    }
     bool write(uint64_t address, const uint8_t* bytes, size_t length, size_t* bytesWritten = nullptr,
                bool* rejectedE81 = nullptr) {
         if (rejectedE81) *rejectedE81 = false;
@@ -952,7 +945,7 @@ public:
         return true;
     }
 
-    // For stopped EXDI writes and the opt-in KD presence worker. Never replay a partial
+    // For stopped EXDI writes. Never replay a partial
     // transfer or a request whose completion is unknown (e.g. a timeout).
     bool writeWithByteFallback(uint64_t address,const uint8_t* bytes,size_t length,
                       size_t& completed,bool x86) {

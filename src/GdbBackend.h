@@ -8,13 +8,12 @@
 #include <vector>
 #include <algorithm>
 #include <mutex>
+#include <atomic>
 #include <condition_variable>
 #include <thread>
 #include <chrono>
 #include "PrintChannel.h"
 #include "AutoLog.h"
-#include "KdRetrySymbols.h"
-#include "KdPresence.h"
 #include "Watchpoints.h"
 #include "UserPrint.h"
 #include "UserPrintDiscovery.h"
@@ -182,80 +181,7 @@ class GdbBackend {
         return true;
     }
     bool watchStop=false;
-    exdi::PresenceWatch presence;
-    using PresenceResult=exdi::PresenceWatch::Result;
-    PresenceResult lastPresence=PresenceResult::Changed;
-    std::atomic<bool> emulatePresence{false};
-    std::mutex presenceCleanup;
-    // Called by the stopped owner or by the sole run worker. Serialize each
-    // transaction with Ctrl+C, including the E81 fallback and its readback.
-    PresenceResult updatePresence(bool restore) noexcept {
-        try {
-            auto allowed=[&]{
-                return client.ok() && client.lastStopNotification().empty() &&
-                       (restore || (emulatePresence && !interruptPending));
-            };
-            auto read=[&](uint32_t address,void* dest,uint32_t n){
-                std::lock_guard<std::mutex> guard(liveRead);
-                std::vector<uint8_t> bytes;
-                if(!allowed() || !client.read(address,n,bytes) || bytes.size()!=n || !allowed())return false;
-                std::memcpy(dest,bytes.data(),n);
-                return true;
-            };
-            auto write=[&](uint32_t address,uint8_t value){
-                std::lock_guard<std::mutex> guard(liveRead);
-                size_t completed=0;
-                return allowed() && client.writeWithByteFallback(address,&value,1,completed,true) && completed==1;
-            };
-            auto result=presence.update(guestPcr,restore,read,write);
-            if(restore || lastPresence!=result){
-                switch(result){
-                case PresenceResult::Cleared: trace(L"KD presence: KdDebuggerNotPresent cleared and verified");break;
-                case PresenceResult::Restored: trace(L"KD presence: original value restored");break;
-                case PresenceResult::Disabled: trace(L"KD presence: inactive or invalid KD flags");break;
-                case PresenceResult::Unavailable: trace(L"KD presence: kernel exports unavailable");break;
-                case PresenceResult::Changed: trace(L"KD presence: kernel identity changed");break;
-                case PresenceResult::Failed: trace(L"KD presence: byte write or verification failed");break;
-                case PresenceResult::Pending: trace(L"KD presence: waiting for readable kernel");break;
-                case PresenceResult::Present: break;
-                }
-                lastPresence=result;
-            }
-            return result;
-        } catch(...) {return PresenceResult::Failed;}
-    }
-    exdi::RetryWatch retries;
-    bool retryEnabled=false;
-    template<class Read>
-    void reduceRetries(Read read) noexcept {
-        if(!retryEnabled || !prints.hasPaths())return;
-        try {
-            auto resolve=[&](const exdi::RetryImage& image,uint32_t version){
-                return exdi::retrySymbol(image,version,prints.symbolPaths());
-            };
-            auto write=[this](uint32_t address,bool monitor,bool& rejected){
-                std::lock_guard<std::mutex> guard(liveRead);
-                if(interruptPending || !client.ok() || !client.lastStopNotification().empty())return false;
-                const uint8_t one=1;
-                if(!monitor)return client.write(address,&one,1,nullptr,&rejected);
-                trace(L"KD retry M packet rejected (E81), trying VirtualBox monitor eb");
-                std::string output;
-                const bool sent=client.monitorRetryByte(address,output);
-                if(!output.empty())traceAscii("KD retry monitor: "+output.substr(0,256));
-                return sent && client.lastStopNotification().empty();
-            };
-            using R=exdi::RetryResult;
-            switch(retries.apply(guestPcr,read,resolve,write)){
-                case R::Applied: trace(L"ReactOS KdpDefaultRetries verified 20 -> 1");break;
-                case R::Already: trace(L"ReactOS KdpDefaultRetries already 1");break;
-                case R::MissingImage: trace(L"KD retries skipped: no x86 kernel RSDS");break;
-                case R::MissingSymbols: trace(L"KD retries skipped: no matching local ReactOS ntoskrnl.pdb and globals");break;
-                case R::Unexpected: trace(L"KD retries skipped: changed kernel or non-default value");break;
-                case R::Failed: trace(L"KD retry write or readback failed",HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));break;
-                default: break;
-            }
-        } catch(...) { retryEnabled=false; trace(L"KD retry optimization unavailable"); }
-    }
+    std::mutex breakpointCleanup;
     static HRESULT readX86Snapshot(IDispatch* debugger,rsp::MonitorRegisters& regs,
                                    const uint64_t* stoppedPc=nullptr){
         const auto hr=vboxapi::getRegisters(debugger,0,regs);
@@ -290,15 +216,10 @@ class GdbBackend {
         // The run worker owns every receive. A stop racing an m reply is
         // deferred by Client::request and delivered by waitStop below.
         auto nextCheck=std::chrono::steady_clock::now();
-        auto nextRetry=nextCheck;
-        auto nextPresence=nextCheck;
-        auto nextProbe=nextCheck;
-        bool probeFlag=false;
-        bool probePresencePcr=false;
         auto nextDescriptor=nextCheck;
         auto checkDelivery=nextCheck;
         bool waiting=false,quiet=false;
-        bool sampled=false,published=false,overwritten=false,retrying=false;
+        bool sampled=false,published=false,retrying=false;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
               && stream.idle(prints.pollDelay(poller.delay))) {
@@ -307,8 +228,8 @@ class GdbBackend {
                 // Only the run worker owns RSP receives. Retry the standard
                 // boot PCR without interrupting the VM or relying on KdPrint.
                 const bool early=prints.discoveryDeferred();
-                if((early && now>=nextCheck) || ((probePresencePcr || refreshPrintPcr) && now>=nextDescriptor)){
-                    probePresencePcr=refreshPrintPcr=false;
+                if((early && now>=nextCheck) || (refreshPrintPcr && now>=nextDescriptor)){
+                    refreshPrintPcr=false;
                     if(early)nextCheck=now+std::chrono::milliseconds(100);
                     const auto oldPcr=guestPcr;
                     kd::VersionBlock version;
@@ -354,23 +275,6 @@ class GdbBackend {
                     armUserPrint(read,true);
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
-                if(emulatePresence && !watches.armed() && prints.kernelBase() && !crash.latched &&
-                   (now>=nextPresence || (probeFlag && now>=nextProbe))){
-                    nextProbe=now+std::chrono::milliseconds(10);
-                    if(now>=nextPresence || presence.needsValidation(read)){
-                        if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
-                        const auto result=updatePresence(false);
-                        probePresencePcr=result==PresenceResult::Pending;
-                        probeFlag=result==PresenceResult::Present || result==PresenceResult::Cleared;
-                        nextPresence=now+std::chrono::milliseconds(probeFlag?250:1000);
-                    }
-                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
-                }
-                if(retryEnabled && prints.kernelBase() && now>=nextRetry && !crash.latched){
-                    reduceRetries(read);
-                    nextRetry=now+std::chrono::milliseconds(retries.done?150:50);
-                    if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
-                }
                 if(!prints.ready()) {
                     if(waiting && now>=checkDelivery) {
                         trace(L"KdPrint batch still awaiting proxy acknowledgement after 2 seconds");
@@ -385,12 +289,10 @@ class GdbBackend {
                 const bool missing=poller.kernelMissing;
                 const auto result=poller.poll(read,cursor,data,lost);
                 if(!client.ok() || !client.lastStopNotification().empty())break;
-                if(!missing && poller.kernelMissing)retries.done=false;
                 if(missing!=poller.kernelMissing)
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
                                                L"KdPrint guest kernel rediscovered");
                 if(result==exdi::PrintPoller::Result::Retry) {
-                    if(!retrying)trace(L"KdPrint sample unavailable, retrying");
                     retrying=true;
                     continue;
                 }
@@ -415,8 +317,6 @@ class GdbBackend {
                         traceAscii("KdPrint published bytes="+std::to_string(data.size()));
                         published=true;
                     }
-                    if(lost && !overwritten)trace(L"KdPrint earlier bytes lost or buffer reset");
-                    overwritten=lost;
                     if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
@@ -555,31 +455,26 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex);
         return !running && !runError && watchStop;
     }
-    void disconnectPresence() noexcept {
+    void disconnectBreakpoints() noexcept {
         try {
-            std::lock_guard<std::mutex> cleanup(presenceCleanup);
-            const bool restore=emulatePresence.exchange(false);
+            std::lock_guard<std::mutex> cleanup(breakpointCleanup);
             {
                 // Serialize teardown with the last live discovery transaction.
                 std::lock_guard<std::mutex> guard(liveRead);
                 closingPrint=true;
             }
-            if(!restore && freeWatchpoints()==4 && !userCapture)return;
+            if(freeWatchpoints()==4 && !userCapture)return;
             // Drain the run worker before issuing any teardown RSP requests.
-            if(FAILED(halt())){trace(L"EXDI disconnected before watchpoint and presence cleanup");return;}
+            if(FAILED(halt())){trace(L"EXDI disconnected before breakpoint cleanup");return;}
             std::lock_guard<std::mutex> lock(stateMutex);
             if(running)return;
             disarmUserPrint();
             watches.clear(client);
             if(watches.armed())trace(L"Some data breakpoints could not be removed on disconnect");
-            if(!restore || !presence.owned)return;
-            cache.clear();
-            if(updatePresence(true)!=PresenceResult::Restored)
-                trace(L"KD presence: restoration could not be verified");
-        } catch(...) {trace(L"EXDI watchpoint or presence cleanup failed");}
+        } catch(...) {trace(L"EXDI breakpoint cleanup failed");}
     }
     ~GdbBackend(){
-        disconnectPresence();
+        disconnectBreakpoints();
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             if(running)client.interrupt();
@@ -629,8 +524,6 @@ public:
         if(arch!=L"x86"&&arch!=L"x64"){trace(L"Set EXDIVBOX_ARCH=x86 or x64",E_INVALIDARG);return E_INVALIDARG;}
         x64=arch==L"x64";if(layout.empty())layout=arch;if(layout!=L"x86"&&layout!=L"x64")return E_INVALIDARG;wire64=layout==L"x64";if(x64&&!wire64)return E_INVALIDARG;
         unsigned long p=1234;if(!port.empty()){wchar_t* end=nullptr;p=wcstoul(port.c_str(),&end,10);if(!end||*end||!p||p>65535)return E_INVALIDARG;}
-        emulatePresence=!x64 && env(L"EXDIVBOX_KD_PRESENCE")==L"1";
-        if(emulatePresence)trace(L"Experimental KD presence emulation enabled");
         cacheEnabled=env(L"EXDIVBOX_CACHE")==L"1";
         client.enableTrace(env(L"EXDIVBOX_RSP_TRACE")==L"1");
         const auto started=GetTickCount64();
@@ -704,7 +597,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.57: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.58: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -1103,20 +996,6 @@ public:
         pendingRegisters=false;
         prints.signalWatch(false);
         interruptPending=false;
-        if(prints.attachStop()==exdi::AttachStop::Initial && !x64 && prints.debuggerPid()){
-            retryEnabled=env(L"EXDIVBOX_KD_RETRIES")!=L"0";
-            if(retryEnabled && prints.kernelBase() && !crashStop.valid()){
-                if(!prints.hasPaths())trace(L"KD retries waiting for WinDbg symbol path");
-                reduceRetries([this](uint32_t addr,void* dest,uint32_t n){
-                    std::vector<uint8_t> bytes;
-                    if(!client.read(addr,n,bytes) || bytes.size()!=n)return false;
-                    std::memcpy(dest,bytes.data(),n);
-                    return true;
-                });
-            }
-        }
-        if(emulatePresence && !watches.armed() && prints.kernelBase() && !crashStop.valid())
-            updatePresence(false);
         if(!disarmUserPrint())return E_FAIL;
         try {
             armUserPrint([this](uint32_t a,void* dest,uint32_t n){
