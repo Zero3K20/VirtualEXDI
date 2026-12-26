@@ -163,8 +163,9 @@ public:
         return result;
     }
     bool hit(const std::string& stop,bool interrupted){
-        if(!wire.hit(stop,interrupted))return false;
+        // A Ctrl+Break or ordinary step must not inherit a previous hit.
         regs.dr6&=~0xfu;
+        if(!wire.hit(stop,interrupted))return false;
         // Don't guess a DR6 slot when a generic VirtualBox trap is ambiguous.
         const auto pos=stop.find("watch:");
         if(pos==std::string::npos && available()!=3)return true;
