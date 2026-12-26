@@ -1,5 +1,7 @@
 #include "Rsp.h"
 #include "../src/UserPrint.h"
+#include "../src/UserPrintDiscovery.h"
+#include <cstring>
 #include "../src/Watchpoints.h"
 #include "../src/AutoLaunch.h"
 #include "../src/KdRetry.h"
@@ -49,10 +51,64 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 int main() {
     try {
         {
+            // Synthetic relocated x86 ntdll with the captured Win7 call path.
+            std::vector<uint8_t> image(0x30000);
+            auto put=[&](unsigned offset,uint32_t value){
+                for(unsigned i=0;i<4;++i)image[offset+i]=uint8_t(value>>(8*i));
+            };
+            auto code=[&](unsigned offset,std::initializer_list<uint8_t> bytes){
+                std::copy(bytes.begin(),bytes.end(),image.begin()+offset);
+            };
+            put(0,0x5a4d);put(60,128);
+            put(128,0x4550);put(132,0x1014c);put(148,224);put(152,0x10b);
+            put(208,0x30000);put(244,16);put(248,0x1000);put(252,0x1000);
+            put(376+8,0x2e000);put(376+12,0x2000);put(376+36,0x60000020);
+            put(0x100c,0x1100);put(0x1014,2);put(0x1018,2);
+            put(0x101c,0x1200);put(0x1020,0x1210);put(0x1024,0x1220);
+            std::memcpy(&image[0x1100],"NTDLL.dll",10);
+            put(0x1204,0x3000);put(0x1210,0x1300);put(0x1214,0x1400);put(0x1220,1);
+            std::memcpy(&image[0x1300],"DbgPrint",9);
+            std::memcpy(&image[0x1400],"DbgPrintEx",11);
+            code(0x3010,{0x6a,3,0x6a,0x65,0x68,0,0,0,0,0xe8});
+            put(0x301a,0x5000-0x301e);code(0x301e,{0x5d,0xc3});
+            code(0x5037,{0x83,0x7d,0x0c,0xff,0x0f,0x84});
+            put(0x503d,0x18000-0x5041);
+            constexpr unsigned record=0x18108;
+            code(record,{0xc7,0x85,0x74,0xfd,0xff,0xff,6,0,1,0x40});
+            code(record+67,{0x8d,0x85,0x74,0xfd,0xff,0xff,0x50,0xe8});
+            put(record+75,0x4000u-(record+79));code(record+79,{0x89,0x75,0xfc});
+            uint32_t base=0x77000000;
+            bool paged=true;
+            auto read=[&](uint32_t a,void* out,uint32_t n){
+                const auto offset=a-base;
+                if(offset>=image.size() || n>image.size()-offset || (paged && offset==0x18000))return false;
+                std::memcpy(out,&image[offset],n);
+                return true;
+            };
+            exdi::UserPrintDiscovery d;
+            CHECK(d.identify(0x83400000,base+0x22000,100));
+            CHECK(!d.resolve(read) && !d.unsupported && d.cold==base+0x18000);
+            paged=false;
+            CHECK(d.resolve(read)==base+record+73);
+            CHECK(!d.identify(d.kernel,d.systemCall,101));
+            CHECK(d.identify(d.kernel,d.systemCall,1) && !d.site);
+            base=0x72ac0000;
+            CHECK(d.identify(d.kernel,base+0x22000,20) && d.resolve(read)==base+record+73);
+            CHECK(d.identify(0x83800000,d.systemCall,21));
+            image[record+73]=0xcc;
+            CHECK(!d.resolve(read) && d.unsupported);
+            image[record+73]=0x50;
+            CHECK(d.identify(d.kernel,d.systemCall,0));
+            put(0x1204,0x1200);
+            CHECK(!d.resolve(read));
+            put(0x1204,0x3000);put(0x1018,0xffffffffu);
+            CHECK(!d.resolve(read));
+            put(0x1018,2);image[0x1100]='X';
+            CHECK(!d.resolve(read));
+        }
+        {
             using U=exdi::UserPrint;
             constexpr uint32_t pc=0x77314dc6,bp=0x123000;
-            CHECK(U::parse(L"77314DC6")==pc && !U::parse(L"off") &&
-                  !U::parse(L"83333333") && !U::parse(L"77ZZ1234"));
             CHECK(U::trap("T05thread:01;") && !U::trap("T02") &&
                   !U::trap("T05thread:01;watch:1234;") && !U::trap("T05swbreak:;"));
             Fake wire;

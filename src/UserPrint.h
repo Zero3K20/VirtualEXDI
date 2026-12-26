@@ -7,17 +7,6 @@ namespace exdi {
 // A trap alone is never sufficient to take over a stop.
 struct UserPrint {
     uint32_t site=0;
-    static uint32_t parse(const std::wstring& value){
-        if(value.size()!=8)return 0;
-        uint32_t address=0;
-        for(auto ch:value){
-            if(ch>127)return 0;
-            int digit=rsp::nibble(static_cast<char>(ch));
-            if(digit<0)return 0;
-            address=(address<<4)|static_cast<uint32_t>(digit);
-        }
-        return address>=0x10010 && address<0x7ffefff0?address:0;
-    }
     static bool trap(const std::string& stop){
         if(stop=="S05" || stop=="T05")return true;
         return stop.compare(0,10,"T05thread:")==0 && stop.size()>11 &&
