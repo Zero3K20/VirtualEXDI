@@ -45,9 +45,20 @@ struct BREAKPOINT_SUPPORT_TYPE {
     BOOL fDataBpDataMatchSupported;
 };
 struct IeXdiCodeBreakpoint;
-struct IeXdiDataBreakpoint;
+struct __declspec(uuid("47486F67-6461-6C65-5844-495357507400")) IeXdiDataBreakpoint : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetAttributes(ADDRESS_TYPE*,ADDRESS_TYPE*,DWORD*,DWORD*,BYTE*,MEM_TYPE*,BYTE*,DATA_ACCESS_TYPE*,DWORD*,DWORD*,BOOL*)=0;
+    virtual HRESULT STDMETHODCALLTYPE SetState(BOOL,BOOL)=0;
+};
 struct IeXdiEnumCodeBreakpoint;
-struct IeXdiEnumDataBreakpoint;
+struct __declspec(uuid("47486F67-6461-6C65-5844-495345575074")) IeXdiEnumDataBreakpoint : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Next(DWORD,IeXdiDataBreakpoint**,DWORD*)=0;
+    virtual HRESULT STDMETHODCALLTYPE Skip(DWORD)=0;
+    virtual HRESULT STDMETHODCALLTYPE Reset()=0;
+    virtual HRESULT STDMETHODCALLTYPE GetCount(DWORD*)=0;
+    virtual HRESULT STDMETHODCALLTYPE GetNext(IeXdiDataBreakpoint**)=0;
+    virtual HRESULT STDMETHODCALLTYPE DisableAll()=0;
+    virtual HRESULT STDMETHODCALLTYPE EnableAll()=0;
+};
 struct IeXdiClientNotifyRunChg;
 struct IeXdiClientNotifyMemChg;
 
