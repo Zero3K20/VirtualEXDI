@@ -1,0 +1,85 @@
+#pragma once
+#include "Rsp.h"
+#include "KdVersion.h"
+#include <cstring>
+
+namespace exdi {
+// NT 5.x x86 routes DebugService through IDT vector 2D. Inspect the entry
+// before it saves registers. No guest code, descriptors or flags are patched.
+struct LegacyPrint {
+    uint32_t site=0,opcode=0;
+    unsigned length=0,stackBytes=0;
+
+    static bool supported(uint16_t build,uint32_t major,uint32_t minor){
+        return major==5 && ((minor==1 && (!build || build==2600)) ||
+                            (minor==2 && (!build || build==3790)));
+    }
+
+    template<class Read>
+    bool locate(Read read,uint32_t pcr){
+        *this={};
+        uint32_t self=0,idt=0;
+        if(pcr<0x80000000 || pcr>0xffffffc4 || (pcr&3) ||
+           !read(pcr+0x1c,&self,4) || self!=pcr || !read(pcr+0x38,&idt,4) ||
+           idt<0x80000000 || idt>0xfffffe90 || (idt&3))return false;
+        uint16_t gate[4]{};
+        if(!read(idt+8*0x2d,gate,8) || gate[1]!=8 ||
+           (gate[2]!=0xee00 && gate[2]!=0xef00))return false;
+        const uint32_t addr=gate[0]|(uint32_t(gate[3])<<16);
+        if(addr<0x80000000 || addr>0xfffffff9)return false;
+        uint8_t code[6]{};
+        if(!read(addr,code,6))return false;
+        // NT dummy error-code push or ReactOS KiEnterTrap stack allocation.
+        if(code[0]==0x6a && code[1]==0){length=2;stackBytes=4;}
+        else if(code[0]==0x55 || code[0]==0x50){length=1;stackBytes=4;}
+        else if(code[0]==0x83 && code[1]==0xec && code[2]==0x68){length=3;stackBytes=0x68;}
+        else if(code[0]==0x81 && code[1]==0xec && code[2]==0x68 &&
+                !code[3] && !code[4] && !code[5]){length=6;stackBytes=0x68;}
+        else return false;
+        site=addr;
+        std::memcpy(&opcode,code,4);
+        return true;
+    }
+
+    template<class Read>
+    bool decode(const rsp::Registers& regs,Read read,std::string& line) const {
+        line.clear();
+        for(auto name:{"eip","esp","eax","ecx","edx","eflags"})
+            if(!regs.count(name) || regs.at(name)>0xffffffffu)return false;
+        if(!site || regs.at("eip")!=site || (regs.at("eflags")&0x100) ||
+           (regs.count("cs") && regs.at("cs")!=8))return false;
+        auto sp=static_cast<uint32_t>(regs.at("esp"));
+        if(sp<0x80001000 || sp>0xfffffff4)return false;
+        std::vector<uint8_t> b;
+        if(!read(site,6,b) || b.size()!=6 || kd::read32(b,0)!=opcode ||
+           (length==6 && kd::read16(b,4)) ||
+           !read(sp,12,b) || b.size()!=12)return false;
+        const auto ip=kd::read32(b,0);
+        const auto cs=kd::read16(b,4);
+        const bool user=cs==0x1b;
+        if((!user && cs!=8) || ip<0x10002 || ip==0xffffffffu ||
+           (ip<0x80000000)!=user || (kd::read32(b,8)&0x20100u) ||
+           !read(ip-2,3,b) || b.size()!=3 || b[0]!=0xcd || b[1]!=0x2d || b[2]!=0xcc)return false;
+        // Other defined services (prompt, symbol notifications, command)
+        // must still run in the guest. Never interpret their arguments.
+        auto service=regs.at("eax");
+        if(service!=1)return service>=2 && service<=5;
+        auto ptr=static_cast<uint32_t>(regs.at("ecx"));
+        auto count=static_cast<uint32_t>(regs.at("edx"));
+        if(!count)return true;
+        if(count>512 || ptr<0x10000 || (ptr<0x80000000)!=user ||
+           uint64_t(ptr)+count>(user?0x80000000ULL:0x100000000ULL) ||
+           !read(ptr,count,b) || b.size()!=count)return false;
+        if(!b.back())b.pop_back();
+        if(b.empty())return true;
+        line=user?"[User DbgPrint] ":"[Kernel DbgPrint] ";
+        line.append(b.begin(),b.end());
+        if(line.back()!='\n')line+='\n';
+        return true;
+    }
+    bool stepped(uint64_t sp,const rsp::Registers& regs) const {
+        return site && regs.count("eip") && regs.at("eip")==site+length &&
+               regs.count("esp") && regs.at("esp")==sp-stackBytes;
+    }
+};
+}

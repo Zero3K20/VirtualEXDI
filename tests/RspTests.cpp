@@ -1,5 +1,6 @@
 #include "Rsp.h"
 #include "../src/UserPrint.h"
+#include "../src/LegacyPrint.h"
 #include "../src/UserPrintDiscovery.h"
 #include <cstring>
 #include "../src/Watchpoints.h"
@@ -48,6 +49,60 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            using L=exdi::LegacyPrint;
+            CHECK(L::supported(2600,5,1) && L::supported(3790,5,2));
+            CHECK(L::supported(0,5,1) && L::supported(0,5,2));
+            CHECK(!L::supported(7601,5,2) && !L::supported(0,6,1) && !L::supported(2600,5,2));
+            uint32_t pcr=0xffdff000,idt=0x80a93000,pc=0x80412340,sp=0x80505000;
+            uint16_t gate[]={0x2340,8,0xee00,0x8041};
+            unsigned char code[]={0x83,0xec,0x68,0x89,0x6c,0x24};
+            auto locate=[&](uint32_t a,void* dest,uint32_t n){
+                if(a==pcr+0x1c && n==4)std::memcpy(dest,&pcr,n);
+                else if(a==pcr+0x38 && n==4)std::memcpy(dest,&idt,n);
+                else if(a==idt+0x168 && n==8)std::memcpy(dest,gate,n);
+                else if(a==pc && n==6)std::memcpy(dest,code,n);
+                else return false;
+                return true;
+            };
+            L trap;
+            CHECK(trap.locate(locate,pcr) && trap.site==pc);
+            for(bool user:{true,false}){
+                const uint32_t ip=user?0x7c801234:0x80440123;
+                const uint32_t text=user?0x123450:0x80505200;
+                uint32_t frame[]={ip,user?0x1bu:8u,0x202};
+                bool bad=false;
+                auto read=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                    out.resize(n);
+                    if(a==sp && n==12)std::memcpy(out.data(),frame,n);
+                    else if(a==pc && n==6)std::memcpy(out.data(),code,n);
+                    else if(a==ip-2 && n==3)out={0xcd,0x2d,static_cast<uint8_t>(bad?0:0xcc)};
+                    else if(a==text && n==4)out={'x','%','y',0};
+                    else return false;
+                    return true;
+                };
+                rsp::Registers regs={{"eip",pc},{"esp",sp},{"cs",8},{"eflags",2},
+                                     {"eax",1},{"ecx",text},{"edx",4}};
+                std::string line;
+                CHECK(trap.decode(regs,read,line));
+                CHECK(line==(user?"[User DbgPrint] x%y\n":"[Kernel DbgPrint] x%y\n"));
+                bad=true;CHECK(!trap.decode(regs,read,line));bad=false;
+                regs["edx"]=513;CHECK(!trap.decode(regs,read,line));
+                regs["eax"]=3;CHECK(trap.decode(regs,read,line) && line.empty());
+                regs["eax"]=0xdead;CHECK(!trap.decode(regs,read,line));
+                regs["eax"]=1;regs["edx"]=4;frame[2]|=0x100;
+                CHECK(!trap.decode(regs,read,line));
+                CHECK(!trap.stepped(sp,regs));
+                regs["eip"]=pc+3;regs["esp"]=sp-0x68;
+                CHECK(trap.stepped(sp,regs));
+            }
+            code[0]=0x6a;code[1]=0;
+            CHECK(trap.locate(locate,pcr) && trap.length==2 && trap.stackBytes==4);
+            code[0]=0xcc;CHECK(!trap.locate(locate,pcr) && !trap.site);
+            code[0]=0x55;gate[2]=0x0e00;CHECK(!trap.locate(locate,pcr));
+            gate[2]=0xee00;gate[3]=0x8051;pc+=0x100000;
+            CHECK(trap.locate(locate,pcr) && trap.site==pc);
+        }
         {
             // Synthetic relocated x86 ntdll with the captured Win7 call path.
             std::vector<uint8_t> image(0x30000);
@@ -387,6 +442,9 @@ int main() {
             CHECK(proxy.receiveUser(userLine) && userLine=="first" && !proxy.receiveUser(userLine));
             CHECK(!server.sendUser(std::string(545,'x')));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
+            CHECK(!proxy.directPrint());
+            server.directPrint(true);CHECK(proxy.directPrint());
+            server.directPrint(false);CHECK(!proxy.directPrint());
             CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
             server.beginDiscovery();
             CHECK(proxy.publishDebugger(GetCurrentProcessId()));
