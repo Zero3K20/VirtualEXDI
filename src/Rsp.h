@@ -919,6 +919,40 @@ public:
         return true;
     }
 
+    // For stopped EXDI writes and the opt-in KD presence worker. Never replay a partial
+    // transfer or a request whose completion is unknown (e.g. a timeout).
+    bool writeWithByteFallback(uint64_t address,const uint8_t* bytes,size_t length,
+                      size_t& completed,bool x86) {
+        bool rejected=false;
+        if (write(address,bytes,length,&completed,&rejected)) return true;
+        if (!rejected || !x86 || length!=1 || completed || address<0x80000000u ||
+            address>0xffffffffu || !healthy || !stopNotification.empty()) return false;
+
+        // VBox monitor eb takes a flat virtual address, including odd addresses.
+        // Keep the trailing space for stubs that drop the final character.
+        const std::string value=hex(bytes[0]);
+        std::string output;
+        record("Guest byte write rejected (E81), trying VirtualBox monitor eb");
+        if (!monitorCommand("eb %0x"+hex(address)+" 0x"+(value.size()==1?"0":"")+value+" ",output))
+            return false;
+        if (!stopNotification.empty()) {
+            error="Stop notification during monitor byte write";
+            return false;
+        }
+        // The monitor may reply OK even when its console reports an error.
+        std::vector<uint8_t> check;
+        if (!read(address,1,check)) return false;
+        if (!stopNotification.empty() || check.size()!=1 || check[0]!=bytes[0]) {
+            error="VirtualBox monitor byte write verification failed at 0x"+hex(address);
+            if (!output.empty()) error+=": "+printable(output);
+            return false;
+        }
+        completed=1;
+        error.clear();
+        record("VirtualBox monitor byte write verified at 0x"+hex(address));
+        return true;
+    }
+
     bool read(uint64_t address, size_t length, std::vector<uint8_t>& bytes) {
         bytes.clear();
         if (!length || length > 16 * 1024 * 1024 || address > UINT64_MAX - (length - 1)) return false;
