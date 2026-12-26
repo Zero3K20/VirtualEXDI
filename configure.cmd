@@ -5,6 +5,7 @@ rem Change only the proxy startup behavior: configure.cmd --auto-resume 0 or 1
 set "KEY=HKLM\SOFTWARE\ExdiVBox"
 if /i "%~1"=="--debug-output" goto debugOutput
 if /i "%~1"=="--auto-resume" goto autoResume
+if /i "%~1"=="--user-print" goto userPrint
 if /i "%~1"=="--kd-presence" goto kdPresence
 if /i "%~1"=="--kd-retries" goto kdRetries
 if /i "%~1"=="--auto-launch" goto autoLaunch
@@ -62,6 +63,27 @@ if /i "%~2"=="off" (
 if errorlevel 1 exit /b 1
 echo WinDbg auto-launch setting updated for this Windows user.
 exit /b 0
+
+:userPrint
+set "USERPORT=%~2"
+if not defined USERPORT goto badUserPrint
+echo(%USERPORT%| findstr /r /x "[1-9][0-9]*" >nul || goto badUserPrint
+if not "%~4"=="" goto badUserPrint
+if not "%USERPORT:~5%"=="" goto badUserPrint
+if %~2 GTR 65535 goto badUserPrint
+if /i "%~3"=="off" goto saveUserPrint
+echo(%~3| findstr /r /x "[0-7][0-9A-Fa-f]*" >nul || goto badUserPrint
+set "SITE=%~3"
+if "%SITE:~7,1%"=="" goto badUserPrint
+if "%SITE:~0,4%"=="0000" goto badUserPrint
+if not "%SITE:~8%"=="" goto badUserPrint
+:saveUserPrint
+call :setSetting EXDIVBOX_USER_PRINT_%~2 "%~3" || exit /b 1
+echo User DbgPrint setting saved for port %~2. Takes effect on the next g.
+exit /b 0
+:badUserPrint
+echo Usage: configure.cmd --user-print PORT XXXXXXXX or off
+exit /b 2
 
 :kdPresence
 if not "%~2"=="0" if not "%~2"=="1" (echo Usage: configure.cmd --kd-presence 0 or 1& exit /b 2)

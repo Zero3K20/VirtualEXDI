@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/UserPrint.h"
 #include "../src/Watchpoints.h"
 #include "../src/AutoLaunch.h"
 #include "../src/KdRetry.h"
@@ -47,6 +48,50 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 
 int main() {
     try {
+        {
+            using U=exdi::UserPrint;
+            constexpr uint32_t pc=0x77314dc6,bp=0x123000;
+            CHECK(U::parse(L"77314DC6")==pc && !U::parse(L"off") &&
+                  !U::parse(L"83333333") && !U::parse(L"77ZZ1234"));
+            CHECK(U::trap("T05thread:01;") && !U::trap("T02") &&
+                  !U::trap("T05thread:01;watch:1234;") && !U::trap("T05swbreak:;"));
+            Fake wire;
+            wire.input="+"+rsp::frame("OK")+"+"+rsp::frame("OK")+"+"+rsp::frame("E01");
+            rsp::Client client(wire);
+            U u;
+            CHECK(u.set(client,pc) && u.site==pc);
+            rsp::Registers r={{"eip",pc},{"eax",bp-0x28c},{"esp",bp-0x300},
+                              {"ebp",bp},{"eflags",0x202},{"cs",0x1b}};
+            std::vector<uint8_t> code={0x8d,0x85,0x74,0xfd,0xff,0xff,0x50,0xe8,
+                0xdc,0x1d,0xfc,0xff,0x89,0x75,0xfc};
+            std::vector<uint8_t> record(28),data={'x','%',0};
+            auto put=[&](unsigned index,uint32_t value){
+                for(unsigned i=0;i<4;++i)record[index+i]=uint8_t(value>>(8*i));
+            };
+            put(0,0x40010006);put(16,2);put(20,3);put(24,bp-0x21c);
+            auto read=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                if(a==pc-6)out=code;
+                else if(a==bp-0x28c)out=record;
+                else if(a==bp-0x21c)out=data;
+                else return false;
+                return out.size()==n;
+            };
+            std::string line;
+            CHECK(u.decode(r,read,line) && line=="[User DbgPrint] x%\n");
+            record[0]=5;CHECK(!u.decode(r,read,line));record[0]=6;
+            put(24,0x80123400);CHECK(!u.decode(r,read,line));put(24,bp-0x21c);
+            put(20,513);CHECK(!u.decode(r,read,line));put(20,3);
+            data.back()='z';CHECK(!u.decode(r,read,line));data.back()=0;
+            r["cs"]=8;CHECK(!u.decode(r,read,line));r["cs"]=0x1b;
+            code[6]=0xcc;CHECK(!u.decode(r,read,line));
+            CHECK(!U::stepped(pc,bp-0x300,"T05",r));
+            ++r["eip"];r["esp"]-=4;
+            CHECK(U::stepped(pc,bp-0x300,"T05",r));
+            CHECK(!U::stepped(pc,bp-0x300,"T02",r));
+            CHECK(u.set(client,0) && !u.site && !u.set(client,pc) && !u.site);
+            CHECK(wire.output==rsp::frame("Z1,77314dc6,1")+"+"+rsp::frame("z1,77314dc6,1")+
+                  "+"+rsp::frame("Z1,77314dc6,1")+"+");
+        }
         {
             // Replay the Z4/T05 sequence with different failures after the
             // stop. The original trace filled before the g response.
@@ -283,6 +328,10 @@ int main() {
             const unsigned key=0x80000000u | GetCurrentProcessId();
             exdi::PrintChannel server,proxy,watcher;
             CHECK(server.connect(key,true) && proxy.connect(key,false));
+            std::string userLine;
+            CHECK(server.sendUser("first") && !server.sendUser("busy"));
+            CHECK(proxy.receiveUser(userLine) && userLine=="first" && !proxy.receiveUser(userLine));
+            CHECK(!server.sendUser(std::string(545,'x')));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(server.shareWith(watcher) && !watcher.debuggerPid());
             CHECK(!proxy.publishPaths("too early"));
