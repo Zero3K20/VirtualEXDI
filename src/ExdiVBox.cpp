@@ -1,4 +1,4 @@
-// ExdiVBox 0.3.48: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.50: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "SurrogateWatch.h"
 #include "ExdiLegacyAbi.h"
@@ -121,7 +121,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.48 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.50 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -164,10 +164,10 @@ public:
         if(!p)return E_POINTER;
         ZeroMemory(p,sizeof(*p));
         uint64_t ip=0;
-        if(!vbox.lastCrash(ip))return EXDI_E_NOLASTEXCEPTION;
-        p->dwCode=EXCEPTION_BREAKPOINT;
+        p->dwCode=vbox.lastException(ip);
+        if(!p->dwCode)return EXDI_E_NOLASTEXCEPTION;
         p->Address=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
-        trace(L"GetLastException returned bug-check breakpoint");
+        trace(p->dwCode==EXCEPTION_SINGLE_STEP?L"GetLastException returned data breakpoint":L"GetLastException returned bug-check breakpoint");
         return S_OK;
     )}
     API Run() override {GUARDED(
@@ -184,7 +184,7 @@ public:
         hr=vbox.runStatus(running,failed,userStop,ip,exception);if(FAILED(hr))return hr;
         if(running||failed)return E_FAIL;
         haltNotificationPending=false;
-        if(exception)trace(L"Reporting bug check as EXDI breakpoint exception");
+        if(exception==EXCEPTION_BREAKPOINT)trace(L"Reporting bug check as EXDI breakpoint exception");
         IeXdiClientNotifyRunChg* listener=runListener.get();
         if(listener){
             listener->AddRef();
@@ -213,8 +213,9 @@ public:
         ComRef<IeXdiClientNotifyRunChg> listener;
         listener=runListener.get();
         if(listener){
-            HRESULT notified=listener->NotifyRunStateChange(rsHalted,vbox.lastWatchStop()?hrBp:(trap?hrStep:hrException),
-                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(pc)),0);
+            const bool watch=vbox.lastWatchStop();
+            HRESULT notified=listener->NotifyRunStateChange(rsHalted,watch?hrBp:(trap?hrStep:hrException),
+                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(pc)),watch?EXCEPTION_SINGLE_STEP:0);
             trace(L"Step state notification",notified);
         }
         trace(L"IeXdiServer::DoSingleStep completed");
@@ -499,6 +500,21 @@ public:
         return EXDI_E_NOTIMPL;
     }
 
+    template<class Context>
+    HRESULT syncDebug(Context& c,bool write){
+        exdi::DebugContext dr;
+        if(write){
+            dr.address={c.Dr0,c.Dr1,c.Dr2,c.Dr3};
+            dr.dr6=c.Dr6;dr.dr7=c.Dr7;
+        }
+        HRESULT hr=vbox.debugContext(dr,write);
+        if(FAILED(hr))return hr==E_NOTIMPL?EXDI_E_NOTIMPL:EXDI_E_COMMUNICATION;
+        if(!write){
+            c.Dr0=dr.address[0];c.Dr1=dr.address[1];c.Dr2=dr.address[2];c.Dr3=dr.address[3];
+            c.Dr6=dr.dr6;c.Dr7=dr.dr7;
+        }
+        return S_OK;
+    }
     API GetContext(PCONTEXT_X86 p) override {GUARDED(
         trace(L"IeXdiX86Context::GetContext entered");
         if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
@@ -516,7 +532,11 @@ public:
         HRESULT hr=count?vbox.regGroup(keys,count,values):ready();if(FAILED(hr))return hr;
         for(size_t i=0;i<count;i++)*fields[i]=values[i];
         p->RegGroupSelection.fSegmentRegs=wantSegments;p->RegGroupSelection.fControlRegs=wantControl;p->RegGroupSelection.fIntegerRegs=wantInteger;
-        p->RegGroupSelection.fFloatingPointRegs=FALSE;p->RegGroupSelection.fDebugRegs=FALSE;
+        p->RegGroupSelection.fFloatingPointRegs=FALSE;
+        if(p->RegGroupSelection.fDebugRegs){
+            hr=syncDebug(*p,false);
+            if(FAILED(hr))return hr;
+        }
         wchar_t context[256];
         _snwprintf_s(context,_countof(context),_TRUNCATE,
             L"GetContext groups: segments=%d control=%d integer=%d EIP=%08lX ESP=%08lX EFLAGS=%08lX CS=%04lX SS=%04lX GS=%04lX FS=%04lX ES=%04lX DS=%04lX",
@@ -559,14 +579,6 @@ public:
             requested.emplace_back("es",context.SegEs);
             requested.emplace_back("ds",context.SegDs);
         }
-        if(wantDebug){
-            requested.emplace_back("dr0",context.Dr0);
-            requested.emplace_back("dr1",context.Dr1);
-            requested.emplace_back("dr2",context.Dr2);
-            requested.emplace_back("dr3",context.Dr3);
-            requested.emplace_back("dr6",context.Dr6);
-            requested.emplace_back("dr7",context.Dr7);
-        }
         // Write EIP last so a multi-register update does not change the
         // instruction pointer before the remaining requested state is set.
         if(wantControl){
@@ -576,6 +588,7 @@ public:
             requested.emplace_back("eip",context.Eip);
         }
         HRESULT hr=writeContextRegisters(requested,L"IeXdiX86Context::SetContext");
+        if(SUCCEEDED(hr) && wantDebug)hr=syncDebug(context,true);
         trace(L"IeXdiX86Context::SetContext completed",hr);
         return hr;
     )}
@@ -603,17 +616,15 @@ public:
 
         rsp::MonitorRegisters registers;
         bool haveDebug=false,haveDescriptors=false,haveSse=false,haveSystem=false;
-        if(wantDebug||wantDescriptors||wantSse||wantSystem){
+        if(wantDescriptors||wantSse||wantSystem){
             hr=vbox.monitorRegisters(registers);
             if(FAILED(hr))
                 trace(L"Extended context monitor registers unavailable; optional groups omitted",hr);
         }
-        if(wantDebug&&SUCCEEDED(hr)){
-            DWORD dr0=0,dr1=0,dr2=0,dr3=0,dr6=0,dr7=0;
-            haveDebug=monitorDword(registers,"dr0",dr0)&&monitorDword(registers,"dr1",dr1)&&
-                monitorDword(registers,"dr2",dr2)&&monitorDword(registers,"dr3",dr3)&&
-                monitorDword(registers,"dr6",dr6)&&monitorDword(registers,"dr7",dr7);
-            if(haveDebug){p->Dr0=dr0;p->Dr1=dr1;p->Dr2=dr2;p->Dr3=dr3;p->Dr6=dr6;p->Dr7=dr7;}
+        if(wantDebug){
+            const auto result=syncDebug(*p,false);
+            if(FAILED(result))return result;
+            haveDebug=true;
         }
         if(wantDescriptors&&SUCCEEDED(hr)){
             X86_SEG_DESC_INFO cs{},ss{},gs{},fs{},es{},ds{},ldtrDesc{},trDesc{};
@@ -697,7 +708,26 @@ public:
         const BOOL wantSystem=context.RegGroupSelection.fSystemRegisters;
         // x87 values, XMM vectors and segment-descriptor tables are not scalar
         // registers in the current VirtualBox GDB target description.
-        if(wantFloating||wantDescriptors||wantSse)return EXDI_E_NOTIMPL;
+        if(wantFloating)return EXDI_E_NOTIMPL;
+        // DbgEng may echo optional read-only groups alongside a DR edit.
+        // Accept only exact echoes, never discard actual register edits.
+        bool writeSystem=wantSystem!=FALSE;
+        if(wantDebug && (wantDescriptors || wantSse || wantSystem)){
+            CONTEXT_X86_EX current{};
+            current.RegGroupSelection.fSegmentDescriptors=wantDescriptors;
+            current.RegGroupSelection.fSSERegisters=wantSse;
+            current.RegGroupSelection.fSystemRegisters=wantSystem;
+            const auto result=GetContext(&current);
+            if(FAILED(result))return result;
+            if(wantDescriptors && (!current.RegGroupSelection.fSegmentDescriptors ||
+               std::memcmp(&current.DescriptorCs,&context.DescriptorCs,
+                   offsetof(CONTEXT_X86_EX,Cr0)-offsetof(CONTEXT_X86_EX,DescriptorCs))))return EXDI_E_NOTIMPL;
+            if(wantSse && (!current.RegGroupSelection.fSSERegisters || current.Mxcsr!=context.Mxcsr ||
+               std::memcmp(current.Sse,context.Sse,sizeof(current.Sse))))return EXDI_E_NOTIMPL;
+            if(wantSystem && current.RegGroupSelection.fSystemRegisters &&
+               current.Cr0==context.Cr0 && current.Cr2==context.Cr2 &&
+               current.Cr3==context.Cr3 && current.Cr4==context.Cr4)writeSystem=false;
+        }else if(wantDescriptors || wantSse)return EXDI_E_NOTIMPL;
 
         std::vector<std::pair<const char*,uint64_t>> requested;
         requested.reserve(32);
@@ -719,15 +749,7 @@ public:
             requested.emplace_back("es",context.SegEs);
             requested.emplace_back("ds",context.SegDs);
         }
-        if(wantDebug){
-            requested.emplace_back("dr0",context.Dr0);
-            requested.emplace_back("dr1",context.Dr1);
-            requested.emplace_back("dr2",context.Dr2);
-            requested.emplace_back("dr3",context.Dr3);
-            requested.emplace_back("dr6",context.Dr6);
-            requested.emplace_back("dr7",context.Dr7);
-        }
-        if(wantSystem){
+        if(writeSystem){
             requested.emplace_back("cr0",context.Cr0);
             requested.emplace_back("cr2",context.Cr2);
             requested.emplace_back("cr3",context.Cr3);
@@ -741,6 +763,7 @@ public:
             requested.emplace_back("eip",context.Eip);
         }
         HRESULT hr=writeContextRegisters(requested,L"IeXdiX86ExContext::SetContext");
+        if(SUCCEEDED(hr) && wantDebug)hr=syncDebug(context,true);
         trace(L"IeXdiX86ExContext::SetContext completed",hr);
         return hr;
     )}
@@ -782,7 +805,7 @@ static HRESULT registerClass(const std::wstring& id){
     const auto appPath=L"Software\\Classes\\AppID\\"+id;
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,keyPath.c_str(),0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.48 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.50 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.

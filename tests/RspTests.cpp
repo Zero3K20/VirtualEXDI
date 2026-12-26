@@ -79,6 +79,52 @@ int main() {
             CHECK(!active.armed() && wire.output.find(rsp::frame("z4,835c5b0c,2"))!=std::string::npos);
         }
         {
+            using R=exdi::Watchpoints::Result;
+            exdi::DebugWatches watches;
+            exdi::DebugContext dr;
+            Fake wire;
+            rsp::Client client(wire);
+            auto reply=[&](const char* status){wire.input+="+"+rsp::frame(status);};
+            dr.address[0]=0x835c5b0d;
+            dr.dr7=0x10401;
+            reply("OK");
+            CHECK(watches.set(client,dr)==R::Ok);
+            CHECK(wire.output==rsp::frame("Z2,835c5b0d,1")+"+");
+            CHECK(watches.hit("T05thread:01;",false) && (watches.get().dr6&15)==1);
+            CHECK(!watches.hit("T05thread:01;",true) && !(watches.get().dr6&15));
+            CHECK(watches.hit("T05watch:835c5b0d;",true) && (watches.get().dr6&15)==1);
+            CHECK(!watches.hit("T05swbreak:;",false) && !(watches.get().dr6&15));
+            CHECK(watches.set(client,dr)==R::Ok && !(watches.get().dr6&15));
+            const exdi::WatchSpec same{dr.address[0],1,false};
+            CHECK(watches.change(client,same,true)==R::Ok && watches.available()==3);
+            CHECK(watches.set(client,{})==R::Ok && watches.armed());
+            CHECK(wire.output==rsp::frame("Z2,835c5b0d,1")+"+");
+            reply("OK");
+            CHECK(watches.change(client,same,false)==R::Ok && !watches.armed());
+            CHECK(wire.output.find(rsp::frame("z2,835c5b0d,1"))!=std::string::npos);
+            dr.dr7=0x50402;
+            CHECK(watches.set(client,dr)==R::Invalid);
+            dr.dr7=0x401;
+            CHECK(watches.set(client,dr)==R::Invalid);
+            dr.address[2]=0x80400004;dr.dr7=0x0f000420;
+            reply("OK");
+            CHECK(watches.set(client,dr)==R::Ok && watches.available()==3);
+            CHECK(wire.output.find(rsp::frame("Z4,80400004,4"))!=std::string::npos);
+            CHECK(watches.hit("T05awatch:80400005;",false) && (watches.get().dr6&15)==4);
+            dr.address[2]+=4;
+            reply("OK");reply("E22");reply("OK");
+            CHECK(watches.set(client,dr)==R::Rejected && watches.get().address[2]==0x80400004);
+            CHECK(watches.available()==3);
+            dr.address[2]-=4;dr.dr7|=0x10001;
+            reply("OK");
+            CHECK(watches.set(client,dr)==R::Ok && watches.available()==2);
+            CHECK(watches.hit("T05thread:01;",false) && !(watches.get().dr6&15));
+            CHECK(watches.hit("T05watch:835c5b0d;",false) && (watches.get().dr6&15)==1);
+            reply("OK");reply("OK");
+            watches.clear(client);
+            CHECK(!watches.armed() && watches.get().dr7==0x400);
+        }
+        {
             using namespace autolaunch;
             CHECK(matches(L"TCP",L"Gdb",L"1234",1234));
             CHECK(matches(L"tcp",L"GDB",L"65535",65535));
@@ -238,7 +284,9 @@ int main() {
             server.requestSymbols(true);
             CHECK(proxy.takeSymbols());
             server.signalWatch(true);
-            CHECK(proxy.pendingWatch() && !proxy.pendingBugCheck());
+            CHECK(proxy.pendingWatch()==1 && !proxy.pendingBugCheck());
+            server.signalWatch(true,true);
+            CHECK(proxy.pendingWatch()==2 && proxy.pendingWatch()==2);
             proxy.signalWatch(false);
             CHECK(!server.pendingWatch());
             server.signalBugCheck(0xdeadbeef);
@@ -725,7 +773,13 @@ int main() {
                 watch={};writes=0;memory[flag]=1;
                 CHECK(poll()==Result::Cleared && memory[flag]==0 && writes==1);
                 CHECK(poll()==Result::Present && writes==1);
+                CHECK(!watch.needsValidation(load));
+                CHECK(watch.needsValidation([](uint32_t,void*,uint32_t){return false;}));
                 memory[flag]=1;
+                CHECK(watch.needsValidation(load) && writes==1);
+                memory[enabled]=0;
+                CHECK(poll()==Result::Disabled && writes==1);
+                memory[enabled]=1;
                 CHECK(poll()==Result::Cleared && writes==2);
                 CHECK(poll(true)==Result::Restored && memory[flag]==1 && writes==3);
                 CHECK(poll(true)==Result::Restored && writes==3);
@@ -1610,7 +1664,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: x86 DR contexts, data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
