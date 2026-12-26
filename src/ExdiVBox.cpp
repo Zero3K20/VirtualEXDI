@@ -1,4 +1,4 @@
-// ExdiVBox 0.3.47: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
+// ExdiVBox 0.3.48: diagnostic legacy EXDI 1.0 COM server backed by the verified GDB/RSP transport.
 #include "GdbBackend.h"
 #include "SurrogateWatch.h"
 #include "ExdiLegacyAbi.h"
@@ -45,11 +45,15 @@ static HRESULT exdiReadFailure(HRESULT hr) {
     return FAILED(hr) ? EXDI_E_ACCESSVIOLATION : hr;
 }
 
+#include "DataBreakpoints.h"
+
 class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86ExContext {
     volatile LONG refs=1;
     exdi::ServerLifetime lifetime;
     std::shared_ptr<GdbBackend> transport;
     GdbBackend& vbox;
+    std::mutex dataGate;
+    DataList dataBreakpoints;
     ComRef<IeXdiClientNotifyRunChg> runListener;
     ComRef<IeXdiClientNotifyMemChg> memListener;
     bool x64;
@@ -117,7 +121,7 @@ public:
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
         p->szTargetName=taskString(L"VirtualBox x86 guest");
-        p->szProbeName=taskString(L"ExdiVBox 0.3.47 legacy EXDI / GDB-RSP");
+        p->szProbeName=taskString(L"ExdiVBox 0.3.48 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
@@ -152,7 +156,7 @@ public:
         hr=vbox.runStatus(running,failed,userStop,ip,*exceptionCode);if(FAILED(hr))return hr;
         if(failed){*status=rsError;*reason=hrUnknown;return S_OK;}
         *status=running?rsRunning:rsHalted;
-        *reason=running?hrNone:(userStop?hrUser:(stepTrap?hrStep:hrException));
+        *reason=running?hrNone:(userStop?hrUser:(vbox.lastWatchStop()?hrBp:(stepTrap?hrStep:hrException)));
         *pc=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
         wchar_t m[160];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::GetRunStatus %s PC=0x%08lX",running?L"running":L"halted",static_cast<unsigned long>(static_cast<DWORD>(ip)));trace(m);return S_OK;
     )}
@@ -184,7 +188,7 @@ public:
         IeXdiClientNotifyRunChg* listener=runListener.get();
         if(listener){
             listener->AddRef();
-            HRESULT notified=listener->NotifyRunStateChange(rsHalted,userStop?hrUser:hrException,
+            HRESULT notified=listener->NotifyRunStateChange(rsHalted,userStop?hrUser:(vbox.lastWatchStop()?hrBp:hrException),
                 static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip)),exception);
             listener->Release();
             trace(L"IeXdiClientNotifyRunChg::NotifyRunStateChange halted",notified);
@@ -209,7 +213,7 @@ public:
         ComRef<IeXdiClientNotifyRunChg> listener;
         listener=runListener.get();
         if(listener){
-            HRESULT notified=listener->NotifyRunStateChange(rsHalted,trap?hrStep:hrException,
+            HRESULT notified=listener->NotifyRunStateChange(rsHalted,vbox.lastWatchStop()?hrBp:(trap?hrStep:hrException),
                 static_cast<ADDRESS_TYPE>(static_cast<DWORD>(pc)),0);
             trace(L"Step state notification",notified);
         }
@@ -226,17 +230,75 @@ public:
         return EXDI_E_NOTIMPL;
     }
     API Reboot() override {return EXDI_E_NOTIMPL;}
-    API GetBpSupport(BREAKPOINT_SUPPORT_TYPE* p) override {if(!p)return E_POINTER;ZeroMemory(p,sizeof(*p));return S_OK;}
+    API GetBpSupport(BREAKPOINT_SUPPORT_TYPE* p) override {
+        if(!p)return E_POINTER;
+        ZeroMemory(p,sizeof(*p));
+        if(!x64)p->fDataBpSupported=p->fDataBpDataWidthSpecifiable=p->fDataBpReadWriteSpecifiable=TRUE;
+        return S_OK;
+    }
     API GetNbCodeBpAvail(DWORD* hw,DWORD* sw) override {if(!hw||!sw)return E_POINTER;*hw=*sw=0;return S_OK;}
-    API GetNbDataBpAvail(DWORD* n) override {if(!n)return E_POINTER;*n=0;return S_OK;}
+    API GetNbDataBpAvail(DWORD* n) override {GUARDED(if(!n)return E_POINTER;*n=x64?0:vbox.freeWatchpoints();return S_OK;)}
     API AddCodeBreakpoint(ADDRESS_TYPE,CBP_KIND,MEM_TYPE,DWORD,DWORD,IeXdiCodeBreakpoint** p) override {if(p)*p=nullptr;trace(L"AddCodeBreakpoint unsupported",EXDI_E_NOTIMPL);return EXDI_E_NOTIMPL;}
     API DelCodeBreakpoint(IeXdiCodeBreakpoint*) override {return EXDI_E_NOTIMPL;}
-    API AddDataBreakpoint(ADDRESS_TYPE,ADDRESS_TYPE,DWORD,DWORD,BYTE,MEM_TYPE,BYTE,DATA_ACCESS_TYPE,DWORD,IeXdiDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
-    API DelDataBreakpoint(IeXdiDataBreakpoint*) override {return EXDI_E_NOTIMPL;}
+    API AddDataBreakpoint(ADDRESS_TYPE address,ADDRESS_TYPE mask,DWORD data,DWORD dataMask,
+        BYTE width,MEM_TYPE type,BYTE space,DATA_ACCESS_TYPE access,DWORD bypass,IeXdiDataBreakpoint** out) override {GUARDED(
+        if(!out)return E_POINTER;
+        *out=nullptr;
+        traceAscii("AddDataBreakpoint address=0x"+rsp::hex(address)+" width="+std::to_string(width)+
+                   " access="+std::to_string(access)+" addressMask=0x"+rsp::hex(mask)+
+                   " dataMask=0x"+rsp::hex(dataMask)+" space="+std::to_string(space)+" bypass="+std::to_string(bypass));
+        if(x64 || type!=mtVirtual || space || bypass || (access!=daWrite && access!=daBoth) ||
+           (mask && mask!=-1 && mask!=0xffffffffLL) || dataMask)return EXDI_E_NOTIMPL;
+        exdi::WatchSpec spec;
+        if(!exdi::normalizeX86Address(address,spec.address))return E_INVALIDARG;
+        spec.access=access==daBoth;
+        switch(width){
+            case 1: case 2: case 4: spec.bytes=width;break;
+            case 8: case 16: case 32: spec.bytes=width/8;break;
+            default:return E_INVALIDARG;
+        }
+        if(!spec.valid())return E_INVALIDARG;
+        HRESULT hr=ready();if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(dataGate);
+        auto bp=std::shared_ptr<DataBreakpoint>(new DataBreakpoint(transport,spec,address,mask,width,data,dataMask),
+                                                [](DataBreakpoint* p){p->Release();});
+        dataBreakpoints.push_back(bp);
+        hr=bp->SetState(TRUE,FALSE);
+        if(FAILED(hr)){dataBreakpoints.pop_back();return hr;}
+        bp->AddRef();*out=bp.get();return S_OK;
+    )}
+    API DelDataBreakpoint(IeXdiDataBreakpoint* bp) override {GUARDED(
+        if(!bp)return E_POINTER;
+        std::lock_guard<std::mutex> lock(dataGate);
+        for(auto it=dataBreakpoints.begin();it!=dataBreakpoints.end();++it){
+            if(it->get()!=bp)continue;
+            HRESULT hr=(*it)->change(false,true);
+            if(SUCCEEDED(hr))dataBreakpoints.erase(it);
+            return hr;
+        }
+        return E_INVALIDARG;
+    )}
+    HRESULT enumerateData(uint32_t first,uint32_t last,IeXdiEnumDataBreakpoint** out){GUARDED(
+        if(!out)return E_POINTER;
+        *out=nullptr;
+        if(first>last)return E_INVALIDARG;
+        std::lock_guard<std::mutex> lock(dataGate);
+        DataList list;
+        for(auto& bp:dataBreakpoints)
+            if(bp->spec.address>=first && bp->spec.address<=last)list.push_back(bp);
+        *out=new DataEnumerator(std::move(list));
+        return S_OK;
+    )}
     API EnumAllCodeBreakpoints(IeXdiEnumCodeBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
-    API EnumAllDataBreakpoints(IeXdiEnumDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API EnumAllDataBreakpoints(IeXdiEnumDataBreakpoint** p) override {return enumerateData(0,UINT32_MAX,p);}
     API EnumCodeBreakpointsInAddrRange(ADDRESS_TYPE,ADDRESS_TYPE,IeXdiEnumCodeBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
-    API EnumDataBreakpointsInAddrRange(ADDRESS_TYPE,ADDRESS_TYPE,IeXdiEnumDataBreakpoint** p) override {if(p)*p=nullptr;return EXDI_E_NOTIMPL;}
+    API EnumDataBreakpointsInAddrRange(ADDRESS_TYPE a,ADDRESS_TYPE b,IeXdiEnumDataBreakpoint** p) override {
+        if(!p)return E_POINTER;
+        *p=nullptr;
+        uint32_t first=0,last=0;
+        if(!exdi::normalizeX86Address(a,first) || !exdi::normalizeX86Address(b,last))return E_INVALIDARG;
+        return enumerateData(first,last,p);
+    }
     API StartNotifyingRunChg(IeXdiClientNotifyRunChg* p,DWORD* cookie) override {if(!p||!cookie)return E_POINTER;*cookie=0;if(runListener)return E_FAIL;runListener=p;*cookie=1;trace(L"Run-state listener registered");return S_OK;}
     API StopNotifyingRunChg(DWORD cookie) override {if(cookie!=1)return E_INVALIDARG;runListener.Release();trace(L"Run-state listener unregistered");return S_OK;}
 
@@ -720,7 +782,7 @@ static HRESULT registerClass(const std::wstring& id){
     const auto appPath=L"Software\\Classes\\AppID\\"+id;
     wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,keyPath.c_str(),0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
-    r=setStr(key,nullptr,L"ExdiVBox 0.3.47 Legacy EXDI");
+    r=setStr(key,nullptr,L"ExdiVBox 0.3.48 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
     // this in-proc DLL for COM surrogate activation and marshal its interfaces
     // with the companion ExdiVBoxProxy.dll.
