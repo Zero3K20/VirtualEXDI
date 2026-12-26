@@ -12,6 +12,7 @@
 #include <thread>
 #include <chrono>
 #include "PrintChannel.h"
+#include "AutoLog.h"
 #include "KdRetrySymbols.h"
 
 inline std::wstring env(const wchar_t* key){
@@ -35,7 +36,13 @@ inline bool wideToUtf8(const std::wstring& input,std::string& output){
 }
 inline void trace(const wchar_t* msg,HRESULT hr=S_OK) noexcept {
     wchar_t line[768];_snwprintf_s(line,_countof(line),_TRUNCATE,L"ExdiVBox [%lu] %s : 0x%08lX\r\n",GetCurrentProcessId(),msg,static_cast<unsigned long>(hr));OutputDebugStringW(line);
-    try {auto path=env(L"EXDIVBOX_LOG");if(path.empty())return;HANDLE h=CreateFileW(path.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return;char utf8[3072];int n=WideCharToMultiByte(CP_UTF8,0,line,-1,utf8,sizeof(utf8),nullptr,nullptr);DWORD wrote;if(n>1)WriteFile(h,utf8,n-1,&wrote,nullptr);CloseHandle(h);}catch(...){}
+    try {
+        char utf8[3072];
+        int n=WideCharToMultiByte(CP_UTF8,0,line,-1,utf8,sizeof(utf8),nullptr,nullptr);
+        if(n<=1 || exdi::autoLog.write(utf8,n-1))return;
+        auto path=env(L"EXDIVBOX_LOG");
+        if(!path.empty())exdi::appendLog(path,utf8,n-1);
+    }catch(...){}
 }
 inline void traceAscii(const std::string& s,HRESULT hr=S_OK){std::wstring w(s.begin(),s.end());trace(w.c_str(),hr);}
 template<class T> class ComRef {
@@ -170,9 +177,12 @@ class GdbBackend {
         auto nextCheck=std::chrono::steady_clock::now();
         auto nextRetry=nextCheck;
         auto nextDescriptor=nextCheck;
+        auto checkDelivery=nextCheck;
+        bool waiting=false,quiet=false;
+        bool sampled=false,published=false,overwritten=false,retrying=false;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
-              && stream.idle(prints.ready()?(std::min)(poller.delay,50u):20u)) {
+              && stream.idle(prints.pollDelay(poller.delay))) {
             try {
                 const auto now=std::chrono::steady_clock::now();
                 // Only the run worker owns RSP receives. Retry the standard
@@ -220,7 +230,14 @@ class GdbBackend {
                     nextRetry=now+std::chrono::milliseconds(retries.done?150:50);
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
                 }
-                if(!prints.ready())continue;
+                if(!prints.ready()) {
+                    if(waiting && now>=checkDelivery) {
+                        trace(L"KdPrint batch still awaiting proxy acknowledgement after 2 seconds");
+                        waiting=false;
+                    }
+                    continue;
+                }
+                waiting=false;
                 auto cursor=prints.previous();
                 std::string data;
                 bool lost=false;
@@ -231,8 +248,34 @@ class GdbBackend {
                 if(missing!=poller.kernelMissing)
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
                                                L"KdPrint guest kernel rediscovered");
+                if(result==exdi::PrintPoller::Result::Retry) {
+                    if(!retrying)trace(L"KdPrint sample unavailable, retrying");
+                    retrying=true;
+                    continue;
+                }
+                if(!sampled || retrying) {
+                    traceAscii("KdPrint sample base=0x"+rsp::hex(cursor.base)+
+                               " size="+std::to_string(cursor.size)+" write=0x"+rsp::hex(cursor.write)+
+                               " wraps="+std::to_string(cursor.wraps)+" bytes="+std::to_string(data.size()));
+                    checkDelivery=now+std::chrono::seconds(10);
+                    quiet=false;
+                    sampled=true;
+                    retrying=false;
+                }
+                if(!published && !quiet && sampled && now>=checkDelivery && data.empty()) {
+                    trace(L"KdPrint polling active, no new bytes observed");
+                    quiet=true;
+                }
                 if(result==exdi::PrintPoller::Result::Publish) {
                     prints.send(cursor,data,lost);
+                    waiting=true;
+                    checkDelivery=now+std::chrono::seconds(2);
+                    if(!published && !data.empty()) {
+                        traceAscii("KdPrint published bytes="+std::to_string(data.size()));
+                        published=true;
+                    }
+                    if(lost && !overwritten)trace(L"KdPrint earlier bytes lost or buffer reset");
+                    overwritten=lost;
                     if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
@@ -452,7 +495,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.41: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.44: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;

@@ -77,6 +77,24 @@ int main() {
             CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444917}")==-1);
             CHECK(exdi::sessionSlot(L"{7B5DCA3C-97FC-460D-8B27-425658444901}x")==-1);
             CHECK(exdi::sessionSlot(L"{7b5dca3c-97fc-460d-8b27-425658444901}")==1);
+            exdi::LaunchInfo log{};
+            log.route={77,51,1234};
+            log.setName(L"Windows 7");
+            CHECK(log.name()==L"Windows 7" && log.stem()==L"ExdiVBox-Windows 7-1234-77");
+            CHECK(static_cast<const void*>(&log)==static_cast<const void*>(&log.route));
+            const auto original=log.stem();
+            log.route.birth++;
+            CHECK(log.stem()!=original);
+            log.route.birth--;
+            log.route.port++;
+            CHECK(log.stem()!=original);
+            log.setName(L"Test: \\VM/\"<>|?*\n\u03b1");
+            CHECK(log.stem().find_first_of(L":\\/\"<>|?*\n")==std::wstring::npos);
+            CHECK(log.name().find(L"\u03b1")!=std::wstring::npos);
+            log.setName(std::wstring(600,L'x'));
+            CHECK(log.name().size()==511 && log.stem().size()<100);
+            log.setName(L"");
+            CHECK(log.name()==L"VM-51");
             const exdi::SessionRoute first{12,111,1234},second{13,222,1235};
             CHECK(first.matches(111,12) && second.matches(222,13));
             CHECK(!first.matches(222,13) && !second.matches(222,14));
@@ -161,6 +179,22 @@ int main() {
             server.publishKernel(0x80800000,0x82a01000);
             CHECK(!proxy.discoveryDeferred());
             CHECK(proxy.pcrBase()==0x82a01000);
+            // After the kernel is published, a pending batch must not inherit
+            // the slower wait used when only the crash monitor is active.
+            CHECK(server.pollDelay(5)==20);
+            proxy.start({});
+            CHECK(server.pollDelay(30)==30 && server.pollDelay(250)==50);
+            const exdi::PrintCursor win7{0x837bc000,4096,0x837bc0e5,0};
+            server.send(win7,"driver message",false);
+            CHECK(!server.ready() && server.pollDelay(30)==2);
+            exdi::PrintCursor received;
+            std::string text;
+            bool lost=false;
+            CHECK(proxy.receive(received,text,lost) && received.write==win7.write);
+            CHECK(text=="driver message" && !lost && server.ready());
+            CHECK(server.pollDelay(2)==2);
+            server.unavailable();
+            CHECK(server.pollDelay(2)==20);
             CHECK(!proxy.symbolsPending());
             server.requestSymbols(true);
             CHECK(proxy.symbolsPending() && proxy.takeSymbols());
@@ -361,6 +395,21 @@ int main() {
             std::string text("A\0B\x1b%s\r\n",8);
             exdi::cleanPrint(text);
             CHECK(text=="A B %s\r\n");
+            text+="partial";
+            text.append(600,'x');
+            size_t offset=0;
+            std::string shown;
+            CHECK(!exdi::emitPrint(text,offset,[&](const char* chunk,bool flush) {
+                if (!flush) return false;
+                shown+=chunk;
+                return true;
+            }));
+            CHECK(offset==8 && shown=="A B %s\r\n");
+            CHECK(exdi::emitPrint(text,offset,[&](const char* chunk,bool) {
+                shown+=chunk;
+                return true;
+            }));
+            CHECK(offset==text.size() && shown==text);
         }
         uint32_t guestAddress = 0;
         CHECK(exdi::normalizeX86Address(0x00000000802b6067ULL, guestAddress) &&

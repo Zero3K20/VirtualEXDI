@@ -12,6 +12,7 @@
 #include <vector>
 #include "ProxyStartup.h"
 #include "KernelOutput.h"
+#include "AutoLog.h"
 
 extern "C" HRESULT STDAPICALLTYPE ExdiMidlGetClassObject(REFCLSID, REFIID, void**);
 
@@ -49,6 +50,7 @@ void logResult(const char* message, HRESULT hr=S_OK) {
         static_cast<unsigned long>(hr));
     if (n<=0) return;
     OutputDebugStringA(line);
+    if(exdi::autoLog.write(line,static_cast<DWORD>(n)))return;
     wchar_t path[MAX_PATH]{};
     DWORD size=sizeof(path);
     if (RegGetValueW(HKEY_LOCAL_MACHINE,settings,L"EXDIVBOX_LOG",RRF_RT_REG_SZ,
@@ -214,7 +216,7 @@ class StartupEvents final : public DebugBaseEventCallbacks {
         return DEBUG_STATUS_GO;
     }
 public:
-    StartupEvents(ULONGLONG tick,IDebugControl* ctl,unsigned slot):start(tick),control(ctl),output(slot) { control->AddRef(); }
+    StartupEvents(ULONGLONG tick,IDebugControl* ctl,unsigned slot):start(tick),control(ctl),output(slot,logResult) { control->AddRef(); }
     ~StartupEvents() { control->Release(); }
     exdi::KernelOutput output;
     exdi::ProxyStartup state;
@@ -333,9 +335,11 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     if (startup) logResult("Waiting for EXDI kernel image event");
     if (output.active()) logResult("Kernel output monitor enabled");
     bool identified=false;
+    ULONGLONG statusDeadline=0;
     while (!events->ended) {
         hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? 5 : 100);
-        if (FAILED(hr) || events->ended) break;
+        if (FAILED(hr)) { logResult("DispatchCallbacks failed",hr); break; }
+        if (events->ended) break;
         const auto elapsed=GetTickCount64()-start;
         if (startup && (events->state.finished() || elapsed>=exdi::ProxyStartup::timeoutMs)) {
             if (events->early) awaitingRun=true;
@@ -343,10 +347,18 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             startup=false;
         }
         ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
-        if (control->GetExecutionStatus(&status)!=S_OK) {
-            if ((connected && !startup && !awaitingRun) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
+        hr=control->GetExecutionStatus(&status);
+        if (hr!=S_OK) {
+            if (connected && !startup && !awaitingRun) {
+                if (!statusDeadline) {
+                    logResult("GetExecutionStatus failed, retrying",hr);
+                    statusDeadline=elapsed+2000;
+                }
+                if (elapsed>=statusDeadline) break;
+            } else if (elapsed>=exdi::ProxyStartup::timeoutMs) break;
             continue;
         }
+        statusDeadline=0;
         if (status==DEBUG_STATUS_NO_DEBUGGEE) {
             if ((connected && !startup && !awaitingRun) || elapsed>=exdi::ProxyStartup::timeoutMs) break;
             continue;
@@ -437,6 +449,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
         events->state.cancel();
         startup=false;
     }
+    if (output.active()) logResult("Kernel output monitor stopped",hr);
     const HRESULT removed=client->SetEventCallbacks(nullptr);
     events->Release();
     if (removed!=S_OK) {
@@ -451,6 +464,8 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
 
 DWORD WINAPI worker(void* context) {
     const ULONGLONG start=GetTickCount64();
+    unsigned slot=0;
+    if(eligibleHost(true,&slot))exdi::autoLog.select(slot);
     HMODULE engine=nullptr;
     if (GetModuleHandleExW(0,L"dbgeng.dll",&engine)) {
         auto create=reinterpret_cast<decltype(&DebugCreate)>(GetProcAddress(engine,"DebugCreate"));

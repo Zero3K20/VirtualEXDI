@@ -163,6 +163,13 @@ public:
         return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->bugCheck,0,0)):0;
     }
     bool ready() const { return state()==1; }
+    unsigned pollDelay(unsigned delay) const {
+        const auto status=state();
+        if(status==1)return (std::min)(delay,50u);
+        // A pending batch is active output. Check for its acknowledgement
+        // promptly so the guest does not overwrite a small ring while we sleep.
+        return status==2 ? 2u : 20u;
+    }
     PrintCursor previous() const { return box->cursor; }
     void unavailable() { InterlockedExchange(&box->state,3); }
     void send(PrintCursor cursor,const std::string& data,bool lost) {

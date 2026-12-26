@@ -7,6 +7,7 @@
 #include <shlobj.h>
 #include "VirtualBoxApi.h"
 #include "AutoLaunch.h"
+#include "AutoLog.h"
 #include "Rsp.h"
 #include <cstring>
 #include <set>
@@ -106,7 +107,7 @@ struct Session {
 };
 
 enum class LaunchResult { Started, Full, Failed };
-LaunchResult launchVm(const std::wstring& path,const exdi::SessionRoute& target,Handle& child){
+LaunchResult launchVm(const std::wstring& path,const exdi::LaunchInfo& target,Handle& child){
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
     for(unsigned slot=1;slot<=exdi::sessionSlots;++slot){
         const auto key=exdi::routeName(slot);
@@ -119,6 +120,7 @@ LaunchResult launchVm(const std::wstring& path,const exdi::SessionRoute& target,
         if(!view)return LaunchResult::Failed;
         std::memcpy(view,&target,sizeof(target));
         UnmapViewOfFile(view);
+        exdi::startDiagnosticLog(slot,target);
         return launch(path,L"-Q "+sessionOptions(slot),mapping.h,&child)?LaunchResult::Started:LaunchResult::Failed;
     }
     return LaunchResult::Full;
@@ -187,13 +189,18 @@ std::wstring extra(IDispatch* vm,const wchar_t* key){
     return value;
 }
 
-unsigned configured(DWORD pid){
+unsigned configured(DWORD pid,exdi::LaunchInfo& info){
     using namespace vboxapi;
     DispatchRef client,box,vm;
     if(FAILED(createClient(client,box)) || FAILED(machineByPid(box.get(),pid,vm)) ||
        !ownsConnection(vm.get(),pid))return 0;
     const auto port=extra(vm.get(),L"VBoxInternal/DBGC/gdb/Port");
     const unsigned number=portNumber(port);
+    VARIANT label{};
+    if(SUCCEEDED(invoke(vm.get(),L"name",DISPATCH_PROPERTYGET,&label)) &&
+       label.vt==VT_BSTR && label.bstrVal)
+        info.setName(std::wstring(label.bstrVal,SysStringLen(label.bstrVal)));
+    VariantClear(&label);
     return matches(extra(vm.get(),L"VBoxInternal/DBGC/gdb/Provider"),
                    extra(vm.get(),L"VBoxInternal/DBGC/gdb/StubType"),port,number)?number:0;
 }
@@ -240,7 +247,10 @@ int watch(const std::wstring& debugger){
             if(!started)continue;
             auto& boot=boots[pid];
             if(boot.handled && boot.created==started)continue;
-            const auto port=configured(pid);
+            exdi::LaunchInfo info{};
+            const auto port=configured(pid,info);
+            info.route={started,pid,port};
+            if(!info.vm[0])info.setName(info.name());
             auto found=endpoints.find(port);
             if(!port || found==endpoints.end() || found->second.owner!=pid ||
                !boot.observe(found->second,started)){
@@ -260,7 +270,7 @@ int watch(const std::wstring& debugger){
                 sessions.pop_back();
                 continue;
             }
-            const auto result=launchVm(debugger,{started,pid,port},session.debugger);
+            const auto result=launchVm(debugger,info,session.debugger);
             if(result!=LaunchResult::Started)sessions.pop_back();
             boot.handled=result!=LaunchResult::Full;
             if(result==LaunchResult::Failed)
