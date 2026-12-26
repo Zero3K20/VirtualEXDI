@@ -1,14 +1,46 @@
 #pragma once
 #include "KdVersion.h"
 #include <array>
+#include <string>
+#include <cstdio>
 #include <cstring>
 
 namespace exdi {
 // A PDB path supplied by the guest is never used on the host. Only the
-// RSDS identifier (GUID and age) is needed to match a local ntoskrnl.pdb.
+// RSDS identifier (GUID and age) is needed to match a local kernel PDB.
 struct RetryImage {
     uint32_t base=0,size=0;
     std::array<uint8_t,20> id{};
+    uint16_t build=0;
+    uint32_t sectionTable=0,sections=0;
+    std::string symbolKey() const {
+        // RSDS serializes the GUID's first three fields little endian.
+        std::string result;
+        for(auto i:{3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15}){
+            const char* hex="0123456789ABCDEF";
+            result+=hex[id[i]>>4];
+            result+=hex[id[i]&15];
+        }
+        char age[9]{};
+        uint32_t value=0;
+        std::memcpy(&value,id.data()+16,4);
+        std::snprintf(age,sizeof(age),"%X",static_cast<unsigned>(value));
+        return result+age;
+    }
+    template<class Read>
+    bool writableData(Read read,uint32_t address) const {
+        if(!sections || sections>96 || !contains(sectionTable,40*sections) ||
+           !contains(address-base,8))return false;
+        std::vector<uint8_t> headers(40*sections);
+        if(!read(base+sectionTable,headers.data(),40*sections))return false;
+        for(uint32_t i=0;i<40*sections;i+=40){
+            const auto start=kd::read32(headers,i+12),length=kd::read32(headers,i+8);
+            if(length>=8 && contains(start,length) && address-base>=start &&
+               address-base-start<=length-8)
+                return (kd::read32(headers,i+36)&0xa0000000u)==0x80000000u;
+        }
+        return false;
+    }
     bool contains(uint32_t rva,uint32_t n) const {
         return rva<size && n<=size-rva;
     }
@@ -25,6 +57,8 @@ struct RetryImage {
         if(!read(base+offset,nt.data(),176) || kd::read32(nt,0)!=0x4550 ||
            kd::read16(nt,4)!=0x14c || kd::read16(nt,20)<152 ||
            kd::read16(nt,24)!=0x10b || kd::read32(nt,116)<7)return false;
+        sections=kd::read16(nt,6);
+        sectionTable=offset+24+kd::read16(nt,20);
         size=kd::read32(nt,80);
         if(size<0x10000 || size>0x4000000 || uint64_t(base)+size>0x100000000ULL)return false;
         const auto dir=kd::read32(nt,168), count=kd::read32(nt,172);
@@ -43,6 +77,28 @@ struct RetryImage {
         return false;
     }
 };
+
+// Extract only explicit local directories and downstream cache locations.
+// Never use guest-provided filenames or contact upstream symbol servers.
+inline std::vector<std::string> retryDirectories(const std::string& paths){
+    std::vector<std::string> dirs;
+    for(size_t start=0,end=0;start<paths.size();start=end+1){
+        end=paths.find(';',start);
+        if(end==std::string::npos)end=paths.size();
+        auto dir=paths.substr(start,end-start);
+        auto sep=dir.find('*');
+        if(sep!=std::string::npos){
+            auto tag=dir.substr(0,sep);
+            for(auto& c:tag)if(c>='A' && c<='Z')c=static_cast<char>(c+32);
+            if(tag!="srv" && tag!="cache")continue;
+            dir=dir.substr(sep+1);
+            dir.resize(dir.find('*')==std::string::npos?dir.size():dir.find('*'));
+        }
+        if(dir.size()>=3 && dir[1]==':' && (dir[2]=='\\' || dir[2]=='/') &&
+           dir.find_first_of("*?",2)==std::string::npos)dirs.push_back(dir);
+    }
+    return dirs;
+}
 
 enum class RetryResult { Pending, MissingImage, MissingSymbols, Unexpected, Failed, Applied, Already };
 struct RetryWatch {
@@ -91,7 +147,8 @@ struct RetryWatch {
             return RetryResult::Pending;
         RetryImage image;
         if(!image.load(read,block.kernelBase)){cachedContext=0;version=ptr;done=true;return RetryResult::MissingImage;}
-        if(!cachedContext || version!=ptr || image.base!=cached.base ||
+        image.build=block.minorVersion;
+        if(!cachedContext || cached.build!=image.build || version!=ptr || image.base!=cached.base ||
            image.size!=cached.size || image.id!=cached.id){
             cachedContext=resolve(image,block.address);
             cached=image;
@@ -114,7 +171,8 @@ struct RetryWatch {
         RetryImage current;
         if(!kd::discoverX86VersionBlock(copy,block,data,pcr) || block.address!=version ||
            block.kernelBase!=image.base || !current.load(read,block.kernelBase) ||
-           current.id!=image.id || current.size!=image.size ||
+           current.id!=image.id || current.size!=image.size || block.minorVersion!=image.build ||
+           !current.writableData(read,context) ||
            !read(context,&count,4) || count!=20)return RetryResult::Unexpected;
         if(!write(context) || !read(context,&count,4) || count!=1)return RetryResult::Failed;
         return RetryResult::Applied;

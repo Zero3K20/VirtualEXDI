@@ -561,12 +561,21 @@ int main() {
         CHECK(version.address == 0x808973b8 && discoveredBytes == versionBlock);
 
         {
+            exdi::RetryImage win;
+            win.id={0x98,0x6d,0x77,0xc1,0xca,0xbc,0xc5,0x4a,0x83,0xc2,
+                    0x9a,0xbb,0x39,0x3b,0x59,0x0f,2,0,0,0};
+            CHECK(win.symbolKey()=="C1776D98BCCA4AC583C29ABB393B590F2");
+            const auto dirs=exdi::retryDirectories(
+                R"(D:\pdb;srv*C:\symbols*https://example.org;SRV*\\remote\s;cache*E:\cache;srv**https://example.org)");
+            CHECK(dirs.size()==3 && dirs[0]=="D:\\pdb" && dirs[1]=="C:\\symbols" && dirs[2]=="E:\\cache");
             using R=exdi::RetryResult;
             constexpr uint32_t base=0x80800000, pcr=kd::X86_PCR_ADDRESS;
             constexpr uint32_t address=base+0x3000;
             std::vector<uint8_t> image(0x4000);
             auto set=[&](size_t offset,uint32_t v){std::memcpy(image.data()+offset,&v,4);};
             set(0,0x5a4d); set(60,0x80); set(0x80,0x4550); set(0x84,0x14c);
+            set(0x84,0x1014c);
+            set(0x178+8,0x1000); set(0x178+12,0x3000); set(0x178+36,0xc0000040);
             set(0x80+20,224); set(0x80+24,0x10b); set(0x80+80,0x26d000);
             set(0x80+116,16); set(0x80+168,0x400); set(0x80+172,28);
             set(0x40c,2); set(0x410,36); set(0x414,0x600);
@@ -591,6 +600,12 @@ int main() {
                 CHECK(a==address);
                 ++writes; image[0x3000]=1; return true;
             };
+            set(0x178+36,0xe0000040);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::Unexpected && !writes);
+            set(0x178+36,0x40000040);
+            CHECK(exdi::RetryWatch{}.check(pcr,read,resolve,write)==R::Unexpected && !writes);
+            set(0x178+36,0xc0000040);
+            lookups=0;
             exdi::RetryWatch watch;
             CHECK(watch.check(pcr,read,resolve,write)==R::Applied);
             CHECK(image[0x3004]==1 && writes==1);

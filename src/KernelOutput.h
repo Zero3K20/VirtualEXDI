@@ -219,7 +219,20 @@ public:
         IDebugSymbols* symbols=nullptr;
         if(client->QueryInterface(__uuidof(IDebugSymbols),reinterpret_cast<void**>(&symbols))!=S_OK)return;
         char paths[4096]{};
-        if(symbols->GetSymbolPath(paths,sizeof(paths),nullptr)==S_OK)channel.publishPaths(paths);
+        if(symbols->GetSymbolPath(paths,sizeof(paths),nullptr)==S_OK){
+            std::string search=paths;
+            char exe[4096]{};
+            const auto length=GetModuleFileNameA(nullptr,exe,sizeof(exe));
+            if(length && length<sizeof(exe)){
+                std::string host(exe,length);
+                const auto slash=host.rfind('\\');
+                if(slash!=std::string::npos && host.find(';')==std::string::npos){
+                    const auto cache=host.substr(0,slash)+"\\sym";
+                    if(search.size()+1+cache.size()<sizeof(paths))search+=";"+cache;
+                }
+            }
+            channel.publishPaths(search.c_str());
+        }
         symbols->Release();
     }
     void recordPath(ResumePath path) {

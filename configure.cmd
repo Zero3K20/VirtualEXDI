@@ -70,9 +70,9 @@ echo Experimental x86 KD presence emulation=%~2. Restart WinDbg to apply.
 exit /b 0
 
 :kdRetries
-if not "%~2"=="0" if not "%~2"=="1" (echo Usage: configure.cmd --kd-retries 0 or 1& exit /b 2)
+if not "%~2"=="0" if not "%~2"=="1" if not "%~2"=="2" (echo Usage: configure.cmd --kd-retries 0, 1 or 2& exit /b 2)
 call :setSetting EXDIVBOX_KD_RETRIES "%~2" || exit /b 1
-echo ReactOS KD retry reduction=%~2. Restart WinDbg to apply.
+echo KD retry mode=%~2. Restart WinDbg to apply.
 exit /b 0
 
 :autoResume

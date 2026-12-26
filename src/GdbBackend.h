@@ -156,13 +156,19 @@ class GdbBackend {
         } catch(...) {return PresenceResult::Failed;}
     }
     exdi::RetryWatch retries;
-    bool retryEnabled=false;
+    bool retryEnabled=false,windowsRetries=false;
+    ULONGLONG retrySymbolsAt=0;
     template<class Read>
     void reduceRetries(Read read) noexcept {
         if(!retryEnabled || !prints.hasPaths())return;
+        if(retrySymbolsAt){
+            if(GetTickCount64()<retrySymbolsAt)return;
+            retrySymbolsAt=0;
+            retries.done=false;
+        }
         try {
             auto resolve=[&](const exdi::RetryImage& image,uint32_t version){
-                return exdi::retrySymbol(image,version,prints.symbolPaths());
+                return exdi::retrySymbol(image,version,prints.symbolPaths(),windowsRetries);
             };
             auto write=[this](uint32_t address,bool monitor,bool& rejected){
                 std::lock_guard<std::mutex> guard(liveRead);
@@ -176,12 +182,19 @@ class GdbBackend {
                 return sent && client.lastStopNotification().empty();
             };
             using R=exdi::RetryResult;
-            switch(retries.apply(guestPcr,read,resolve,write)){
-                case R::Applied: trace(L"ReactOS KdpDefaultRetries verified 20 -> 1");break;
-                case R::Already: trace(L"ReactOS KdpDefaultRetries already 1");break;
-                case R::MissingImage: trace(L"KD retries skipped: no x86 kernel RSDS");break;
-                case R::MissingSymbols: trace(L"KD retries skipped: no matching local ReactOS ntoskrnl.pdb and globals");break;
-                case R::Unexpected: trace(L"KD retries skipped: changed kernel or non-default value");break;
+            const auto result=retries.apply(guestPcr,read,resolve,write);
+            switch(result){
+                case R::Applied: trace(L"KdpDefaultRetries verified 20 -> 1");break;
+                case R::Already: trace(L"KdpDefaultRetries already 1");break;
+                case R::MissingImage:
+                case R::MissingSymbols:
+                    if(windowsRetries)retrySymbolsAt=GetTickCount64()+15000;
+                    if(result==R::MissingSymbols && windowsRetries)
+                        traceAscii("KD retry symbol key: "+retries.cached.symbolKey());
+                    trace(result==R::MissingImage?L"KD retries skipped: no readable x86 kernel RSDS":
+                        L"KD retries skipped: no eligible matching local PDB with KdVersionBlock and KdpContext");
+                    break;
+                case R::Unexpected: trace(L"KD retries skipped: changed kernel, unsuitable section or non-default value");break;
                 case R::Failed: trace(L"KD retry write or readback failed",HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));break;
                 default: break;
             }
@@ -624,7 +637,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.50: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.51: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -928,7 +941,10 @@ public:
         prints.signalWatch(false);
         interruptPending=false;
         if(prints.attachStop()==exdi::AttachStop::Initial && !x64 && prints.debuggerPid()){
-            retryEnabled=env(L"EXDIVBOX_KD_RETRIES")!=L"0";
+            const auto mode=env(L"EXDIVBOX_KD_RETRIES");
+            retryEnabled=mode!=L"0";
+            windowsRetries=mode==L"2";
+            if(windowsRetries)trace(L"Experimental Windows x86 KD retry reduction enabled");
             if(retryEnabled && prints.kernelBase() && !crashStop.valid()){
                 if(!prints.hasPaths())trace(L"KD retries waiting for WinDbg symbol path");
                 reduceRetries([this](uint32_t addr,void* dest,uint32_t n){
