@@ -86,7 +86,7 @@ DWORD WINAPI waitForDebugger(void* context) {
     if (result==WAIT_OBJECT_0) {
         // COM may still own a server when the surrogate grace period ends.
         // Hold a strong reference only for cleanup, never while waiting.
-        if(auto backend=wait->backend.lock())backend->disconnectPresence();
+        if(auto backend=wait->backend.lock())backend->disconnectBreakpoints();
         // Let COM finish its normal disconnect first. Never scan for or
         // terminate other processes. The only fallback target is this host.
         Sleep(1500);
