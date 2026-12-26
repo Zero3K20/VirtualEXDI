@@ -404,13 +404,26 @@ int main() {
             CHECK(server.pollDelay(30)==30 && server.pollDelay(250)==50);
             const exdi::PrintCursor win7{0x837bc000,4096,0x837bc0e5,0};
             server.send(win7,"driver message",false);
-            CHECK(!server.ready() && server.pollDelay(30)==2);
+            CHECK(server.ready() && server.pollDelay(0)==0);
             exdi::PrintCursor received;
             std::string text;
             bool lost=false;
             CHECK(proxy.receive(received,text,lost) && received.write==win7.write);
             CHECK(text=="driver message" && !lost && server.ready());
             CHECK(server.pollDelay(2)==2);
+            for(unsigned cycle=0;cycle<12;++cycle){
+                auto pos=win7;
+                for(unsigned i=0;i<4;++i){
+                    ++pos.write;
+                    CHECK(server.ready());
+                    server.send(pos,std::to_string(i),i==2 && cycle==0);
+                }
+                CHECK(!server.ready() && server.pollDelay(0)==1);
+                server.send(win7,"overflow",false);
+                CHECK(proxy.receive(received,text,lost) && text=="0123");
+                CHECK(received.write==pos.write && lost==(cycle==0) && server.ready());
+                CHECK(server.previous().write==pos.write);
+            }
             server.unavailable();
             CHECK(server.pollDelay(2)==20);
             CHECK(!proxy.symbolsPending());
@@ -604,7 +617,8 @@ int main() {
             CHECK(!exdi::collectPrint(last,{base,8,base+2,1},failed,data,lost));
             CHECK(data.empty() && last.write==base+7);
             CHECK(collect(2,1) && data=="hij" && !lost);
-            CHECK(collect(2,2) && data=="cdefghij" && !lost);
+            reads=0;
+            CHECK(collect(2,2) && data=="cdefghij" && !lost && reads==1);
             CHECK(collect(3,5) && data=="defghijc" && lost);
             CHECK(collect(2,0) && data=="ij" && lost);
             CHECK(!collect(8,0) && last.write==base+2);
@@ -986,7 +1000,7 @@ int main() {
             CHECK(poller.kernelMissing && poller.delay==250);
             store32(0x80520000,0x746f6f62);
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="boot");
-            CHECK(!poller.kernelMissing && poller.delay==2);
+            CHECK(!poller.kernelMissing && poller.delay==0);
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle && delta.empty());
             // Writer advances two bytes during a full ring snapshot.
             store32(0x8051000c,8);
@@ -1000,6 +1014,26 @@ int main() {
             live={};
             CHECK(poller.poll(advance,live,delta,dropped)==Poll::Publish);
             CHECK(dropped && delta=="otabcd");
+            // The post-copy cursor already identified two new bytes.
+            // The next pass needs only payload + verification.
+            reads=0;
+            CHECK(poller.poll(countReads,live,delta,dropped)==Poll::Publish);
+            CHECK(reads==2 && delta=="bo" && !dropped && poller.delay==0);
+            for(unsigned i=0;i<20;++i)CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle);
+            CHECK(poller.delay==10);
+            // A complete lap during a copy must not publish torn bytes or
+            // trigger a new KPCR/KDBG walk. Recover from the newer position.
+            store32(0x80510000,0x80520004);
+            auto lap=[&](uint32_t addr,void* dst,uint32_t n){
+                if(addr==0x80520002)store32(0x80510004,3);
+                return load(addr,dst,n);
+            };
+            CHECK(poller.poll(lap,live,delta,dropped)==Poll::Retry);
+            CHECK(live.write==0x80520002 && live.wraps==1 && delta.empty() && poller.delay==1);
+            reads=0;
+            CHECK(poller.poll(countReads,live,delta,dropped)==Poll::Publish);
+            CHECK(reads==2 && dropped && delta=="abcdboot" && live.wraps==3);
+            CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle && delta.empty());
             store32(0x8051000c,4096);
             store32(0x80510004,3);
             store32(0x80510000,0x80520028);
@@ -1016,6 +1050,45 @@ int main() {
             store32(block+24,0x80400000);
             memory.erase(0x80510004);
             CHECK(std::string(exdi::discoverPrint(load,c))=="KdPrintRolloverCount");
+        }
+
+        {
+            // Sustained production during each payload read, including exact
+            // page boundaries. Baseline required 30,234 reader calls.
+            constexpr uint32_t base=0x83783000,meta=base+4096;
+            exdi::PrintPoller p;
+            p.fields={meta,meta+4,meta+8,meta+12,{}};
+            exdi::PrintCursor cursor{base,4096,base,0};
+            std::string ring(4096,0), expected,actual,delta;
+            unsigned pos=0,reads=0;
+            auto append=[&](){
+                for(unsigned i=0;i<97;++i){
+                    auto ch=char('A'+pos%26);
+                    expected+=ch;ring[pos++%4096]=ch;
+                }
+            };
+            auto read=[&](uint32_t a,void* out,uint32_t n){
+                ++reads;
+                if(a==meta){
+                    uint32_t m[]={base+pos%4096,pos/4096,base,4096};
+                    CHECK(n==16);
+                    std::memcpy(out,m,16);
+                }else{
+                    CHECK(a>=base && a+n<=meta);
+                    std::memcpy(out,ring.data()+a-base,n);
+                    if((a+n-base)%4096==pos%4096)append();
+                }
+                return true;
+            };
+            append();
+            for(unsigned i=0;i<10000;++i){
+                bool lost=false;
+                auto result=p.poll(read,cursor,delta,lost);
+                CHECK(result==exdi::PrintPoller::Result::Publish && !lost);
+                actual+=delta;
+            }
+            CHECK(actual==expected.substr(0,970000));
+            CHECK(reads<21000);
         }
 
         auto makeRegs = [](bool x64) {

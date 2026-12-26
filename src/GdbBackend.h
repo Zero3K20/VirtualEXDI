@@ -196,17 +196,15 @@ class GdbBackend {
         regs.swap(snapshot);
         return S_OK;
     }
-    bool waitWithOutput(std::string& stop) {
-        exdi::PrintPoller poller;
-        poller.pcr=guestPcr;
-        auto read=[this](uint32_t addr,void* dest,uint32_t n) {
-            std::vector<uint8_t> bytes;
+    bool waitWithOutput(std::string& stop,exdi::PrintPoller& poller) {
+        std::vector<uint8_t> scratch;
+        auto read=[this,&scratch](uint32_t addr,void* dest,uint32_t n) {
             while(n) {
                 std::lock_guard<std::mutex> guard(liveRead);
                 if(interruptPending || !client.lastStopNotification().empty())return false;
                 uint32_t take=(std::min)(n,4096u-(addr&4095u));
-                if(!client.read(addr,take,bytes) || !client.lastStopNotification().empty())return false;
-                std::memcpy(dest,bytes.data(),take);
+                if(!client.read(addr,take,scratch) || !client.lastStopNotification().empty())return false;
+                std::memcpy(dest,scratch.data(),take);
                 dest=static_cast<char*>(dest)+take;
                 addr+=take;
                 n-=take;
@@ -219,7 +217,7 @@ class GdbBackend {
         auto nextDescriptor=nextCheck;
         auto checkDelivery=nextCheck;
         bool waiting=false,quiet=false;
-        bool sampled=false,published=false,retrying=false;
+        bool sampled=poller.fields.write!=0,published=sampled,retrying=false;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
               && stream.idle(prints.pollDelay(poller.delay))) {
@@ -293,7 +291,7 @@ class GdbBackend {
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
                                                L"KdPrint guest kernel rediscovered");
                 if(result==exdi::PrintPoller::Result::Retry) {
-                    retrying=true;
+                    retrying=!poller.ahead.valid();
                     continue;
                 }
                 if(!sampled || retrying) {
@@ -317,7 +315,7 @@ class GdbBackend {
                         traceAscii("KdPrint published bytes="+std::to_string(data.size()));
                         published=true;
                     }
-                    if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
+                    if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(1)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
         }
@@ -597,7 +595,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.58: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.59: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -912,8 +910,10 @@ public:
     // Only the run worker handles internal stops. Drop the execute breakpoint
     // before exposing any stop to WinDbg, including Ctrl+Break and failed steps.
     bool waitForDebuggerStop(std::string& stop){
+        exdi::PrintPoller poller;
+        poller.pcr=guestPcr;
         for(;;){
-            const bool received=waitWithOutput(stop);
+            const bool received=waitWithOutput(stop,poller);
             awaitingStop=false;
             if(!received || !userPrint.site)return received;
             const auto address=userPrint.site;
