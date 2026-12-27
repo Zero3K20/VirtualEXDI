@@ -80,7 +80,7 @@ struct LegacyPrint {
         return true;
     }
     bool stepped(uint64_t sp,const rsp::Registers& regs) const {
-        return site && regs.count("eip") && regs.at("eip")==site+length &&
+        return site && regs.count("eip") && regs.at("eip")==uint64_t(site)+length &&
                regs.count("esp") && regs.at("esp")==sp-stackBytes;
     }
 };

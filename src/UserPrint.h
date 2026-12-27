@@ -51,7 +51,7 @@ struct UserPrint {
         return true;
     }
     static bool stepped(uint32_t pc,uint64_t sp,const std::string& stop,const rsp::Registers& r){
-        return trap(stop) && r.count("eip") && r.at("eip")==pc+1 &&
+        return trap(stop) && r.count("eip") && r.at("eip")==uint64_t(pc)+1 &&
                r.count("esp") && r.at("esp")==sp-4;
     }
 };

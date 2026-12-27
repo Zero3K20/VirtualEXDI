@@ -432,6 +432,13 @@ int main() {
             CHECK(!port.ready() && !state.observe(port,3));
         }
         {
+            uint64_t decoded=0;
+            CHECK(rsp::little("ffffffffffffffff",0,8,decoded) && decoded==UINT64_MAX);
+            CHECK(!rsp::little("ffgg",0,2,decoded));
+            rsp::Registers wrapped={{"eip",0},{"esp",0x10000}};
+            CHECK(!exdi::UserPrint::stepped(UINT32_MAX,0x10004,"T05",wrapped));
+            exdi::LegacyPrint nearEnd{UINT32_MAX-1,0,2,4};
+            CHECK(!nearEnd.stepped(0x10004,wrapped));
             CHECK(rsp::hex(0)=="0" && rsp::hex(UINT64_MAX)=="ffffffffffffffff");
             constexpr uint32_t base=0x80520000,meta=base+0x1000;
             uint32_t pos=6;

@@ -87,7 +87,7 @@ template<typename Reader>
 uint32_t x86PcrFromGdt(Reader read,uint32_t base,uint32_t limit,PcrDescriptor* result=nullptr) {
     std::vector<uint8_t> descriptor;
     if (base<0x80000000u || base>0xffffffc8u || limit<0x37 || limit>0xffff ||
-        !read(base+0x30u,8,descriptor) || descriptor.size()!=8) return 0;
+        !read(uint64_t(base)+0x30u,8,descriptor) || descriptor.size()!=8) return 0;
     if ((descriptor[5]&0xfeu)!=0x92u) return 0; // present, writable ring-zero data
     PcrDescriptor d;
     d.base=read16(descriptor,2) | (uint32_t(descriptor[4])<<16) |
@@ -106,7 +106,7 @@ template<typename Reader>
 bool readPcrDescriptor(Reader read,uint32_t pcr,PcrDescriptor& result) {
     std::vector<uint8_t> bytes;
     if(pcr<0x80000000u || pcr>0xffffffc0u || (pcr&3u) ||
-       !read(pcr+0x1c,0x24,bytes) || bytes.size()!=0x24 || read32(bytes,0)!=pcr)return false;
+       !read(uint64_t(pcr)+0x1c,0x24,bytes) || bytes.size()!=0x24 || read32(bytes,0)!=pcr)return false;
     PcrDescriptor d;
     if(x86PcrFromGdt(read,read32(bytes,0x20),0xffff,&d)!=pcr)return false;
     result=d;
@@ -122,7 +122,7 @@ bool discoverX86VersionBlock(Reader read, VersionBlock& result,
     // A descriptor can point at a TEB or stale memory. Require SelfPcr
     // before following a dynamically selected KPCR.
     if (pcr!=X86_PCR_ADDRESS &&
-        (!read(pcr+0x1cu,4,pointerBytes) || pointerBytes.size()!=4 ||
+        (!read(uint64_t(pcr)+0x1cu,4,pointerBytes) || pointerBytes.size()!=4 ||
          read32(pointerBytes,0)!=pcr)) return false;
     if (!read(static_cast<uint64_t>(pcr) +
                   X86_KD_VERSION_BLOCK_OFFSET,

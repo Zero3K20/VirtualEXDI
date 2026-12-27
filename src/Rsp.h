@@ -74,7 +74,7 @@ inline bool little(const std::string& s, size_t pos, size_t bytes, uint64_t& val
     for (size_t i = 0; i < bytes; ++i) {
         int a = nibble(s[pos + i * 2]), b = nibble(s[pos + i * 2 + 1]);
         if (a < 0 || b < 0) return false;
-        v |= uint64_t(a * 16 + b) << (8 * i);
+        v |= ((static_cast<uint64_t>(a) << 4) | static_cast<uint64_t>(b)) << (8 * i);
     }
     value = v;
     return true;

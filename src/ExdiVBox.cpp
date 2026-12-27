@@ -107,7 +107,11 @@ public:
         else if(iid==__uuidof(IeXdiX86Context) && !x64) *out=static_cast<IeXdiX86Context*>(this);
         else if(iid==__uuidof(IeXdiX86ExContext) && !x64) *out=static_cast<IeXdiX86ExContext*>(this);
         HRESULT hr=*out?S_OK:E_NOINTERFACE;
-        wchar_t g[64]={},msg[128]={}; StringFromGUID2(iid,g,_countof(g)); _snwprintf_s(msg,_countof(msg),_TRUNCATE,L"Legacy QueryInterface %s",g); trace(msg,hr);
+        wchar_t g[64]{},msg[128]{};
+        if(StringFromGUID2(iid,g,_countof(g))){
+            _snwprintf_s(msg,_countof(msg),_TRUNCATE,L"Legacy QueryInterface %s",g);
+            trace(msg,hr);
+        }else trace(L"Legacy QueryInterface",hr);
         if(*out)AddRef(); return hr;
     }
     ULONG STDMETHODCALLTYPE AddRef() override {return InterlockedIncrement(&refs);}
@@ -246,7 +250,7 @@ public:
         if(!out)return E_POINTER;
         *out=nullptr;
         traceAscii("AddDataBreakpoint address=0x"+rsp::hex(address)+" width="+std::to_string(width)+
-                   " access="+std::to_string(access)+" addressMask=0x"+rsp::hex(mask)+
+                   " access="+std::to_string(static_cast<int>(access))+" addressMask=0x"+rsp::hex(mask)+
                    " dataMask=0x"+rsp::hex(dataMask)+" space="+std::to_string(space)+" bypass="+std::to_string(bypass));
         if(x64 || type!=mtVirtual || space || bypass || (access!=daWrite && access!=daBoth) ||
            (mask && mask!=-1 && mask!=0xffffffffLL) || dataMask)return EXDI_E_NOTIMPL;
@@ -790,12 +794,12 @@ public:
     }
 };
 BOOL WINAPI DllMain(HINSTANCE h,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH)module=h;return TRUE;}
-extern "C" API DllGetClassObject(REFCLSID clsid,REFIID iid,void** out){if(!out)return E_POINTER;*out=nullptr;wchar_t id[40]{};
+extern "C" _Use_decl_annotations_ API DllGetClassObject(REFCLSID clsid,REFIID iid,void** out){if(!out)return E_POINTER;*out=nullptr;wchar_t id[40]{};
     if(!StringFromGUID2(clsid,id,_countof(id)))return CLASS_E_CLASSNOTAVAILABLE;
     const int slot=exdi::sessionSlot(id);
     if(slot<0)return CLASS_E_CLASSNOTAVAILABLE;
     auto f=new(std::nothrow)Factory(static_cast<unsigned>(slot));if(!f)return E_OUTOFMEMORY;HRESULT hr=f->QueryInterface(iid,out);f->Release();return hr;}
-extern "C" API DllCanUnloadNow(){
+extern "C" _Use_decl_annotations_ API DllCanUnloadNow(){
     exdi::LifetimeGuard guard;
     return objects==0 && !exdi::lifetime.locked()?S_OK:S_FALSE;
 }
@@ -803,7 +807,9 @@ static LONG setStr(HKEY key,const wchar_t* name,const wchar_t* value){return Reg
 static HRESULT registerClass(const std::wstring& id){
     const auto keyPath=L"Software\\Classes\\CLSID\\"+id;
     const auto appPath=L"Software\\Classes\\AppID\\"+id;
-    wchar_t path[32768];DWORD n=GetModuleFileNameW(module,path,_countof(path));if(!n||n>=_countof(path))return E_FAIL;
+    std::vector<wchar_t> path(32768);
+    DWORD n=GetModuleFileNameW(module,path.data(),static_cast<DWORD>(path.size()));
+    if(!n || n>=path.size())return E_FAIL;
     HKEY key=nullptr,sub=nullptr,app=nullptr;LONG r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,keyPath.c_str(),0,nullptr,0,KEY_WRITE,nullptr,&key,nullptr);if(r)return HRESULT_FROM_WIN32(r);
     r=setStr(key,nullptr,L"ExdiVBox 0.3.61 Legacy EXDI");
     // WinDbg 6.12's legacy EXDI activation path is out-of-process. Register
@@ -811,7 +817,7 @@ static HRESULT registerClass(const std::wstring& id){
     // with the companion ExdiVBoxProxy.dll.
     if(!r)r=setStr(key,L"AppID",id.c_str());
     if(!r)r=RegCreateKeyExW(key,L"InprocServer32",0,nullptr,0,KEY_WRITE,nullptr,&sub,nullptr);
-    if(!r)r=setStr(sub,nullptr,path);if(!r)r=setStr(sub,L"ThreadingModel",L"Apartment");
+    if(!r)r=setStr(sub,nullptr,path.data());if(!r)r=setStr(sub,L"ThreadingModel",L"Apartment");
     if(sub){RegCloseKey(sub);sub=nullptr;}RegCloseKey(key);key=nullptr;
     if(!r)r=RegCreateKeyExW(HKEY_LOCAL_MACHINE,appPath.c_str(),0,nullptr,0,KEY_WRITE,nullptr,&app,nullptr);
     if(!r)r=setStr(app,L"DllSurrogate",L"");if(app)RegCloseKey(app);

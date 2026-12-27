@@ -22,6 +22,7 @@
 #endif
 #include "Rsp.h"
 #include <atomic>
+#include <cstddef>
 #include <mutex>
 namespace rsp {
 class TcpStream final:public Stream {
@@ -33,7 +34,7 @@ class TcpStream final:public Stream {
 #endif
     std::mutex sendMutex;
     std::atomic<Sock> sock{invalid};
-    char buffer[8192];size_t pos=0,end=0;
+    char buffer[8192]{};size_t pos=0,end=0;
 public:
     TcpStream()=default;
     TcpStream(const TcpStream&)=delete;TcpStream& operator=(const TcpStream&)=delete;
@@ -52,17 +53,23 @@ public:
             getsockname(active, reinterpret_cast<sockaddr*>(&local), &length) ||
             getpeername(active, reinterpret_cast<sockaddr*>(&peer), &length)) return 0;
 
-        DWORD bytes = 0;
-        std::vector<DWORD> buffer;
+        // Supply a real first row even on the sizing call. Connections can
+        // change between attempts, so keep the bounded resize loop.
+        std::vector<DWORD> rows(256);
+        DWORD bytes = static_cast<DWORD>(rows.size()*sizeof(DWORD));
         for (int attempt = 0; attempt < 4; ++attempt) {
-            const DWORD status = GetExtendedTcpTable(buffer.empty() ? nullptr : buffer.data(),
+            if (bytes < sizeof(MIB_TCPTABLE) || bytes < sizeof(MIB_TCPTABLE_OWNER_PID)) return 0;
+            const DWORD status = GetExtendedTcpTable(rows.data(),
                 &bytes, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
             if (status == ERROR_INSUFFICIENT_BUFFER) {
-                buffer.resize(bytes / sizeof(DWORD) + 1);
+                rows.resize(bytes / sizeof(DWORD) + 1);
                 continue;
             }
-            if (status != NO_ERROR || buffer.empty()) return 0;
-            auto table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.data());
+            if (status != NO_ERROR) return 0;
+            auto table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(rows.data());
+            const auto capacity = rows.size()*sizeof(DWORD);
+            if (table->dwNumEntries > (capacity - offsetof(MIB_TCPTABLE_OWNER_PID,table)) /
+                                      sizeof(MIB_TCPROW_OWNER_PID)) return 0;
             for (DWORD i = 0; i < table->dwNumEntries; ++i) {
                 const auto& row = table->table[i];
                 if (row.dwState == MIB_TCP_STATE_ESTAB &&

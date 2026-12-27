@@ -36,7 +36,7 @@ inline bool wideToUtf8(const std::wstring& input,std::string& output){
     if(required<=0)return false;
     std::vector<char> buffer(static_cast<size_t>(required));
     if(WideCharToMultiByte(CP_UTF8,0,input.c_str(),-1,buffer.data(),required,nullptr,nullptr)!=required)return false;
-    output.assign(buffer.data(),static_cast<size_t>(required-1)); return true;
+    output.assign(buffer.data(),static_cast<size_t>(required)-1); return true;
 }
 inline void trace(const wchar_t* msg,HRESULT hr=S_OK) noexcept {
     wchar_t line[768];_snwprintf_s(line,_countof(line),_TRUNCATE,L"ExdiVBox [%lu] %s : 0x%08lX\r\n",GetCurrentProcessId(),msg,static_cast<unsigned long>(hr));OutputDebugStringW(line);
