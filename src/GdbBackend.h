@@ -389,7 +389,7 @@ class GdbBackend {
                 std::string data;
                 bool lost=false;
                 const bool missing=poller.kernelMissing;
-                const auto result=poller.poll(read,cursor,data,lost);
+                const auto result=poller.poll(read,cursor,data,lost,discovery.uptime);
                 if(!client.ok() || !client.lastStopNotification().empty())break;
                 if(missing!=poller.kernelMissing)
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
@@ -1036,8 +1036,8 @@ public:
             const bool direct=legacy.site==address;
             // Keep the original disarm-first path until a normal verified
             // step has demonstrated the RF transition at this exact site.
-            const bool candidate=direct && !resume.disabled && resume.site==address &&
-                !legacyRing.remaining && exdi::UserPrint::trap(stop);
+            const bool candidate=!resume.disabled && resume.site==address &&
+                (!direct || !legacyRing.remaining) && exdi::UserPrint::trap(stop);
             if(!candidate && !userPrint.set(client,0)){
                 trace(L"User DbgPrint: Z1 removal failed, returning control to WinDbg");
                 return true;
@@ -1114,7 +1114,7 @@ public:
                         armed=false;
                         if(!userPrint.set(client,0) || interruptPending ||
                            !client.lastStopNotification().empty())return true;
-                        trace(L"Legacy DbgPrint: armed step retrapped, using disarmed steps");
+                        trace(L"DbgPrint: armed step retrapped, using disarmed steps");
                         continue;
                     }
                     if(!(direct?legacy.stepped(snapshot.at("esp"),after):
@@ -1122,10 +1122,11 @@ public:
                         trace(L"User DbgPrint: unexpected step, returning control to WinDbg");
                         return expose();
                     }
-                    if(direct){
-                        resume.observe(address,snapshot,after,armed);
-                        if(resume.verified)trace(L"Legacy DbgPrint: verified RF resume with Z1 armed");
-                    }
+                    // Each decoder above validates its own instruction and
+                    // stack transition before sharing the RF state machine.
+                    resume.observe(address,snapshot,after,armed);
+                    if(resume.verified)trace(direct?L"Legacy DbgPrint: verified RF resume with Z1 armed":
+                                                    L"User DbgPrint: verified RF resume with Z1 armed");
                     break;
                 }
             }
@@ -1144,9 +1145,9 @@ public:
             awaitingStop=true;
             if(!line.empty() && captures<64){
                 captureTime+=Clock::now()-started;
-                if(++captures==64){
+                if(++captures==1 || captures==64){
                     const auto us=std::chrono::duration_cast<std::chrono::microseconds>(captureTime).count();
-                    traceAscii("DbgPrint direct: first 64 prints, mean stop-to-resume us="+std::to_string(us/64)+
+                    traceAscii("DbgPrint direct: first "+std::to_string(captures)+" prints, mean stop-to-resume us="+std::to_string(us/captures)+
                                " RF continues="+std::to_string(fast));
                 }
             }

@@ -1193,6 +1193,25 @@ int main() {
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="boot");
             CHECK(!poller.kernelMissing && poller.delay==0);
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle && delta.empty());
+            // ROSBE: same 4 KiB ring, wrap 21, 0x6b0 -> 0xe5d.
+            for(unsigned i=0;i<4096;i++)memory[0x80520000+i]='x';
+            for(bool reboot:{false,true}){
+                exdi::PrintPoller recovery;
+                exdi::PrintCursor pos{0x80520000,4096,0x805206b0,21};
+                store32(0x80510000,pos.write);
+                store32(0x80510004,pos.wraps);
+                CHECK(recovery.poll(load,pos,delta,dropped,200000000)==Poll::Idle);
+                for(unsigned i=0;i<5;++i)CHECK(recovery.poll(down,pos,delta,dropped,200000000)==Poll::Retry);
+                CHECK(recovery.kernelMissing);
+                store32(0xffdf0008,reboot?1000:210000000);
+                store32(0xffdf000c,0);store32(0xffdf0010,0);
+                store32(0x80510000,0x80520e5d);
+                CHECK(recovery.poll(load,pos,delta,dropped,200000000)==Poll::Publish);
+                CHECK(delta.size()==(reboot?4096u:0xe5du-0x6b0u));
+                CHECK(!recovery.kernelMissing && pos.write==0x80520e5d);
+            }
+            store32(0x80520000,0x746f6f62);
+            store32(0x80520004,0x7478656e);
             // Writer advances two bytes during a full ring snapshot.
             store32(0x8051000c,8);
             store32(0x80510000,0x80520000);

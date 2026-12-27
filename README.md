@@ -149,7 +149,7 @@ The proxy groups available lines into calls of up to 512 bytes and flushes callb
 
 When DbgEng rejects a batch, the proxy retains the unsent portion and retries it before reading another batch. Automatic launch diagnostics record the first successful sample per run and after recovery, the first nonempty publication per run, and the first batch accepted by DbgEng per session or after an output error. These entries contain counts and addresses only. A sample with zero new bytes can be normal when drivers are quiet.
 
-**Guest restart.** Leave WinDbg running and restart ReactOS from inside the VM. While kernel memory is unavailable the worker retries discovery with delays capped at 250 ms. The worker keeps its cursor through one or two failed kernel discovery probes. After three consecutive failed probes it treats recovery as a possible reboot and reads the retained ring again, even if the kernel reuses the same addresses. A prolonged read outage can therefore replay old messages. Verify new boot messages appear before Ctrl+Break. The EXDI log can show `KdPrint waiting for guest kernel initialization` and `KdPrint guest kernel rediscovered`. This recovers print capture while the GDB connection stays open. Reattach if the VM process exits or the transport disconnects.
+**Guest restart.** Leave WinDbg running and restart ReactOS from inside the VM. While kernel memory is unavailable the worker retries discovery with delays capped at 250 ms. The worker keeps its cursor through one or two failed kernel discovery probes. After three consecutive failed probes it treats recovery as a possible reboot. On Windows 7 SP1 x86 it preserves the last cursor if the same wrapped ring advances within the same turn, the write-pointer field is unchanged and the guest interrupt clock confirms progress within ten seconds. Otherwise it reads the retained ring again, even if the kernel reuses the same addresses. A prolonged read outage can therefore replay old messages. Verify new boot messages appear before Ctrl+Break. The EXDI log can show `KdPrint waiting for guest kernel initialization` and `KdPrint guest kernel rediscovered`. This recovers print capture while the GDB connection stays open. Reattach if the VM process exits or the transport disconnects.
 
 At stops the proxy also tries debugger data and matching nt symbols. A stub that ignores memory requests entirely can time out the debug connection. Use `--debug-output off` to disable polling. Each batch is limited to the newest 64 KiB. A busy guest can overwrite messages between polls. Filtered messages and output that the guest never writes to KdPrint cannot be recovered.
 
@@ -228,13 +228,14 @@ message runs. Compare numbered messages before and after the switch.
 If a guest logs only some types of print, subsequent unlogged messages
 will be absent. Reboot or a change of ring can trigger new discovery.
 
-Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` once per run with enough direct messages. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
+Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` after 64 direct messages and reports the first message separately. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
 
-Without a usable ring, NT 5.x direct capture still stops once per print.
+NT 5.x direct capture and Windows 7 SP1 x86 user-mode capture still stop once per print.
+Windows 7 kernel messages use the independent ring reader.
 If the stub supplies the x86 resume flag (RF), the worker first checks a
 normal step, then checks a step with the execution breakpoint armed.
 Both must advance the expected instruction and stack and clear RF.
-The log entry `Legacy DbgPrint: verified RF resume with Z1 armed` means
+The log entry `verified RF resume with Z1 armed` under Legacy or User DbgPrint means
 subsequent eligible prints can continue directly. No register writes are
 required. An immediate repeat of the same register snapshot disables the
 shortcut for that run. The timing line includes the number of RF continues.
