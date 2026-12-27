@@ -300,13 +300,41 @@ int main() {
             CHECK(!Cpu::decode(other,site,out));
             other=dump;
             other.replace(other.find("00010202"),8,"00000202");
-            CHECK(!Cpu::decode(other,site,out));
+            Cpu::Issue issue{};
+            CHECK(!Cpu::decode(other,site,out,&issue) && issue==Cpu::Issue::NoRf);
+            CHECK(!Cpu::decode(dump,site+1,out,&issue) && issue==Cpu::Issue::Site);
+            CHECK(!Cpu::decode("",site,out,&issue) && issue==Cpu::Issue::Format);
+            other.replace(other.find("00000202"),8,"00010302");
+            CHECK(!Cpu::decode(other,site,out,&issue) && issue==Cpu::Issue::Flags);
             other=dump;
             other.replace(other.find("80412340"),8,"77214dc6");
             other.replace(other.find("cs=0008"),7,"cs=001b");
             CHECK(Cpu::decode(other,0x77214dc6,out));
             unsigned calls=0;
             auto wire=[&](rsp::Registers& dest){++calls;dest=regs;return true;};
+            Cpu recovery;
+            for(unsigned i=0;i<2;++i){
+                ++regs["ebx"];
+                CHECK(recovery.selectSnapshot(regs,previous,wire,out));
+            }
+            for(unsigned i=0;i<18;++i){
+                ++regs["ebx"];
+                CHECK(recovery.selectSnapshot(regs,previous,wire,out));
+            }
+            CHECK(recovery.used==17 && recovery.sinceCheck==1);
+            recovery.reject();
+            CHECK(!recovery.disabled && !recovery.checks && !recovery.sinceCheck);
+            unsigned prior=calls;
+            for(unsigned i=0;i<3;++i){
+                ++regs["ebx"];
+                CHECK(recovery.selectSnapshot(regs,previous,wire,out));
+            }
+            CHECK(calls==prior+2 && !recovery.consecutive && recovery.used==18);
+            recovery.reject(); recovery.reject();
+            CHECK(!recovery.disabled);
+            recovery.reject();
+            CHECK(recovery.disabled && recovery.rejected==4);
+            calls=0;
             Cpu state;
             CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==1);
             CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==1);

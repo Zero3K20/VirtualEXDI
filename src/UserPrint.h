@@ -9,7 +9,16 @@ struct PrintCpu {
     rsp::Registers first;
     unsigned checks=0,used=0,sinceCheck=0;
     bool disabled=false;
-    static bool decode(const std::string& dump,uint32_t site,rsp::Registers& out){
+    unsigned rejected=0,consecutive=0;
+    enum class Issue { None, Format, Site, Flags, NoRf };
+    void reject(){
+        ++rejected;
+        if(++consecutive>=3)disabled=true;
+        checks=sinceCheck=0;
+        first.clear();
+    }
+    static bool decode(const std::string& dump,uint32_t site,rsp::Registers& out,Issue* issue=nullptr){
+        if(issue)*issue=Issue::Format;
         const std::string header="Guest CPUM (VCPU 0) state:";
         if(dump.compare(0,header.size(),header) || dump.find("Guest CPUM",1)!=std::string::npos ||
            dump.find("error:")!=std::string::npos || dump.size()>2048)return false;
@@ -21,9 +30,13 @@ struct PrintCpu {
             if(!rsp::parseMonitorDword(raw,key,v))return false;
             regs[key]=v;
         }
-        if(!site || regs.at("eip")!=site || !rsp::validX86Flags(regs.at("eflags")) ||
-           (regs.at("eflags")&0x10100u)!=0x10000u ||
-           regs.at("cs")!=(site>=0x80000000u?8u:0x1bu))return false;
+        if(issue)*issue=Issue::Site;
+        if(!site || regs.at("eip")!=site || regs.at("cs")!=(site>=0x80000000u?8u:0x1bu))return false;
+        if(issue)*issue=Issue::Flags;
+        if(!rsp::validX86Flags(regs.at("eflags")) || (regs.at("eflags")&0x100u))return false;
+        if(issue)*issue=Issue::NoRf;
+        if(!(regs.at("eflags")&0x10000u))return false;
+        if(issue)*issue=Issue::None;
         regs["rflags"]=regs.at("eflags");
         out.swap(regs);
         return true;
@@ -38,6 +51,7 @@ struct PrintCpu {
         if(checks<2 || cpu==previous || sinceCheck>=16){
             if(!readWire(out))return false;
             if(cpu!=out){disabled=true;return true;}
+            consecutive=0;
             if(!checks){first=cpu;checks=1;}
             else if(checks==1 && cpu!=first){checks=2;first.clear();}
             sinceCheck=0;

@@ -1086,20 +1086,31 @@ public:
                     rsp::Registers current;
                     const auto beginRead=Clock::now();
                     const bool available=vboxapi::guestInfo(cpuDebugger.get(),dump,true);
-                    const bool ok=available && exdi::PrintCpu::decode(dump,address,current);
+                    using Issue=exdi::PrintCpu::Issue;
+                    Issue issue=Issue::None;
+                    const bool ok=available && exdi::PrintCpu::decode(dump,address,current,&issue);
                     const auto elapsed=Clock::now()-beginRead;
                     cpuReads.add(elapsed);
-                    if(!ok || elapsed>=std::chrono::milliseconds(16)){
+                    if(!available || elapsed>=std::chrono::milliseconds(16)){
                         reason=!available?L"DbgPrint COM: cpumguest unavailable, using GDB":
-                               !ok?L"DbgPrint COM: invalid CPU 0 snapshot or RF absent, using GDB":
-                                   L"DbgPrint COM: read took at least 16 ms, using GDB";
+                                          L"DbgPrint COM: read took at least 16 ms, using GDB";
                         cpu.disabled=true;
+                    }else if(!ok){
+                        // Leave sampled false so this stop uses fresh GDB registers.
+                        // Never carry a previous calibration across a rejected dump.
+                        cpu.reject();
+                        if(cpu.rejected<=3)
+                            trace(issue==Issue::NoRf?L"DbgPrint COM: RF absent, checking GDB":
+                                  issue==Issue::Flags?L"DbgPrint COM: invalid flags or TF set, checking GDB":
+                                  issue==Issue::Site?L"DbgPrint COM: EIP or CS mismatch, checking GDB":
+                                                     L"DbgPrint COM: malformed CPU 0 dump, checking GDB");
+                        reason=L"DbgPrint COM: three consecutive rejections, using GDB for this run";
                     }else {
                         reason=L"DbgPrint COM: register mismatch, using GDB";
                         const auto checks=cpu.checks;
                         if(!cpu.selectSnapshot(current,resume.previous,wireRead,snapshot))return expose();
                         sampled=true;
-                        if(checks==1 && cpu.checks==2)
+                        if(checks==1 && cpu.checks==2 && cpu.rejected<=3)
                             trace(L"DbgPrint: verified COM CPU 0 snapshots against GDB");
                     }
                 }
@@ -1237,7 +1248,7 @@ public:
                                " g-reply="+transactions.regsReply.summary()+" m-ack="+transactions.memAck.summary()+
                                " m-reply="+transactions.memReply.summary()+" c-ack="+transactions.continueAck.summary()+
                                " code-reuses="+std::to_string(hits)+" com-read="+cpuReads.summary()+
-                               " g-skipped="+std::to_string(cpu.used));
+                               " g-skipped="+std::to_string(cpu.used)+" com-rejected="+std::to_string(cpu.rejected));
                 }
             }
         }

@@ -253,9 +253,12 @@ x86 CPU 0 print traps (`T05thread:01;`) can use the host COM debugger's
 `info cpumguest terse` snapshot. The worker checks two distinct snapshots
 against GDB, rechecks repeated states and audits after 16 skipped reads.
 It releases the shared VM lock before using the debugger reference and
-releases the reference when the run worker exits. A failed connection,
-invalid snapshot, mismatch or read taking at least 16 ms switches back to
-GDB for that run. The 16 ms test is applied after a call returns and is
+releases the reference when the run worker exits. A rejected CPU dump
+uses fresh GDB registers for that stop and resets the two-snapshot check.
+The log distinguishes missing RF, invalid flags, EIP or CS mismatch and
+format errors. `com-rejected` counts these rejected dumps. Three consecutive
+rejections, a failed connection or call, a register disagreement during
+comparison or a read taking at least 16 ms switches back to GDB for that run. The 16 ms test is applied after a call returns and is
 not a timeout. This leaves all memory reads, stepping and resume on GDB.
 Guest settings, kernel buffer polling and WinDbg register requests are
 unchanged. The VM still stops for prints that bypass the buffer.
