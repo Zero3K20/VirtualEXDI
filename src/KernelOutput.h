@@ -233,7 +233,7 @@ public:
     bool active() const { return source[0]!=0; }
     void stopped(IDebugClient* client,IDebugControl* ctl) {
         if (!active() || live()) return;
-        if (!drain(ctl,client) || !stillStopped(ctl)) return;
+        if (!drain(ctl,client) || !stillStopped(ctl) || channel.directPrint()) return;
         IDebugDataSpaces* mem=nullptr;
         if (client->QueryInterface(__uuidof(IDebugDataSpaces),reinterpret_cast<void**>(&mem))!=S_OK)
             return;

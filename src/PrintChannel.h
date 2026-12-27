@@ -9,8 +9,16 @@ namespace exdi {
 // One mailbox per local GDB connection. Only the server creates it.
 // The proxy acknowledges a batch after copying it into private storage.
 class PrintChannel {
+    // One run worker produces and one proxy consumes. A spare slot
+    // distinguishes an empty queue from four batches awaiting delivery.
+    static constexpr unsigned slots=5;
+    struct Batch {
+        PrintCursor cursor;
+        uint32_t length,lost;
+        char bytes[65536];
+    };
     struct Box {
-        volatile LONG state; // 0 unconnected, 1 ready, 2 data, 3 unavailable
+        volatile LONG state; // 0 unconnected, 1 streaming, 3 unavailable
         volatile LONG retired; // independent of print configuration and acknowledgements
         volatile LONG resumePath; // diagnostic only, never controls execution
         volatile LONG debuggerPid; // WinDbg claims this connection once
@@ -21,13 +29,16 @@ class PrintChannel {
         volatile LONG pcr;
         volatile LONG kernel; // published only after successful VDKG
         PrintCursor cursor;
-        uint32_t length, lost;
-        char bytes[65536];
+        volatile LONG head,tail;
+        Batch batches[slots];
+        volatile LONG directPrint;
         volatile LONG userLength;
         char userBytes[544];
     };
     HANDLE handle=nullptr;
     Box* box=nullptr;
+    unsigned head() const {return static_cast<unsigned>(InterlockedCompareExchange(&box->head,0,0));}
+    unsigned tail() const {return static_cast<unsigned>(InterlockedCompareExchange(&box->tail,0,0));}
     LONG state() const { return box?InterlockedCompareExchange(&box->state,0,0):0; }
 public:
     PrintChannel()=default;
@@ -44,7 +55,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v13.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v15.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -62,6 +73,8 @@ public:
     void start(PrintCursor cursor) {
         if (!box) return;
         box->cursor=cursor;
+        InterlockedExchange(&box->head,0);
+        InterlockedExchange(&box->tail,0);
         InterlockedExchange(&box->state,1);
     }
     bool publishDebugger(DWORD pid) {
@@ -152,6 +165,14 @@ public:
         return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->bugCheck,0,0)):0;
     }
     // Single producer and consumer, independent of the kernel ring cursor.
+    // While the legacy trap owns output, the stopped proxy must not replay
+    // those same messages from the guest circular buffer.
+    bool directPrint() const {
+        return box && InterlockedCompareExchange(&box->directPrint,0,0)!=0;
+    }
+    void directPrint(bool active){
+        if(box)InterlockedExchange(&box->directPrint,active?1:0);
+    }
     bool sendUser(const std::string& line) {
         if(!box || line.empty() || line.size()>sizeof(box->userBytes) ||
            InterlockedCompareExchange(&box->userLength,0,0))return false;
@@ -167,36 +188,52 @@ public:
         InterlockedExchange(&box->userLength,0);
         return true;
     }
-    bool ready() const { return state()==1; }
+    bool ready() const {
+        if(state()!=1)return false;
+        const auto h=head(),t=tail();
+        return h<slots && t<slots && (t+1)%slots!=h;
+    }
     unsigned pollDelay(unsigned delay) const {
-        const auto status=state();
-        if(status==1)return (std::min)(delay,50u);
-        // A pending batch is active output. Check for its acknowledgement
-        // promptly so the guest does not overwrite a small ring while we sleep.
-        return status==2 ? 2u : 20u;
+        if(state()!=1)return 20u;
+        return ready()?(std::min)(delay,50u):1u;
     }
     PrintCursor previous() const { return box->cursor; }
-    void unavailable() { InterlockedExchange(&box->state,3); }
+    void unavailable() { if(box)InterlockedExchange(&box->state,3); }
     void send(PrintCursor cursor,const std::string& data,bool lost) {
-        if (data.size()>sizeof(box->bytes)) return;
-        std::memcpy(box->bytes,data.data(),data.size());
-        box->length=static_cast<uint32_t>(data.size());
-        box->lost=lost;
+        if(!ready() || data.size()>sizeof(Batch::bytes))return;
+        const auto t=tail();
+        if(t>=slots)return;
+        auto& batch=box->batches[t];
+        std::memcpy(batch.bytes,data.data(),data.size());
+        batch.length=static_cast<uint32_t>(data.size());
+        batch.lost=lost;
+        batch.cursor=cursor;
         box->cursor=cursor;
-        InterlockedExchange(&box->state,2);
+        InterlockedExchange(&box->tail,static_cast<LONG>((t+1)%slots));
     }
     bool receive(PrintCursor& cursor,std::string& data,bool& lost) {
-        LONG status=state();
-        if (status==3) return false;
-        if (status==2) {
-            const uint32_t n=box->length;
-            const PrintCursor next=box->cursor;
-            if (n>sizeof(box->bytes) || !next.valid()) return false;
-            data.assign(box->bytes,n);
-            cursor=next;
-            lost=box->lost!=0;
-            InterlockedExchange(&box->state,1);
+        const auto status=state();
+        if(status!=1)return status!=3;
+        auto h=head();
+        const auto stop=tail();
+        if(h>=slots || stop>=slots)return false;
+        if(h==stop)return true;
+        // Copy only the published snapshot. Release slots together, after
+        // the proxy owns the bytes, so failed DbgEng delivery is retryable.
+        data.clear();
+        lost=false;
+        PrintCursor next;
+        while(h!=stop){
+            const auto& batch=box->batches[h];
+            const auto n=batch.length;
+            next=batch.cursor;
+            if(n>sizeof(batch.bytes) || !next.valid()){data.clear();return false;}
+            data.append(batch.bytes,n);
+            lost=lost || batch.lost!=0;
+            h=(h+1)%slots;
         }
+        cursor=next;
+        InterlockedExchange(&box->head,static_cast<LONG>(h));
         return true;
     }
 };

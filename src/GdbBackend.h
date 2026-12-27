@@ -16,6 +16,7 @@
 #include "AutoLog.h"
 #include "Watchpoints.h"
 #include "UserPrint.h"
+#include "LegacyPrint.h"
 #include "UserPrintDiscovery.h"
 
 inline std::wstring env(const wchar_t* key){
@@ -115,14 +116,71 @@ class GdbBackend {
     exdi::DebugWatches watches;
     exdi::UserPrint userPrint;
     exdi::UserPrintDiscovery discovery;
+    exdi::LegacyPrint legacy;
+    uint64_t legacyTime=0;
+    bool legacyRejected=false;
+    unsigned missingRing=0;
     std::atomic<bool> userCapture{false};
     uint32_t blockedSite=0;
     bool lostUser=false,liveRejected=false,refreshPrintPcr=false;
     bool closingPrint=false; // protected by liveRead
     std::chrono::steady_clock::time_point nextDiscovery{};
     template<class Read>
-    void armUserPrint(Read read,bool live){
-        if(x64 || watches.armed() || !prints.debuggerPid() || !prints.kernelBase() ||
+    void armLegacyPrint(Read read,bool live,uint16_t build,bool ringAvailable){
+        uint32_t version[2]{},tick[3]{};
+        uint8_t enabled=0;
+        if(!read(0xffdf026cu,version,8) ||
+           !exdi::LegacyPrint::supported(build,version[0],version[1]) ||
+           !read(0xffdf02d4u,&enabled,1) || !read(0xffdf0008u,tick,12) ||
+           tick[1]!=tick[2])return;
+        const uint64_t time=(uint64_t(tick[1])<<32)|tick[0];
+        const bool reboot=time<legacyTime;
+        legacyTime=time;
+        if(reboot){
+            missingRing=0;
+            legacyRejected=false;
+            blockedSite=0;
+            if(legacy.site){
+                std::lock_guard<std::mutex> guard(liveRead);
+                if(interruptPending || !client.lastStopNotification().empty() || !disarmUserPrint())return;
+                legacy={};
+            }
+            prints.directPrint(false);
+        }
+        // Prefer normal polling when KD has a usable buffer. Allow transient
+        // mapping failures before switching to a per-message breakpoint.
+        if((enabled&1) && !legacy.site){
+            exdi::PrintCursor cursor;
+            if(ringAvailable || !exdi::discoverPrint(read,cursor,nullptr,nullptr,guestPcr)){
+                missingRing=0;
+                return;
+            }
+            if(live && ++missingRing<3)return;
+        }
+        exdi::LegacyPrint candidate;
+        if(!candidate.locate(read,guestPcr))return;
+        std::lock_guard<std::mutex> guard(liveRead);
+        if(closingPrint || interruptPending || !client.lastStopNotification().empty())return;
+        if(userPrint.site && (userPrint.site!=candidate.site || reboot)){
+            if(!disarmUserPrint())return;
+            legacyRejected=false;
+        }
+        if(userPrint.site || candidate.site==blockedSite || (live && legacyRejected))return;
+        if(!userPrint.set(client,candidate.site)){
+            if(live)legacyRejected=true;
+            else blockedSite=candidate.site;
+            trace(live?L"Legacy DbgPrint: live Z1 rejected, retrying on Run":
+                       L"Legacy DbgPrint: Z1 unavailable, retaining ring reader");
+            return;
+        }
+        legacy=candidate;
+        userCapture=true;
+        prints.directPrint(true);
+        traceAscii("Legacy DbgPrint armed at 0x"+rsp::hex(legacy.site));
+    }
+    template<class Read>
+    void armUserPrint(Read read,bool live,bool ringAvailable=false){
+        if(x64 || watches.armed() || !prints.debuggerPid() ||
            crashStop.valid() || crash.latched || !prints.ready())return;
         kd::VersionBlock block;
         std::vector<uint8_t> bytes;
@@ -130,8 +188,15 @@ class GdbBackend {
             out.resize(n);
             return read(static_cast<uint32_t>(a),out.data(),static_cast<uint32_t>(n));
         };
-        if(!kd::discoverX86VersionBlock(probe,block,bytes,guestPcr) ||
-           block.kernelBase!=prints.kernelBase()){
+        const bool valid=kd::discoverX86VersionBlock(probe,block,bytes,guestPcr);
+        // A guest without serial hardware may never publish a KD block.
+        // Require the independent NT 5.x shared version and a valid IDT.
+        if((valid && (block.minorVersion==2600 || block.minorVersion==3790)) ||
+           (!valid && !discovery.kernel)){
+            armLegacyPrint(read,live,valid?block.minorVersion:0,ringAvailable);
+            return;
+        }
+        if(!valid || block.kernelBase!=prints.kernelBase()){
             // A reboot can move both the kernel and the boot processor PCR.
             if(discovery.kernel && !interruptPending && client.lastStopNotification().empty()){
                 refreshPrintPcr=true;
@@ -141,6 +206,11 @@ class GdbBackend {
             return;
         }
         refreshPrintPcr=false;
+        if(legacy.site){
+            std::lock_guard<std::mutex> guard(liveRead);
+            if(interruptPending || !client.lastStopNotification().empty() || !disarmUserPrint())return;
+            legacy={};
+        }
         uint32_t tick[3]{},entry=0;
         if(block.minorVersion!=7601){
             if(!userPrint.site)return;
@@ -196,17 +266,18 @@ class GdbBackend {
         regs.swap(snapshot);
         return S_OK;
     }
-    bool waitWithOutput(std::string& stop) {
-        exdi::PrintPoller poller;
-        poller.pcr=guestPcr;
-        auto read=[this](uint32_t addr,void* dest,uint32_t n) {
-            std::vector<uint8_t> bytes;
+    // Internal print stops stay in the same Run. Keep the scheduling
+    // deadlines so a burst cannot cause one COM/KPCR scan per message.
+    std::chrono::steady_clock::time_point nextCheck{},nextDescriptor{};
+    bool waitWithOutput(std::string& stop,exdi::PrintPoller& poller) {
+        std::vector<uint8_t> scratch;
+        auto read=[this,&scratch](uint32_t addr,void* dest,uint32_t n) {
             while(n) {
                 std::lock_guard<std::mutex> guard(liveRead);
                 if(interruptPending || !client.lastStopNotification().empty())return false;
                 uint32_t take=(std::min)(n,4096u-(addr&4095u));
-                if(!client.read(addr,take,bytes) || !client.lastStopNotification().empty())return false;
-                std::memcpy(dest,bytes.data(),take);
+                if(!client.read(addr,take,scratch) || !client.lastStopNotification().empty())return false;
+                std::memcpy(dest,scratch.data(),take);
                 dest=static_cast<char*>(dest)+take;
                 addr+=take;
                 n-=take;
@@ -215,11 +286,9 @@ class GdbBackend {
         };
         // The run worker owns every receive. A stop racing an m reply is
         // deferred by Client::request and delivered by waitStop below.
-        auto nextCheck=std::chrono::steady_clock::now();
-        auto nextDescriptor=nextCheck;
-        auto checkDelivery=nextCheck;
+        auto checkDelivery=std::chrono::steady_clock::now();
         bool waiting=false,quiet=false;
-        bool sampled=false,published=false,retrying=false;
+        bool sampled=poller.fields.write!=0,published=sampled,retrying=false;
         while(!interruptPending && client.ok() && client.lastStopNotification().empty()
               && (prints.ready() || prints.kernelBase() || prints.discoveryDeferred())
               && stream.idle(prints.pollDelay(poller.delay))) {
@@ -272,8 +341,13 @@ class GdbBackend {
                 }
                 if(!x64 && now>=nextDiscovery){
                     nextDiscovery=now+std::chrono::seconds(1);
-                    armUserPrint(read,true);
+                    armUserPrint(read,true,poller.fields.write!=0);
                     if(interruptPending || !client.ok() || !client.lastStopNotification().empty())break;
+                }
+                if(legacy.site && userPrint.site==legacy.site){
+                    // Control and crash checks still run while the trap owns output.
+                    poller.delay=10;
+                    continue;
                 }
                 if(!prints.ready()) {
                     if(waiting && now>=checkDelivery) {
@@ -284,6 +358,21 @@ class GdbBackend {
                 }
                 waiting=false;
                 auto cursor=prints.previous();
+                if(prints.directPrint()){
+                    // Switching back after a user watchpoint or rejected rearm.
+                    // Baseline the ring once rather than replaying trap output.
+                    exdi::PrintCursor baseline;
+                    if(exdi::discoverPrint(read,baseline,nullptr,nullptr,guestPcr)){
+                        poller.delay=20;
+                        continue;
+                    }
+                    if(interruptPending || !client.lastStopNotification().empty())break;
+                    prints.send(baseline,{},false);
+                    prints.directPrint(false);
+                    poller={};
+                    poller.pcr=guestPcr;
+                    continue;
+                }
                 std::string data;
                 bool lost=false;
                 const bool missing=poller.kernelMissing;
@@ -293,7 +382,7 @@ class GdbBackend {
                     trace(poller.kernelMissing?L"KdPrint waiting for guest kernel initialization":
                                                L"KdPrint guest kernel rediscovered");
                 if(result==exdi::PrintPoller::Result::Retry) {
-                    retrying=true;
+                    retrying=!poller.ahead.valid();
                     continue;
                 }
                 if(!sampled || retrying) {
@@ -317,7 +406,7 @@ class GdbBackend {
                         traceAscii("KdPrint published bytes="+std::to_string(data.size()));
                         published=true;
                     }
-                    if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(2)) {}
+                    if(!prints.kernelBase() && !prints.discoveryDeferred())while(!interruptPending && !prints.ready() && stream.idle(1)) {}
                 }
             } catch(...) { prints.unavailable(); break; }
         }
@@ -597,7 +686,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.58: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.60: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -912,8 +1001,10 @@ public:
     // Only the run worker handles internal stops. Drop the execute breakpoint
     // before exposing any stop to WinDbg, including Ctrl+Break and failed steps.
     bool waitForDebuggerStop(std::string& stop){
+        exdi::PrintPoller poller;
+        poller.pcr=guestPcr;
         for(;;){
-            const bool received=waitWithOutput(stop);
+            const bool received=waitWithOutput(stop,poller);
             awaitingStop=false;
             if(!received || !userPrint.site)return received;
             const auto address=userPrint.site;
@@ -933,21 +1024,24 @@ public:
             auto read=[this](uint32_t a,uint32_t n,std::vector<uint8_t>& bytes){
                 return !interruptPending && client.read(a,n,bytes);
             };
-            if(!exdi::UserPrint{address}.decode(snapshot,read,line) ||
-               !client.lastStopNotification().empty()){
+            const bool direct=legacy.site==address;
+            const bool verified=direct?legacy.decode(snapshot,read,line):
+                                        exdi::UserPrint{address}.decode(snapshot,read,line);
+            if(!verified || !client.lastStopNotification().empty()){
                 trace(L"User DbgPrint: unverified stop, leaving target stopped");
                 return true;
             }
-            if(!prints.sendUser(line)){
+            if(!line.empty() && !prints.sendUser(line)){
                 if(!lostUser)trace(L"User DbgPrint: proxy busy, dropped message");
                 lostUser=true;
             }else lostUser=false;
             if(interruptPending)return true;
-            // Execute just the verified push eax. Never retry a missing stop.
+            // Step only the verified entry instruction. Never retry a missing stop.
             if(!client.request("s",stop))return false;
             rsp::Registers after;
             if(!exdi::UserPrint::trap(stop) || FAILED(refreshStoppedRegisters(after)) ||
-               !exdi::UserPrint::stepped(address,snapshot.at("esp"),stop,after) ||
+               !(direct?legacy.stepped(snapshot.at("esp"),after):
+                         exdi::UserPrint::stepped(address,snapshot.at("esp"),stop,after)) ||
                !client.lastStopNotification().empty()){
                 trace(L"User DbgPrint: unexpected step, returning control to WinDbg");
                 return true;
@@ -997,6 +1091,8 @@ public:
         prints.signalWatch(false);
         interruptPending=false;
         if(!disarmUserPrint())return E_FAIL;
+        legacy={};
+        legacyRejected=false;
         try {
             armUserPrint([this](uint32_t a,void* dest,uint32_t n){
                 std::vector<uint8_t> bytes;
@@ -1012,6 +1108,7 @@ public:
         prints.publishContext(0);
         prints.signalBugCheck(0);
         crash.address=0;
+        nextCheck=nextDescriptor=std::chrono::steady_clock::now();
         if(!client.resume("c")){
             traceAscii(client.lastError());traceRspLog();
             runError=true;
