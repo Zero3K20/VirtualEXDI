@@ -347,14 +347,17 @@ bool emitPrint(std::string& data,size_t& pos,Emit emit) {
     while (pos<data.size()) {
         char chunk[513];
         size_t n=(std::min)(data.size()-pos,sizeof(chunk)-1);
-        // Forward complete lines immediately and preserve partial lines
-        // verbatim, including prints without a terminating newline.
+        // Group lines already in this batch. Never wait for more data.
+        // Prefer the last full line at a chunk boundary.
         const auto start=data.data()+pos;
-        const auto lf=static_cast<const char*>(std::memchr(start,'\n',n));
-        if (lf) n=static_cast<size_t>(lf-start)+1;
+        if(pos+n<data.size()){
+            auto end=n;
+            while(end && start[end-1]!='\n')--end;
+            if(end)n=end;
+        }
         std::memcpy(chunk,data.data()+pos,n);
         chunk[n]=0;
-        if (!emit(chunk,lf || pos+n==data.size())) return false;
+        if (!emit(chunk,start[n-1]=='\n' || pos+n==data.size())) return false;
         pos+=n;
     }
     return true;

@@ -117,6 +117,7 @@ class GdbBackend {
     exdi::UserPrint userPrint;
     exdi::UserPrintDiscovery discovery;
     exdi::LegacyPrint legacy;
+    exdi::LegacyRingProbe legacyRing;
     uint64_t legacyTime=0;
     bool legacyRejected=false;
     unsigned missingRing=0;
@@ -137,6 +138,7 @@ class GdbBackend {
         const bool reboot=time<legacyTime;
         legacyTime=time;
         if(reboot){
+            legacyRing={};
             missingRing=0;
             legacyRejected=false;
             blockedSite=0;
@@ -149,13 +151,22 @@ class GdbBackend {
         }
         // Prefer normal polling when KD has a usable buffer. Allow transient
         // mapping failures before switching to a per-message breakpoint.
-        if((enabled&1) && !legacy.site){
+        if(!legacy.site && ringAvailable && !reboot && (enabled&1)){
+            missingRing=0;
+            return;
+        }
+        if(build && (!legacy.site || !legacyRing.remaining)){
             exdi::PrintCursor cursor;
-            if(ringAvailable || !exdi::discoverPrint(read,cursor,nullptr,nullptr,guestPcr)){
+            exdi::PrintFields fields;
+            if(!exdi::discoverPrint(read,cursor,&fields,nullptr,guestPcr)){
                 missingRing=0;
-                return;
+                if(!legacy.site && ((enabled&1) || (legacyRing.proven &&
+                   legacyRing.before.base==cursor.base && legacyRing.before.size==cursor.size)))return;
+                legacyRing.begin(fields);
+            }else if(!legacy.site && ((enabled&1) || legacyRing.proven)){
+                if(live && ++missingRing<3)return;
+                legacyRing={};
             }
-            if(live && ++missingRing<3)return;
         }
         exdi::LegacyPrint candidate;
         if(!candidate.locate(read,guestPcr))return;
@@ -206,6 +217,7 @@ class GdbBackend {
             return;
         }
         refreshPrintPcr=false;
+        legacyRing={};
         if(legacy.site){
             std::lock_guard<std::mutex> guard(liveRead);
             if(interruptPending || !client.lastStopNotification().empty() || !disarmUserPrint())return;
@@ -686,7 +698,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.60: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.61: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -1025,11 +1037,43 @@ public:
                 return !interruptPending && client.read(a,n,bytes);
             };
             const bool direct=legacy.site==address;
-            const bool verified=direct?legacy.decode(snapshot,read,line):
+            std::string raw;
+            const bool verified=direct?legacy.decode(snapshot,read,line,legacyRing.remaining?&raw:nullptr):
                                         exdi::UserPrint{address}.decode(snapshot,read,line);
             if(!verified || !client.lastStopNotification().empty()){
                 trace(L"User DbgPrint: unverified stop, leaving target stopped");
                 return true;
+            }
+            if(direct && !raw.empty() && prints.ready()){
+                auto copy=[&](uint32_t a,void* dest,uint32_t n){
+                    std::vector<uint8_t> bytes;
+                    if(!client.lastStopNotification().empty() || !read(a,n,bytes) || bytes.size()!=n)return false;
+                    std::memcpy(dest,bytes.data(),n);
+                    return true;
+                };
+                const bool matched=legacyRing.observe(copy,raw);
+                if(interruptPending || !client.lastStopNotification().empty())return true;
+                if(matched){
+                    // Z1 has already been removed and this print has not run
+                    // yet. Commit the preceding cursor and let polling deliver
+                    // this message once the guest appends it.
+                    std::lock_guard<std::mutex> guard(liveRead);
+                    if(interruptPending || closingPrint)return true;
+                    prints.send(legacyRing.before,{},false);
+                    prints.directPrint(false);
+                    poller={};
+                    poller.pcr=guestPcr;
+                    poller.fields=legacyRing.fields;
+                    legacyRing.proven=true;
+                    legacyRing.remaining=0;
+                    legacy={};
+                    blockedSite=0;
+                    userCapture=false;
+                    trace(L"Legacy DbgPrint: verified ring output, continuing without print stops");
+                    if(!client.resume("c"))return false;
+                    awaitingStop=true;
+                    continue;
+                }
             }
             if(!line.empty() && !prints.sendUser(line)){
                 if(!lostUser)trace(L"User DbgPrint: proxy busy, dropped message");

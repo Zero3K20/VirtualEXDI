@@ -431,6 +431,51 @@ int main() {
             port.add(456,true,false,true);
             CHECK(!port.ready() && !state.observe(port,3));
         }
+        {
+            CHECK(rsp::hex(0)=="0" && rsp::hex(UINT64_MAX)=="ffffffffffffffff");
+            constexpr uint32_t base=0x80520000,meta=base+0x1000;
+            uint32_t pos=6;
+            std::string ring(8,' ');
+            auto read=[&](uint32_t a,void* dest,uint32_t n){
+                if(a==meta && n==16){
+                    uint32_t m[]={base+pos%8,pos/8,base,8};
+                    std::memcpy(dest,m,16);
+                    return true;
+                }
+                if(a<base || a-base>=8 || n>8-(a-base))return false;
+                std::memcpy(dest,ring.data()+(a-base),n);
+                return true;
+            };
+            auto append=[&](const std::string& msg){for(char c:msg)ring[pos++%8]=c;};
+            exdi::PrintFields fields{meta,meta+4,meta+8,meta+12,{}};
+            exdi::LegacyRingProbe probe;
+            probe.begin(fields);
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(probe.observe(read,"now"));
+            auto cursor=probe.before;
+            exdi::PrintPoller poller;
+            poller.fields=fields;
+            std::string data;
+            bool lost=false;
+            append("now");
+            CHECK(poller.poll(read,cursor,data,lost)==exdi::PrintPoller::Result::Publish);
+            CHECK(!lost && data=="now");
+            data.clear();
+            CHECK(poller.poll(read,cursor,data,lost)==exdi::PrintPoller::Result::Idle);
+            probe.begin(fields);
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(!probe.observe(read,"abc"));
+            append("xyz");
+            CHECK(!probe.observe(read,"abc"));
+            CHECK(!probe.observe(read,"abc") && !probe.remaining);
+            probe.begin(fields);
+            CHECK(!probe.observe([](uint32_t,void*,uint32_t){return false;},"abc"));
+            CHECK(!probe.remaining);
+        }
 #ifdef _WIN32
         {
             // Use a key outside the TCP port range to avoid live sessions.
@@ -438,8 +483,16 @@ int main() {
             exdi::PrintChannel server,proxy,watcher;
             CHECK(server.connect(key,true) && proxy.connect(key,false));
             std::string userLine;
-            CHECK(server.sendUser("first") && !server.sendUser("busy"));
-            CHECK(proxy.receiveUser(userLine) && userLine=="first" && !proxy.receiveUser(userLine));
+            for(unsigned cycle=0;cycle<4;++cycle){
+                std::string expected;
+                for(unsigned i=0;i<32;++i){
+                    auto line=std::to_string(32*cycle+i)+"\n";
+                    CHECK(server.sendUser(line));
+                    expected+=line;
+                }
+                CHECK(!server.sendUser("busy"));
+                CHECK(proxy.receiveUser(userLine) && userLine==expected && !proxy.receiveUser(userLine));
+            }
             CHECK(!server.sendUser(std::string(545,'x')));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.directPrint());
@@ -688,6 +741,15 @@ int main() {
             ring.assign(131072,'x');
             CHECK(exdi::collectPrint(last,{base,131072,base+100000,0},read,data,lost));
             CHECK(lost && data.size()==65536);
+            std::string burst;
+            for(unsigned i=0;i<32;++i)burst+="one line\n";
+            size_t sent=0;
+            unsigned calls=0;
+            CHECK(exdi::emitPrint(burst,sent,[&](const char* chunk,bool flush){
+                ++calls;
+                return flush && burst==chunk;
+            }));
+            CHECK(calls==1 && sent==burst.size());
             std::string text("A\0B\x1b%s\r\n",8);
             exdi::cleanPrint(text);
             CHECK(text=="A B %s\r\n");

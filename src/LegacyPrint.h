@@ -1,6 +1,6 @@
 #pragma once
 #include "Rsp.h"
-#include "KdVersion.h"
+#include "KernelPrint.h"
 #include <cstring>
 
 namespace exdi {
@@ -42,7 +42,8 @@ struct LegacyPrint {
     }
 
     template<class Read>
-    bool decode(const rsp::Registers& regs,Read read,std::string& line) const {
+    bool decode(const rsp::Registers& regs,Read read,std::string& line,std::string* raw=nullptr) const {
+        if(raw)raw->clear();
         line.clear();
         for(auto name:{"eip","esp","eax","ecx","edx","eflags"})
             if(!regs.count(name) || regs.at(name)>0xffffffffu)return false;
@@ -70,6 +71,7 @@ struct LegacyPrint {
         if(count>512 || ptr<0x10000 || (ptr<0x80000000)!=user ||
            uint64_t(ptr)+count>(user?0x80000000ULL:0x100000000ULL) ||
            !read(ptr,count,b) || b.size()!=count)return false;
+        if(raw)raw->assign(b.begin(),b.end());
         if(!b.back())b.pop_back();
         if(b.empty())return true;
         line=user?"[User DbgPrint] ":"[Kernel DbgPrint] ";
@@ -80,6 +82,48 @@ struct LegacyPrint {
     bool stepped(uint64_t sp,const rsp::Registers& regs) const {
         return site && regs.count("eip") && regs.at("eip")==site+length &&
                regs.count("esp") && regs.at("esp")==sp-stackBytes;
+    }
+};
+
+// A readable ring can be inactive when KD is disabled. At the next INT 2D
+// entry, prove the preceding call was logged by comparing its exact bytes.
+// No timing heuristics or text-based suppression of repeated messages.
+struct LegacyRingProbe {
+    PrintFields fields{};
+    PrintCursor before{};
+    std::string previous;
+    unsigned matches=0,remaining=0;
+    bool proven=false;
+
+    void begin(const PrintFields& f){
+        *this={};
+        fields=f;
+        remaining=4;
+    }
+    template<class Read>
+    bool observe(Read read,const std::string& raw){
+        if(!remaining || raw.empty())return false;
+        --remaining;
+        PrintCursor now;
+        if(!fields.sample(read,now)){*this={};return false;}
+        bool matched=false;
+        if(before.valid() && before.base==now.base && before.size==now.size &&
+           previous.size()<=now.size){
+            const uint64_t end=uint64_t(before.write-now.base)+previous.size();
+            const uint32_t wraps=end<now.size?before.wraps:
+                (before.wraps==UINT32_MAX?1u:before.wraps+1);
+            // Bound verification to one message, even on a very busy ring.
+            if(now.wraps==wraps && now.write-now.base==end%now.size){
+                std::string bytes;
+                bool lost=false;
+                auto last=before;
+                matched=collectPrint(last,now,read,bytes,lost) && !lost && bytes==previous;
+            }
+        }
+        matches=matched?matches+1:0;
+        before=now;
+        previous=raw;
+        return matches>=2;
     }
 };
 }

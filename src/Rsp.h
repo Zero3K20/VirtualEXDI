@@ -20,9 +20,13 @@ inline int nibble(char c) {
     return -1;
 }
 inline std::string hex(uint64_t n) {
-    std::ostringstream s;
-    s << std::hex << n;
-    return s.str();
+    char digits[16];
+    auto end=digits+sizeof(digits), first=end;
+    do {
+        *--first="0123456789abcdef"[n&15];
+        n>>=4;
+    } while(n);
+    return std::string(first,end);
 }
 inline std::string frame(const std::string& s) {
     unsigned char sum = 0;
@@ -525,13 +529,15 @@ class Client {
                 }
             }
             if (!stream.sendAll("+")) return fail("Cannot ACK response");
-            if (!decodePayload(wire, out)) return fail("Unsupported or invalid RSP encoding");
+            // Ordinary register and memory responses contain only hex.
+            if(wire.find('}')==std::string::npos && wire.find('*')==std::string::npos)out.swap(wire);
+            else if (!decodePayload(wire, out)) return fail("Unsupported or invalid RSP encoding");
             // VirtualBox r150532 appends a NUL byte to some ASCII replies (including
             // "g" and "m"). GDB tolerates this padding; textual decoders must too.
             while (!out.empty() && out.back() == '\0') out.pop_back();
             if (captureConsole && out.size() > 1 && out[0] == 'O')
                 record("RX monitor console output packet");
-            else
+            else if(tracing && traceEvents.size()<512)
                 record("RX packet: " + printable(out));
             record("TX ACK +");
             return true;
@@ -583,7 +589,7 @@ public:
         char ack = 0;
         bool gotAck = false;
         for (unsigned retry = 0; retry < 3; ++retry) {
-            record("TX command: " + printable(cmd));
+            if(tracing && traceEvents.size()<512)record("TX command: " + printable(cmd));
             if (!stream.sendAll(frame(cmd))) return fail("Cannot send RSP request");
             bool nak = false;
             if (!waitForAck(ack, nak)) return false;
@@ -666,7 +672,7 @@ public:
         if (!healthy) return false;
         error.clear();
         for (unsigned retry = 0; retry < 3; ++retry) {
-            record("TX command: " + printable(cmd));
+            if(tracing && traceEvents.size()<512)record("TX command: " + printable(cmd));
             if (!stream.sendAll(frame(cmd))) return fail("Cannot send RSP resume request");
             char ack = 0;
             bool nak = false;
