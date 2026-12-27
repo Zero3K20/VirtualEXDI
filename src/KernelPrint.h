@@ -144,6 +144,17 @@ struct PrintFields {
                 std::memcpy(&c.wraps,span+(wraps-first),4);
                 return c.valid();
             }
+            // ReactOS keeps the write pointer, base and size together
+            // while the rollover count lives on a different page.
+            if(uint64_t(write)+4==base && uint64_t(write)+8==size &&
+               (write&4095u)<=4096u-12){
+                uint32_t trio[3]{};
+                if(!read(write,trio,12) || !read(wraps,&c.wraps,4))return false;
+                c.write=trio[0];
+                c.base=trio[1];
+                c.size=trio[2];
+                return c.valid();
+            }
         }
         if (base && (!read(base,&c.base,4) || !read(size,&c.size,4))) return false;
         // Read the cursor pair together when both variables share a small span.

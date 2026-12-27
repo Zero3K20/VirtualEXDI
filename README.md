@@ -230,8 +230,16 @@ will be absent. Reboot or a change of ring can trigger new discovery.
 
 Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` once per run with enough direct messages. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
 
-Without a usable ring, direct capture uses a VirtualBox hardware execution breakpoint and a verified
-single step per service call. It can slow a busy VM and drop output if
+Without a usable ring, NT 5.x direct capture still stops once per print.
+If the stub supplies the x86 resume flag (RF), the worker first checks a
+normal step, then checks a step with the execution breakpoint armed.
+Both must advance the expected instruction and stack and clear RF.
+The log entry `Legacy DbgPrint: verified RF resume with Z1 armed` means
+subsequent eligible prints can continue directly. No register writes are
+required. An immediate repeat of the same register snapshot disables the
+shortcut for that run. The timing line includes the number of RF continues.
+Compare the mean and check for missing or repeated numbered messages,
+then interrupt and resume. Direct capture can slow a busy VM and drop output if
 WinDbg is busy. It yields to data watchpoints. An unsupported entry or
 rejected breakpoint leaves the ring reader available. If the stub rejects
 live insertion, the next normal Run retries. Unexpected traps stay visible

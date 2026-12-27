@@ -50,6 +50,38 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 int main() {
     try {
         {
+            exdi::PrintFields fields{0x806017e8,0x806127a4,0x806017ec,0x806017f0,{}};
+            unsigned reads=0;
+            auto read=[&](uint32_t a,void* dest,uint32_t n){
+                ++reads;
+                uint32_t values[]={0x806127c0,0x806127c0,0x8000,0};
+                if(a==fields.write && n==12)std::memcpy(dest,values,n);
+                else if(a==fields.wraps && n==4)std::memcpy(dest,values+3,n);
+                else return false;
+                return true;
+            };
+            exdi::PrintCursor cursor;
+            CHECK(fields.sample(read,cursor) && reads==2 && cursor.write==cursor.base &&
+                  cursor.base==0x806127c0 && cursor.size==0x8000 && !cursor.wraps);
+        }
+        {
+            // ReactOS x86 trace at KiDebugService and after sub esp,68h.
+            exdi::LegacyResume resume;
+            const uint32_t site=0x80403c2f;
+            rsp::Registers before={{"eip",site},{"eflags",0x210046},{"esp",0xafa8848c}};
+            rsp::Registers after={{"eip",site+3},{"eflags",0x200086},{"esp",0xafa88424}};
+            CHECK(!resume.keep(site,before));
+            resume.observe(site,before,after,false);
+            CHECK(resume.keep(site,before) && !resume.verified);
+            resume.observe(site,before,after,true);
+            CHECK(resume.verified && resume.keep(site,before));
+            CHECK(!resume.keep(site+1,before) && !resume.keep(site,after));
+            auto single=before;single["eflags"]|=0x100;
+            CHECK(!resume.keep(site,single));
+            resume.previous=before;
+            CHECK(!resume.keep(site,before) && resume.disabled);
+        }
+        {
             using L=exdi::LegacyPrint;
             CHECK(L::supported(2600,5,1) && L::supported(3790,5,2));
             CHECK(L::supported(0,5,1) && L::supported(0,5,2));

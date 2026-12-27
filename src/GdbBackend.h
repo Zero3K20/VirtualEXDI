@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <thread>
 #include <chrono>
+#include <utility>
 #include "PrintChannel.h"
 #include "AutoLog.h"
 #include "Watchpoints.h"
@@ -1019,36 +1020,47 @@ public:
         poller.pcr=guestPcr;
         using Clock=std::chrono::steady_clock;
         Clock::duration captureTime{};
-        unsigned captures=0;
+        unsigned captures=0,fast=0;
+        exdi::LegacyResume resume;
+        auto expose=[&](){
+            if(userPrint.site && !userPrint.set(client,0))
+                trace(L"DbgPrint: failed to remove internal breakpoint at stop");
+            return true;
+        };
         for(;;){
             const bool received=waitWithOutput(stop,poller);
             awaitingStop=false;
             if(!received || !userPrint.site)return received;
             const auto started=Clock::now();
             const auto address=userPrint.site;
-            // Keep cleanup active through the temporary disarm/step window.
-            if(!userPrint.set(client,0)){
+            const bool direct=legacy.site==address;
+            // Keep the original disarm-first path until a normal verified
+            // step has demonstrated the RF transition at this exact site.
+            const bool candidate=direct && !resume.disabled && resume.site==address &&
+                !legacyRing.remaining && exdi::UserPrint::trap(stop);
+            if(!candidate && !userPrint.set(client,0)){
                 trace(L"User DbgPrint: Z1 removal failed, returning control to WinDbg");
                 return true;
             }
-            if(!client.lastStopNotification().empty())return true;
-            if(interruptPending || crash.latched || prints.pendingBugCheck() ||
-               !exdi::UserPrint::trap(stop))return true;
+            if(!client.lastStopNotification().empty() || interruptPending ||
+               crash.latched || prints.pendingBugCheck() || !exdi::UserPrint::trap(stop))return expose();
             rsp::Registers snapshot;
             if(FAILED(refreshStoppedRegisters(snapshot)) || !snapshot.count("eip") ||
-               snapshot.at("eip")!=address)return true;
+               snapshot.at("eip")!=address)return expose();
+            bool armed=candidate && resume.keep(address,snapshot);
+            if(candidate && !armed && !userPrint.set(client,0))return true;
+            if(interruptPending || !client.lastStopNotification().empty())return expose();
             blockedSite=address;
             std::string line;
             auto read=[this](uint32_t a,uint32_t n,std::vector<uint8_t>& bytes){
                 return !interruptPending && client.readPrint(a,n,bytes);
             };
-            const bool direct=legacy.site==address;
             std::string raw;
             const bool verified=direct?legacy.decode(snapshot,read,line,legacyRing.remaining?&raw:nullptr,client.maxPacket()/2):
                                         exdi::UserPrint{address}.decode(snapshot,read,line,client.maxPacket()/2);
             if(!verified || !client.lastStopNotification().empty()){
                 trace(L"User DbgPrint: unverified stop, leaving target stopped");
-                return true;
+                return expose();
             }
             if(direct && !raw.empty() && prints.ready()){
                 auto copy=[&](uint32_t a,void* dest,uint32_t n){
@@ -1085,20 +1097,41 @@ public:
                 if(!lostUser)trace(L"User DbgPrint: proxy busy, dropped message");
                 lostUser=true;
             }else lostUser=false;
-            if(interruptPending)return true;
-            // Step only the verified entry instruction. Never retry a missing stop.
-            if(!client.request("s",stop))return false;
-            rsp::Registers after;
-            if(!exdi::UserPrint::trap(stop) || FAILED(refreshStoppedRegisters(after)) ||
-               !(direct?legacy.stepped(snapshot.at("esp"),after):
-                         exdi::UserPrint::stepped(address,snapshot.at("esp"),stop,after)) ||
-               !client.lastStopNotification().empty()){
-                trace(L"User DbgPrint: unexpected step, returning control to WinDbg");
-                return true;
+            if(interruptPending)return expose();
+            if(armed && resume.verified){
+                resume.previous=std::move(snapshot);
+                ++fast;
+            }else{
+                rsp::Registers after;
+                for(;;){
+                    if(!client.request("s",stop))return false;
+                    if(!exdi::UserPrint::trap(stop) || FAILED(refreshStoppedRegisters(after)) ||
+                       !client.lastStopNotification().empty() || interruptPending)return expose();
+                    if(armed && snapshot==after){
+                        // Trial hit the same Z1 before executing anything.
+                        // Disarm and step once without forwarding twice.
+                        resume.disabled=true;
+                        armed=false;
+                        if(!userPrint.set(client,0) || interruptPending ||
+                           !client.lastStopNotification().empty())return true;
+                        trace(L"Legacy DbgPrint: armed step retrapped, using disarmed steps");
+                        continue;
+                    }
+                    if(!(direct?legacy.stepped(snapshot.at("esp"),after):
+                                exdi::UserPrint::stepped(address,snapshot.at("esp"),stop,after))){
+                        trace(L"User DbgPrint: unexpected step, returning control to WinDbg");
+                        return expose();
+                    }
+                    if(direct){
+                        resume.observe(address,snapshot,after,armed);
+                        if(resume.verified)trace(L"Legacy DbgPrint: verified RF resume with Z1 armed");
+                    }
+                    break;
+                }
             }
             blockedSite=0;
             std::lock_guard<std::mutex> guard(liveRead);
-            if(interruptPending)return true;
+            if(interruptPending || closingPrint)return expose();
             if(!userPrint.set(client,address)){
                 trace(L"User DbgPrint: rearm failed, leaving target stopped");
                 return true;
@@ -1113,7 +1146,8 @@ public:
                 captureTime+=Clock::now()-started;
                 if(++captures==64){
                     const auto us=std::chrono::duration_cast<std::chrono::microseconds>(captureTime).count();
-                    traceAscii("DbgPrint direct: first 64 prints, mean stop-to-resume us="+std::to_string(us/64));
+                    traceAscii("DbgPrint direct: first 64 prints, mean stop-to-resume us="+std::to_string(us/64)+
+                               " RF continues="+std::to_string(fast));
                 }
             }
         }

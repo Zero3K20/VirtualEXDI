@@ -93,6 +93,39 @@ struct LegacyPrint {
     }
 };
 
+// Only trust the resume flag supplied by the stub after a step with
+// Z1 still armed has advanced the expected instruction and cleared RF.
+// Never write flags or infer progress from the message text.
+struct LegacyResume {
+    uint32_t site=0;
+    bool verified=false,disabled=false;
+    rsp::Registers previous;
+
+    static bool rf(const rsp::Registers& regs){
+        const auto flags=regs.find("eflags");
+        return flags!=regs.end() && (flags->second&0x10100u)==0x10000u;
+    }
+    bool keep(uint32_t address,const rsp::Registers& regs){
+        if(disabled || !address || address!=site || !rf(regs))return false;
+        // A stub can behave differently on continue and step. Never spin
+        // on an unchanged snapshot. Preserve legitimate repeated prints.
+        if(verified && regs==previous){disabled=true;return false;}
+        return true;
+    }
+    void observe(uint32_t address,const rsp::Registers& before,
+                 const rsp::Registers& after,bool armed){
+        if(disabled)return;
+        if(!rf(before) || !after.count("eflags") || (after.at("eflags")&0x10100u)){
+            site=0;
+            verified=false;
+            return;
+        }
+        site=address;
+        verified=armed;
+        previous.clear();
+    }
+};
+
 // A readable ring can be inactive when KD is disabled. At the next INT 2D
 // entry, prove the preceding call was logged by comparing its exact bytes.
 // No timing heuristics or text-based suppression of repeated messages.
