@@ -662,6 +662,8 @@ public:
         if(!client.attachDuringBoot(features,stop,x64?"amd64":"i386",reopen,slot!=0)){
             traceAscii(client.lastError());traceRspLog();stream.close();return E_FAIL;
         }
+        trace(stream.immediateAck()?L"GDB socket: immediate TCP acknowledgements enabled":
+                              L"GDB socket: using host TCP acknowledgement defaults");
         traceAscii("qSupported: "+features);traceAscii("Stop: "+stop);
 
         bool haveTargetDescription = client.readTargetXml(targetXml) &&
@@ -1015,10 +1017,14 @@ public:
     bool waitForDebuggerStop(std::string& stop){
         exdi::PrintPoller poller;
         poller.pcr=guestPcr;
+        using Clock=std::chrono::steady_clock;
+        Clock::duration captureTime{};
+        unsigned captures=0;
         for(;;){
             const bool received=waitWithOutput(stop,poller);
             awaitingStop=false;
             if(!received || !userPrint.site)return received;
+            const auto started=Clock::now();
             const auto address=userPrint.site;
             // Keep cleanup active through the temporary disarm/step window.
             if(!userPrint.set(client,0)){
@@ -1034,12 +1040,12 @@ public:
             blockedSite=address;
             std::string line;
             auto read=[this](uint32_t a,uint32_t n,std::vector<uint8_t>& bytes){
-                return !interruptPending && client.read(a,n,bytes);
+                return !interruptPending && client.readPrint(a,n,bytes);
             };
             const bool direct=legacy.site==address;
             std::string raw;
-            const bool verified=direct?legacy.decode(snapshot,read,line,legacyRing.remaining?&raw:nullptr):
-                                        exdi::UserPrint{address}.decode(snapshot,read,line);
+            const bool verified=direct?legacy.decode(snapshot,read,line,legacyRing.remaining?&raw:nullptr,client.maxPacket()/2):
+                                        exdi::UserPrint{address}.decode(snapshot,read,line,client.maxPacket()/2);
             if(!verified || !client.lastStopNotification().empty()){
                 trace(L"User DbgPrint: unverified stop, leaving target stopped");
                 return true;
@@ -1103,6 +1109,13 @@ public:
             }
             if(!client.resume("c"))return false;
             awaitingStop=true;
+            if(!line.empty() && captures<64){
+                captureTime+=Clock::now()-started;
+                if(++captures==64){
+                    const auto us=std::chrono::duration_cast<std::chrono::microseconds>(captureTime).count();
+                    traceAscii("DbgPrint direct: first 64 prints, mean stop-to-resume us="+std::to_string(us/64));
+                }
+            }
         }
     }
     HRESULT run(){

@@ -22,7 +22,7 @@ struct UserPrint {
         return true;
     }
     template<class Read>
-    bool decode(const rsp::Registers& r,Read read,std::string& line) const {
+    bool decode(const rsp::Registers& r,Read read,std::string& line,size_t maxRead=512) const {
         line.clear();
         for(auto key:{"eip","eax","esp","ebp","eflags"})
             if(!r.count(key) || r.at(key)>0xffffffffu)return false;
@@ -38,15 +38,27 @@ struct UserPrint {
         if(!read(site-6,15,bytes) || bytes.size()!=15 ||
            !std::equal(prefix.begin(),prefix.end(),bytes.begin()) ||
            bytes[12]!=0x89 || bytes[13]!=0x75 || bytes[14]!=0xfc)return false;
-        if(!read(bp-0x28c,28,bytes) || bytes.size()!=28 ||
+        // The record and inline text share this verified ntdll stack
+        // frame. Fetch short messages with the record on a single page.
+        constexpr uint32_t offset=0x28c-0x21c, span=offset+144;
+        const uint32_t record=bp-0x28c;
+        const bool combined=span<=maxRead && (record&4095u)<=4096u-span;
+        const uint32_t take=combined?span:28;
+        if(!read(record,take,bytes) || bytes.size()!=take ||
            kd::read32(bytes,0)!=0x40010006 || kd::read32(bytes,4) ||
            kd::read32(bytes,8) || kd::read32(bytes,16)!=2 ||
            kd::read32(bytes,24)!=bp-0x21c)return false;
         const auto n=kd::read32(bytes,20);
-        if(n<2 || n>512 || !read(bp-0x21c,n,bytes) || bytes.size()!=n ||
-           bytes.back() || std::find(bytes.begin(),bytes.end()-1,0)!=bytes.end()-1)return false;
+        if(n<2 || n>512)return false;
+        uint32_t start=offset;
+        if(!combined || n>span-offset){
+            if(!read(bp-0x21c,n,bytes) || bytes.size()!=n)return false;
+            start=0;
+        }
+        auto first=bytes.begin()+start,last=first+(n-1);
+        if(*last || std::find(first,last,0)!=last)return false;
         line="[User DbgPrint] ";
-        line.append(bytes.begin(),bytes.end()-1);
+        line.append(first,last);
         if(line.back()!='\n')line+='\n';
         return true;
     }

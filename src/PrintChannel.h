@@ -36,6 +36,10 @@ class PrintChannel {
         struct DirectLine { uint32_t length; char bytes[544]; } direct[directSlots];
     };
     HANDLE handle=nullptr;
+    HANDLE published=nullptr;
+    void notify() const {
+        if(published)SetEvent(published);
+    }
     Box* box=nullptr;
     unsigned head() const {return static_cast<unsigned>(InterlockedCompareExchange(&box->head,0,0));}
     unsigned tail() const {return static_cast<unsigned>(InterlockedCompareExchange(&box->tail,0,0));}
@@ -46,6 +50,7 @@ public:
     PrintChannel& operator=(const PrintChannel&)=delete;
     ~PrintChannel() {
         releaseView();
+        if (published) CloseHandle(published);
         if (handle) CloseHandle(handle);
     }
     void releaseView() {
@@ -67,7 +72,16 @@ public:
         if (!handle) return false;
         box=static_cast<Box*>(MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(Box)));
         if (!box) { DWORD error=GetLastError(); CloseHandle(handle); handle=nullptr; SetLastError(error); }
+        if(box){
+            // The mapping is authoritative. This auto-reset event is only a
+            // wakeup hint and can coalesce multiple publications.
+            swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v16.Data.%u",port);
+            published=CreateEventW(nullptr,FALSE,FALSE,name);
+        }
         return box!=nullptr;
+    }
+    DWORD waitForOutput(DWORD timeout) const {
+        return published?WaitForSingleObject(published,timeout):WAIT_FAILED;
     }
     // Called only at a debugger stop, with the run worker quiescent.
     void start(PrintCursor cursor) {
@@ -154,12 +168,14 @@ public:
     }
     void signalWatch(bool hit,bool inferred=false) {
         if(box)InterlockedExchange(&box->watchStop,hit?(inferred?2:1):0);
+        if(hit)notify();
     }
     LONG pendingWatch() const {
         return box?InterlockedCompareExchange(&box->watchStop,0,0):0;
     }
     void signalBugCheck(uint32_t code) {
         if(box)InterlockedExchange(&box->bugCheck,static_cast<LONG>(code));
+        if(code)notify();
     }
     uint32_t pendingBugCheck() const {
         return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->bugCheck,0,0)):0;
@@ -183,6 +199,7 @@ public:
         std::memcpy(item.bytes,line.data(),line.size());
         item.length=static_cast<uint32_t>(line.size());
         InterlockedExchange(&box->userTail,static_cast<LONG>((t+1)%directSlots));
+        notify();
         return true;
     }
     bool receiveUser(std::string& line) {
@@ -223,6 +240,7 @@ public:
         batch.cursor=cursor;
         box->cursor=cursor;
         InterlockedExchange(&box->tail,static_cast<LONG>((t+1)%slots));
+        notify();
     }
     bool receive(PrintCursor& cursor,std::string& data,bool& lost) {
         const auto status=state();

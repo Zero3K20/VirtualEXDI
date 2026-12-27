@@ -86,6 +86,20 @@ int main() {
                 std::string line;
                 CHECK(trap.decode(regs,read,line));
                 CHECK(line==(user?"[User DbgPrint] x%y\n":"[Kernel DbgPrint] x%y\n"));
+                if(!user){
+                    unsigned reads=0;
+                    regs["ecx"]=sp+64;
+                    auto combined=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                        ++reads;
+                        if(a!=sp || n!=68)return read(a,n,out);
+                        out.assign(n,0xcc);
+                        std::memcpy(out.data(),frame,12);
+                        std::memcpy(out.data()+64,"x%y",4);
+                        return true;
+                    };
+                    CHECK(trap.decode(regs,combined,line) && reads==3 && line=="[Kernel DbgPrint] x%y\n");
+                    regs["ecx"]=text;
+                }
                 bad=true;CHECK(!trap.decode(regs,read,line));bad=false;
                 regs["edx"]=513;CHECK(!trap.decode(regs,read,line));
                 regs["eax"]=3;CHECK(trap.decode(regs,read,line) && line.empty());
@@ -180,13 +194,29 @@ int main() {
             put(0,0x40010006);put(16,2);put(20,3);put(24,bp-0x21c);
             auto read=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
                 if(a==pc-6)out=code;
-                else if(a==bp-0x28c)out=record;
+                else if(a==bp-0x28c){
+                    out=record;
+                    if(n==256){
+                        out.resize(n,0xaa);
+                        std::copy_n(data.begin(),(std::min)(data.size(),size_t(144)),out.begin()+112);
+                    }
+                }
                 else if(a==bp-0x21c)out=data;
                 else return false;
                 return out.size()==n;
             };
             std::string line;
             CHECK(u.decode(r,read,line) && line=="[User DbgPrint] x%\n");
+            unsigned reads=0;
+            auto counted=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                ++reads;
+                return read(a,n,out);
+            };
+            CHECK(u.decode(r,counted,line) && reads==2);
+            reads=0;CHECK(u.decode(r,counted,line,128) && reads==3);
+            data.assign(145,'q');data.back()=0;put(20,145);reads=0;
+            CHECK(u.decode(r,counted,line) && reads==3 && line=="[User DbgPrint] "+std::string(144,'q')+"\n");
+            data={'x','%',0};put(20,3);
             record[0]=5;CHECK(!u.decode(r,read,line));record[0]=6;
             put(24,0x80123400);CHECK(!u.decode(r,read,line));put(24,bp-0x21c);
             put(20,513);CHECK(!u.decode(r,read,line));put(20,3);
@@ -498,6 +528,7 @@ int main() {
                     expected+=line;
                 }
                 CHECK(!server.sendUser("busy"));
+                CHECK(proxy.waitForOutput(0)==WAIT_OBJECT_0 && proxy.waitForOutput(0)==WAIT_TIMEOUT);
                 CHECK(proxy.receiveUser(userLine) && userLine==expected && !proxy.receiveUser(userLine));
             }
             CHECK(!server.sendUser(std::string(545,'x')));
@@ -522,6 +553,7 @@ int main() {
             CHECK(server.pollDelay(30)==30 && server.pollDelay(250)==50);
             const exdi::PrintCursor win7{0x837bc000,4096,0x837bc0e5,0};
             server.send(win7,"driver message",false);
+            CHECK(proxy.waitForOutput(0)==WAIT_OBJECT_0 && proxy.waitForOutput(0)==WAIT_TIMEOUT);
             CHECK(server.ready() && server.pollDelay(0)==0);
             exdi::PrintCursor received;
             std::string text;
@@ -1445,6 +1477,18 @@ int main() {
 
         // Draining trace events allows later requests to be traced after more
         // than the client's per-batch event limit has been logged.
+        {
+            Fake stream;
+            stream.input="+"+rsp::frame("deadcafe")+"+"+rsp::frame("babe");
+            rsp::Client reader(stream);
+            reader.enableTrace();
+            CHECK(reader.readPrint(0x1234,4,data) && data.size()==4);
+            for(const auto& event:reader.takeTraceLog())CHECK(event.find("deadcafe")==std::string::npos);
+            CHECK(reader.read(0x1234,2,data));
+            bool restored=false;
+            for(const auto& event:reader.takeTraceLog())restored|=event=="RX packet: babe";
+            CHECK(restored);
+        }
         Fake traceFake;
         traceFake.input = "+" + rsp::frame("PacketSize=4000") +
             "+" + rsp::frame("T05thread:1;");

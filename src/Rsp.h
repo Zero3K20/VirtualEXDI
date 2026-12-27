@@ -459,7 +459,7 @@ class Client {
     size_t packetSize = 1024;
     std::string error;
     std::string stopNotification;
-    bool tracing = false;
+    bool tracing = false, printRead = false;
     bool captureConsole = false;
     std::string consoleOutput;
     std::vector<std::string> traceEvents;
@@ -537,7 +537,7 @@ class Client {
             while (!out.empty() && out.back() == '\0') out.pop_back();
             if (captureConsole && out.size() > 1 && out[0] == 'O')
                 record("RX monitor console output packet");
-            else if(tracing && traceEvents.size()<512)
+            else if(tracing && !printRead && traceEvents.size()<512)
                 record("RX packet: " + printable(out));
             record("TX ACK +");
             return true;
@@ -985,6 +985,13 @@ public:
         return true;
     }
 
+    // A combined print read can include padding or unrelated stack bytes.
+    // Keep the request diagnostics but never log its response payload.
+    bool readPrint(uint64_t address, size_t length, std::vector<uint8_t>& bytes) {
+        struct Restore { bool& flag; ~Restore(){flag=false;} } restore{printRead};
+        printRead=true;
+        return read(address,length,bytes);
+    }
     bool read(uint64_t address, size_t length, std::vector<uint8_t>& bytes) {
         bytes.clear();
         if (!length || length > 16 * 1024 * 1024 || address > UINT64_MAX - (length - 1)) return false;
@@ -1012,7 +1019,7 @@ public:
                 detail << "RSP memory read failed: address=0x" << std::hex
                        << (address + bytes.size()) << " length=0x" << take
                        << " replyLength=0x" << reply.size()
-                       << " reply=\"" << reply.substr(0, 80) << "\"";
+                       << " reply=\"" << (printRead?"<print data>":reply.substr(0, 80)) << "\"";
                 error = detail.str();
                 bytes.clear();
                 return false;

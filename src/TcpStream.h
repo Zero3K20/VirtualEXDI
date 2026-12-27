@@ -6,6 +6,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <iphlpapi.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "iphlpapi.lib")
@@ -29,6 +30,7 @@ class TcpStream final:public Stream {
 #ifdef _WIN32
     using Sock=SOCKET; static constexpr Sock invalid=INVALID_SOCKET;
     bool started=false;
+    bool quickAck=false;
 #else
     using Sock=int; static constexpr Sock invalid=-1;
 #endif
@@ -44,6 +46,7 @@ public:
 #endif
     }
 #ifdef _WIN32
+    bool immediateAck() const {return quickAck;}
     // Match the server half of this exact connection, including our ephemeral port.
     DWORD peerPid() const {
         const SOCKET active = sock.load();
@@ -95,7 +98,15 @@ public:
         timeval tv{5,0};setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
 #endif
         sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(static_cast<unsigned short>(port));a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-        if(connect(connected,reinterpret_cast<sockaddr*>(&a),sizeof(a))!=0){close();return false;}return true;
+        if(connect(connected,reinterpret_cast<sockaddr*>(&a),sizeof(a))!=0){close();return false;}
+#if defined(_WIN32) && defined(SIO_TCP_SET_ACK_FREQUENCY)
+        // VBox can send the RSP '+' and its reply in separate small writes.
+        // TCP_NODELAY on our end only controls our own outgoing packets.
+        DWORD frequency=1,returned=0;
+        quickAck=WSAIoctl(connected,SIO_TCP_SET_ACK_FREQUENCY,&frequency,sizeof(frequency),
+                         nullptr,0,&returned,nullptr,nullptr)==0;
+#endif
+        return true;
     }
     void close() override {Sock closing=sock.exchange(invalid);if(closing!=invalid){
 #ifdef _WIN32

@@ -260,6 +260,11 @@ public:
     uint32_t pendingBugCheck() const { return channel.pendingBugCheck(); }
     void acknowledgeBugCheck() { channel.signalBugCheck(0); }
     bool polling() const { return streaming; }
+    ULONG dispatchTimeout() const {
+        // Missing event handles retain the original DbgEng wait. Always
+        // dispatch callbacks, including under continuous output.
+        return channel.waitForOutput(2)==WAIT_FAILED?2u:0u;
+    }
     void pump(IDebugControl* ctl,IDebugClient* client=nullptr) {
         if (!live()) { drain(ctl,client); return; }
         if (GetTickCount64()<retryAt) return;

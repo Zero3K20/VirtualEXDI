@@ -336,7 +336,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     bool identified=false;
     ULONGLONG statusDeadline=0,watchRetry=0;
     while (!events->ended) {
-        hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? 2 : 100);
+        hr=client->DispatchCallbacks(!startup && output.polling() && !wasStopped ? output.dispatchTimeout() : 100);
         if (FAILED(hr)) { logResult("DispatchCallbacks failed",hr); break; }
         if (events->ended) break;
         const auto elapsed=GetTickCount64()-start;

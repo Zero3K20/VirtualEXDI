@@ -141,7 +141,7 @@ Start classic WinDbg with the ExdiVBox `-kx` command below. The proxy sends text
 
 **Buffer mode.** Rebuild and register both DLLs together. No VirtualBox serial port, named pipe or launcher change is required. Start the VM and attach. While the guest runs, trigger a known kernel print and verify that it appears before pressing Ctrl+Break. Resume and check that previous messages are not repeated.
 
-The run worker reads the x86 KDBG print fields and new buffer bytes over the existing VirtualBox GDB connection. It polls immediately after output and backs off to 10 ms when quiet. A per-session queue holds up to four batches while WinDbg renders previous messages. The server checks a full queue every 1 ms. During normal running the proxy checks for output every 2 ms. These are requested waits. Actual latency also depends on VirtualBox, host scheduling and WinDbg. A busy guest can still overwrite a small ring.
+The run worker reads the x86 KDBG print fields and new buffer bytes over the existing VirtualBox GDB connection. It polls immediately after output and backs off to 10 ms when quiet. A per-session queue holds up to four batches while WinDbg renders previous messages. The server checks a full queue every 1 ms. During normal running a per-port Windows event wakes the proxy as soon as either queue publishes output. The 2 ms fallback keeps debugger callbacks moving even during quiet periods. The server requests immediate TCP acknowledgements on the loopback connection when supported and logs the result. These are requested waits. Actual latency also depends on VirtualBox, host scheduling and WinDbg. A busy guest can still overwrite a small ring.
 
 When the writer advances during a copy, the server reuses the verified position for the next sample. If the writer laps the reader, the worker discards the inconsistent copy and retries after 1 ms without repeating kernel discovery. Failed memory reads still trigger rediscovery. To compare builds, use a numbered stream of guest messages, check for gaps or repeats in WinDbg, interrupt during the burst and verify that output resumes after `g`.
 
@@ -227,6 +227,8 @@ and leaves the breakpoint disarmed. Polling starts before the current
 message runs. Compare numbered messages before and after the switch.
 If a guest logs only some types of print, subsequent unlogged messages
 will be absent. Reboot or a change of ring can trigger new discovery.
+
+Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` once per run with enough direct messages. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
 
 Without a usable ring, direct capture uses a VirtualBox hardware execution breakpoint and a verified
 single step per service call. It can slow a busy VM and drop output if
