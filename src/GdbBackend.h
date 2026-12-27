@@ -282,14 +282,19 @@ class GdbBackend {
     // Internal print stops stay in the same Run. Keep the scheduling
     // deadlines so a burst cannot cause one COM/KPCR scan per message.
     std::chrono::steady_clock::time_point nextCheck{},nextDescriptor{};
-    bool waitWithOutput(std::string& stop,exdi::PrintPoller& poller) {
+    bool waitWithOutput(std::string& stop,exdi::PrintPoller& poller,rsp::PrintTiming& polling) {
         std::vector<uint8_t> scratch;
-        auto read=[this,&scratch](uint32_t addr,void* dest,uint32_t n) {
+        auto read=[this,&scratch,&polling](uint32_t addr,void* dest,uint32_t n) {
             while(n) {
                 std::lock_guard<std::mutex> guard(liveRead);
                 if(interruptPending || !client.lastStopNotification().empty())return false;
                 uint32_t take=(std::min)(n,4096u-(addr&4095u));
+                const bool sample=polling.memAck.count<64;
+                rsp::Client::MeasurePrint measure(client,sample?&polling:nullptr);
                 if(!client.read(addr,take,scratch) || !client.lastStopNotification().empty())return false;
+                if(sample && (polling.memAck.count==1 || polling.memAck.count>=64))
+                    traceAscii("RSP live reads count/mean-us m-ack="+polling.memAck.summary()+
+                               " m-reply="+polling.memReply.summary());
                 std::memcpy(dest,scratch.data(),take);
                 dest=static_cast<char*>(dest)+take;
                 addr+=take;
@@ -1023,16 +1028,23 @@ public:
         bool reportedVerification=false;
         unsigned captures=0,fast=0;
         exdi::LegacyResume resume;
+        exdi::LegacyPrint::CodeWindow code;
+        const bool reuseCode=env(L"EXDIVBOX_STRICT_PRINT_CODE")!=L"1";
+        rsp::PrintTiming transactions,polling;
+        unsigned hits=0;
         auto expose=[&](){
             if(userPrint.site && !userPrint.set(client,0))
                 trace(L"DbgPrint: failed to remove internal breakpoint at stop");
             return true;
         };
         for(;;){
-            const bool received=waitWithOutput(stop,poller);
+            const auto priorTime=legacyTime;
+            const bool received=waitWithOutput(stop,poller,polling);
+            if(priorTime!=legacyTime)code={};
             awaitingStop=false;
             if(!received || !userPrint.site)return received;
             const auto started=Clock::now();
+            rsp::Client::MeasurePrint measure(client,captures<64?&transactions:nullptr);
             const auto address=userPrint.site;
             const bool direct=legacy.site==address;
             // Keep the original disarm-first path until a normal verified
@@ -1058,12 +1070,17 @@ public:
                 return !interruptPending && client.readPrint(a,n,bytes);
             };
             std::string raw;
-            const bool verified=direct?legacy.decode(snapshot,read,line,legacyRing.remaining?&raw:nullptr,client.maxPacket()/2):
+            const bool eligible=reuseCode && direct && armed && resume.verified && !legacyRing.remaining;
+            if(!eligible)code={};
+            const auto before=code.remaining;
+            const bool verified=direct?legacy.decode(snapshot,read,line,legacyRing.remaining?&raw:nullptr,
+                                                     client.maxPacket()/2,eligible?&code:nullptr):
                                         exdi::UserPrint{address}.decode(snapshot,read,line,client.maxPacket()/2);
             if(!verified || !client.lastStopNotification().empty()){
                 trace(L"User DbgPrint: unverified stop, leaving target stopped");
                 return expose();
             }
+            if(before && code.entry && code.remaining+1==before)++hits;
             if(direct && !raw.empty() && prints.ready()){
                 auto copy=[&](uint32_t a,void* dest,uint32_t n){
                     std::vector<uint8_t> bytes;
@@ -1166,6 +1183,10 @@ public:
                                " RF continues="+std::to_string(fast)+" repeats="+std::to_string(resume.repeats)+
                                " mean us: disarm+regs="+mean(registerTime)+" decode+probe="+mean(decodeTime)+
                                " publish+step="+mean(stepTime)+" rearm+resume="+mean(resumeTime));
+                    traceAscii("RSP direct count/mean-us g-ack="+transactions.regsAck.summary()+
+                               " g-reply="+transactions.regsReply.summary()+" m-ack="+transactions.memAck.summary()+
+                               " m-reply="+transactions.memReply.summary()+" c-ack="+transactions.continueAck.summary()+
+                               " code-reuses="+std::to_string(hits));
                 }
             }
         }

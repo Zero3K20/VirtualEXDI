@@ -2,6 +2,7 @@
 #include "Rsp.h"
 #include "KernelPrint.h"
 #include <cstring>
+#include <chrono>
 
 namespace exdi {
 // NT 5.x x86 routes DebugService through IDT vector 2D. Inspect the entry
@@ -41,8 +42,19 @@ struct LegacyPrint {
         return true;
     }
 
+    // Run-worker local. Never retain stack, message or user code bytes.
+    struct CodeWindow {
+        using Clock=std::chrono::steady_clock;
+        uint32_t entry=0,signature=0,caller=0;
+        unsigned remaining=0;
+        Clock::time_point expires{};
+    };
+
     template<class Read>
-    bool decode(const rsp::Registers& regs,Read read,std::string& line,std::string* raw=nullptr,size_t maxRead=512) const {
+    bool decode(const rsp::Registers& regs,Read read,std::string& line,std::string* raw=nullptr,size_t maxRead=512,
+                CodeWindow* window=nullptr) const {
+        const CodeWindow prior=window?*window:CodeWindow{};
+        if(window)*window={}; // Fail closed on every early return.
         if(raw)raw->clear();
         line.clear();
         for(auto name:{"eip","esp","eax","ecx","edx","eflags"})
@@ -52,8 +64,6 @@ struct LegacyPrint {
         auto sp=static_cast<uint32_t>(regs.at("esp"));
         if(sp<0x80001000 || sp>0xfffffff4)return false;
         std::vector<uint8_t> b;
-        if(!read(site,6,b) || b.size()!=6 || kd::read32(b,0)!=opcode ||
-           (length==6 && kd::read16(b,4)))return false;
         const auto service=regs.at("eax");
         const auto ptr=static_cast<uint32_t>(regs.at("ecx"));
         const auto count=static_cast<uint32_t>(regs.at("edx"));
@@ -65,12 +75,20 @@ struct LegacyPrint {
         if(!read(sp,take,b) || b.size()!=take)return false;
         const auto ip=kd::read32(b,0);
         const auto cs=kd::read16(b,4);
-        std::vector<uint8_t> instruction;
         const bool user=cs==0x1b;
         if((!user && cs!=8) || ip<0x10002 || ip==0xffffffffu ||
-           (ip<0x80000000)!=user || (kd::read32(b,8)&0x20100u) ||
-           !read(ip-2,3,instruction) || instruction.size()!=3 ||
-           instruction[0]!=0xcd || instruction[1]!=0x2d || instruction[2]!=0xcc)return false;
+           (ip<0x80000000)!=user || (kd::read32(b,8)&0x20100u))return false;
+        const bool eligible=window && !user && service==1 && count && !raw &&
+            ptr>=0x80000000 && regs.count("cs") && regs.at("cs")==8;
+        const bool reuse=eligible && prior.remaining && prior.entry==site &&
+            prior.signature==opcode && prior.caller==ip && CodeWindow::Clock::now()<prior.expires;
+        if(!reuse){
+            std::vector<uint8_t> instruction;
+            if(!read(site,6,instruction) || instruction.size()!=6 || kd::read32(instruction,0)!=opcode ||
+               (length==6 && kd::read16(instruction,4)))return false;
+            if(!read(ip-2,3,instruction) || instruction.size()!=3 ||
+               instruction[0]!=0xcd || instruction[1]!=0x2d || instruction[2]!=0xcc)return false;
+        }
         // Other defined services (prompt, symbol notifications, command)
         // must still run in the guest. Never interpret their arguments.
         if(service!=1)return service>=2 && service<=5;
@@ -82,6 +100,14 @@ struct LegacyPrint {
         if(raw)raw->assign(b.begin(),b.end());
         if(!b.back())b.pop_back();
         if(b.empty())return true;
+        if(eligible){
+            if(reuse){
+                *window=prior;
+                --window->remaining;
+            }else{
+                *window={site,opcode,ip,15,CodeWindow::Clock::now()+std::chrono::seconds(2)};
+            }
+        }
         line=user?"[User DbgPrint] ":"[Kernel DbgPrint] ";
         line.append(b.begin(),b.end());
         if(line.back()!='\n')line+='\n';

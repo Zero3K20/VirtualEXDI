@@ -230,6 +230,27 @@ will be absent. Reboot or a change of ring can trigger new discovery.
 
 Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` after 64 direct messages and reports the first message separately. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
 
+For NT 5.x x86 kernel prints with verified RF, the worker can reuse the
+entry and caller instruction checks for up to 15 further messages or two
+seconds, whichever comes first. Each stop still reads the registers, stack
+frame and text. A different caller, failed decode, ring probe, loss of fast
+resume or new run requires fresh checks. User-mode code is always checked.
+If you modify kernel code while running, a change at the same address may
+go unnoticed within that window. Set `EXDIVBOX_STRICT_PRINT_CODE` to `1`
+(REG_SZ under `HKLM\SOFTWARE\ExdiVBox` for the COM surrogate) before
+attaching to check instructions on every stop.
+
+In the EXDI log, `RSP direct` covers internal print stops up to the first
+and 64th messages. `RSP live reads` separately samples background polling
+and discovery. Each count/mean-us pair reports completed commands and
+average microseconds per command. For example, `m-ack=76/32000` means
+76 memory commands averaging 32 ms from send through acknowledgement.
+`m-reply` measures from acknowledgement through receipt and validation
+of the reply, including the outgoing ACK. The g fields cover registers
+and c-ack covers continue. Retries count toward elapsed time.
+Compare `code-reuses`, memory command count and message order across
+the same workload with strict checking enabled and disabled.
+
 NT 5.x direct capture and Windows 7 SP1 x86 user-mode capture still stop once per print.
 Windows 7 kernel messages use the independent ring reader.
 If the stub supplies the x86 resume flag (RF), the worker first checks a
@@ -237,8 +258,9 @@ normal step, then checks a step with the execution breakpoint armed.
 Both must advance the expected instruction and stack and clear RF.
 The log entry `verified RF resume with Z1 armed` under Legacy or User DbgPrint means
 subsequent eligible prints can continue directly. No register writes are
-required. An immediate repeat of the same register snapshot disables the
-shortcut for that run. The timing line includes the number of RF continues.
+required. An immediate repeat forces disarmed steps until a distinct
+snapshot can be tested. A retrap during an armed step disables the shortcut
+for the rest of that run. The timing line includes the number of RF continues.
 Compare the mean and check for missing or repeated numbered messages,
 then interrupt and resume. Direct capture can slow a busy VM and drop output if
 WinDbg is busy. It yields to data watchpoints. An unsupported entry or

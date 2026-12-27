@@ -50,6 +50,28 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 int main() {
     try {
         {
+            Fake stream;
+            rsp::Client client(stream);
+            rsp::PrintTiming stats;
+            stream.input="-+"+rsp::frame("0102")+"+"+rsp::frame("T05thread:01;")+
+                         rsp::frame("aa")+"++"+rsp::frame("bb");
+            std::string reply;
+            std::vector<uint8_t> data;
+            {
+                rsp::Client::MeasurePrint scope(client,&stats);
+                CHECK(client.request("g",reply) && reply=="0102");
+                CHECK(client.readPrint(0x1234,1,data) && data[0]==0xaa);
+                CHECK(client.lastStopNotification()=="T05thread:01;");
+                client.clearStopNotification();
+                CHECK(client.resume("c"));
+            }
+            CHECK(client.readPrint(0x1235,1,data) && data[0]==0xbb);
+            CHECK(stats.regsAck.count==1 && stats.regsReply.count==1);
+            CHECK(stats.memAck.count==1 && stats.memReply.count==1 && stats.continueAck.count==1);
+            CHECK(stream.output==rsp::frame("g")+rsp::frame("g")+"+"+rsp::frame("m1234,1")+
+                  "++"+rsp::frame("c")+rsp::frame("m1235,1")+"+");
+        }
+        {
             exdi::PrintFields fields{0x806017e8,0x806127a4,0x806017ec,0x806017f0,{}};
             unsigned reads=0;
             auto read=[&](uint32_t a,void* dest,uint32_t n){
@@ -144,7 +166,40 @@ int main() {
                         return true;
                     };
                     CHECK(trap.decode(regs,combined,line) && reads==3 && line=="[Kernel DbgPrint] x%y\n");
+                    L::CodeWindow window;
+                    unsigned messages=0;
+                    auto fresh=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                        if(!combined(a,n,out))return false;
+                        if(a==sp)out[64]=uint8_t('A'+(messages++%26));
+                        return true;
+                    };
+                    reads=0;
+                    for(unsigned i=0;i<64;++i){
+                        CHECK(trap.decode(regs,fresh,line,nullptr,512,&window));
+                        CHECK(line=="[Kernel DbgPrint] "+std::string(1,char('A'+i%26))+"%y\n");
+                    }
+                    CHECK(reads==72 && messages==64);
+                    CHECK(trap.decode(regs,combined,line,nullptr,512,&window));
+                    CHECK(window.remaining==15);
+                    frame[0]++;
+                    CHECK(!trap.decode(regs,combined,line,nullptr,512,&window) && !window.remaining);
+                    frame[0]--;
+                    CHECK(trap.decode(regs,combined,line,nullptr,512,&window));
+                    window.expires={};
+                    bad=true;
+                    CHECK(!trap.decode(regs,combined,line,nullptr,512,&window) && !window.remaining);
+                    bad=false;
+                    CHECK(trap.decode(regs,combined,line,nullptr,512,&window));
+                    frame[2]|=0x100;
+                    CHECK(!trap.decode(regs,combined,line,nullptr,512,&window) && !window.remaining);
+                    frame[2]=0x202;
                     regs["ecx"]=text;
+                }else{
+                    L::CodeWindow window;
+                    CHECK(trap.decode(regs,read,line,nullptr,512,&window) && !window.remaining);
+                    bad=true;
+                    CHECK(!trap.decode(regs,read,line,nullptr,512,&window));
+                    bad=false;
                 }
                 bad=true;CHECK(!trap.decode(regs,read,line));bad=false;
                 regs["edx"]=513;CHECK(!trap.decode(regs,read,line));
