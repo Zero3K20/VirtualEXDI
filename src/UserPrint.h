@@ -40,10 +40,12 @@ struct UserPrint {
            bytes[12]!=0x89 || bytes[13]!=0x75 || bytes[14]!=0xfc)return false;
         // The record and inline text share this verified ntdll stack
         // frame. Fetch short messages with the record on a single page.
-        constexpr uint32_t offset=0x28c-0x21c, span=offset+144;
+        constexpr uint32_t offset=0x28c-0x21c;
         const uint32_t record=bp-0x28c;
-        const bool combined=span<=maxRead && (record&4095u)<=4096u-span;
-        const uint32_t take=combined?span:28;
+        // Stay within the current page, the inline buffer and one RSP reply.
+        const auto span=(std::min)(maxRead,size_t((std::min)(4096u-(record&4095u),offset+512u)));
+        const bool combined=span>=offset+2;
+        const uint32_t take=combined?static_cast<uint32_t>(span):28;
         if(!read(record,take,bytes) || bytes.size()!=take ||
            kd::read32(bytes,0)!=0x40010006 || kd::read32(bytes,4) ||
            kd::read32(bytes,8) || kd::read32(bytes,16)!=2 ||

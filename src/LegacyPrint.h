@@ -20,9 +20,13 @@ struct LegacyPrint {
     bool locate(Read read,uint32_t pcr){
         *this={};
         uint32_t self=0,idt=0;
-        if(pcr<0x80000000 || pcr>0xffffffc4 || (pcr&3) ||
-           !read(pcr+0x1c,&self,4) || self!=pcr || !read(pcr+0x38,&idt,4) ||
-           idt<0x80000000 || idt>0xfffffe90 || (idt&3))return false;
+        if(pcr<0x80000000 || pcr>0xffffffc4 || (pcr&3))return false;
+        uint32_t descriptor[8]{};
+        if((pcr&4095u)<=4096u-0x3c && read(pcr+0x1c,descriptor,sizeof(descriptor))){
+            self=descriptor[0];
+            idt=descriptor[7];
+        }else if(!read(pcr+0x1c,&self,4) || !read(pcr+0x38,&idt,4))return false;
+        if(self!=pcr || idt<0x80000000 || idt>0xfffffe90 || (idt&3))return false;
         uint16_t gate[4]{};
         if(!read(idt+8*0x2d,gate,8) || gate[1]!=8 ||
            (gate[2]!=0xee00 && gate[2]!=0xef00))return false;
@@ -173,6 +177,31 @@ struct LegacyRingProbe {
     unsigned matches=0,remaining=0;
     bool proven=false;
 
+    // Once the handoff trial ends, recheck the cursor without forcing
+    // another four disarmed stops. Periodically refresh the KDBG mapping.
+    unsigned quietChecks=0;
+    bool unchanged(const PrintCursor& now) const {
+        return !remaining && !proven && before.valid() && now.valid() &&
+               before.base==now.base && before.size==now.size &&
+               before.write==now.write && before.wraps==now.wraps;
+    }
+    template<class Read>
+    bool quiet(Read read){
+        if(remaining || proven || !before.valid() || quietChecks>=7)return false;
+        PrintCursor now;
+        if(!fields.sample(read,now) || !unchanged(now))return false;
+        ++quietChecks;
+        return true;
+    }
+    bool refresh(const PrintFields& f,const PrintCursor& now){
+        if(unchanged(now) && fields.write==f.write && fields.wraps==f.wraps &&
+           fields.base==f.base && fields.size==f.size){
+            quietChecks=0;
+            return false;
+        }
+        begin(f);
+        return true;
+    }
     void begin(const PrintFields& f){
         *this={};
         fields=f;
@@ -200,7 +229,8 @@ struct LegacyRingProbe {
         }
         matches=matched?matches+1:0;
         before=now;
-        previous=raw;
+        if(remaining)previous=raw;
+        else previous.clear();
         return matches>=2;
     }
 };

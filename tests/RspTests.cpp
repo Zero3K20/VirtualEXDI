@@ -135,6 +135,15 @@ int main() {
             };
             L trap;
             CHECK(trap.locate(locate,pcr) && trap.site==pc);
+            unsigned descriptorReads=0;
+            auto packed=[&](uint32_t a,void* dest,uint32_t n){
+                ++descriptorReads;
+                if(a!=pcr+0x1c || n!=32)return locate(a,dest,n);
+                uint32_t words[8]={pcr,0,0,0,0,0,0,idt};
+                std::memcpy(dest,words,n);
+                return true;
+            };
+            CHECK(trap.locate(packed,pcr) && trap.site==pc && descriptorReads==3);
             for(bool user:{true,false}){
                 const uint32_t ip=user?0x7c801234:0x80440123;
                 const uint32_t text=user?0x123450:0x80505200;
@@ -297,9 +306,9 @@ int main() {
                 if(a==pc-6)out=code;
                 else if(a==bp-0x28c){
                     out=record;
-                    if(n==256){
+                    if(n>=114 && n<=624){
                         out.resize(n,0xaa);
-                        std::copy_n(data.begin(),(std::min)(data.size(),size_t(144)),out.begin()+112);
+                        std::copy_n(data.begin(),(std::min)(data.size(),size_t(n-112)),out.begin()+112);
                     }
                 }
                 else if(a==bp-0x21c)out=data;
@@ -314,9 +323,15 @@ int main() {
                 return read(a,n,out);
             };
             CHECK(u.decode(r,counted,line) && reads==2);
-            reads=0;CHECK(u.decode(r,counted,line,128) && reads==3);
+            reads=0;CHECK(u.decode(r,counted,line,128) && reads==2);
+            reads=0;CHECK(u.decode(r,counted,line,112) && reads==3);
             data.assign(145,'q');data.back()=0;put(20,145);reads=0;
-            CHECK(u.decode(r,counted,line) && reads==3 && line=="[User DbgPrint] "+std::string(144,'q')+"\n");
+            CHECK(u.decode(r,counted,line) && reads==2 && line=="[User DbgPrint] "+std::string(144,'q')+"\n");
+            for(unsigned n:{400u,401u,512u}){
+                data.assign(n,'q');data.back()=0;put(20,n);reads=0;
+                CHECK(u.decode(r,counted,line) && reads==(n<=400?2u:3u));
+                CHECK(line=="[User DbgPrint] "+std::string(n-1,'q')+"\n");
+            }
             data={'x','%',0};put(20,3);
             record[0]=5;CHECK(!u.decode(r,read,line));record[0]=6;
             put(24,0x80123400);CHECK(!u.decode(r,read,line));put(24,bp-0x21c);
@@ -610,6 +625,21 @@ int main() {
             append("xyz");
             CHECK(!probe.observe(read,"abc"));
             CHECK(!probe.observe(read,"abc") && !probe.remaining);
+            CHECK(probe.previous.empty());
+            for(unsigned i=0;i<7;++i)CHECK(probe.quiet(read));
+            CHECK(!probe.quiet(read));
+            exdi::PrintCursor idle;
+            CHECK(fields.sample(read,idle) && !probe.refresh(fields,idle));
+            CHECK(!probe.remaining && probe.quiet(read));
+            CHECK(!probe.quiet([](uint32_t,void*,uint32_t){return false;}));
+            append("12345678"); // identical offset, different rollover count
+            CHECK(!probe.quiet(read));
+            CHECK(fields.sample(read,idle) && probe.refresh(fields,idle) && probe.remaining==4);
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(!probe.observe(read,"xyz"));
+            append("xyz");
+            CHECK(probe.observe(read,"done"));
             probe.begin(fields);
             CHECK(!probe.observe([](uint32_t,void*,uint32_t){return false;},"abc"));
             CHECK(!probe.remaining);

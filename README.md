@@ -228,6 +228,14 @@ message runs. Compare numbered messages before and after the switch.
 If a guest logs only some types of print, subsequent unlogged messages
 will be absent. Reboot or a change of ring can trigger new discovery.
 
+With an active NT 5.x breakpoint, a failed four-message buffer trial
+no longer restarts while the ring cursor stays unchanged. The worker
+samples the cursor during live discovery and refreshes the mapping at
+least every eighth eligible check. A changed position, wrap count or
+mapping triggers fresh verification. Direct output continues throughout.
+On Windows 7 SP1 x86, a 512-byte memory reply can carry the exception
+record and up to 400 bytes of inline text when they fit on one page.
+
 Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` after 64 direct messages and reports the first message separately. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
 
 For NT 5.x x86 kernel prints with verified RF, the worker can reuse the

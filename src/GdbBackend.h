@@ -130,10 +130,12 @@ class GdbBackend {
     template<class Read>
     void armLegacyPrint(Read read,bool live,uint16_t build,bool ringAvailable){
         uint32_t version[2]{},tick[3]{};
-        uint8_t enabled=0;
-        if(!read(0xffdf026cu,version,8) ||
-           !exdi::LegacyPrint::supported(build,version[0],version[1]) ||
-           !read(0xffdf02d4u,&enabled,1) || !read(0xffdf0008u,tick,12) ||
+        uint8_t shared[0x2d4-0x26c+1]{};
+        if(!read(0xffdf026cu,shared,sizeof(shared)))return;
+        std::memcpy(version,shared,sizeof(version));
+        const uint8_t enabled=shared[sizeof(shared)-1];
+        if(!exdi::LegacyPrint::supported(build,version[0],version[1]) ||
+           !read(0xffdf0008u,tick,12) ||
            tick[1]!=tick[2])return;
         const uint64_t time=(uint64_t(tick[1])<<32)|tick[0];
         const bool reboot=time<legacyTime;
@@ -156,14 +158,17 @@ class GdbBackend {
             missingRing=0;
             return;
         }
-        if(build && (!legacy.site || !legacyRing.remaining)){
+        const bool active=live && legacy.site && userPrint.site==legacy.site && !reboot;
+        if(build && (!legacy.site || !legacyRing.remaining) &&
+           !(active && legacyRing.quiet(read))){
             exdi::PrintCursor cursor;
             exdi::PrintFields fields;
             if(!exdi::discoverPrint(read,cursor,&fields,nullptr,guestPcr)){
                 missingRing=0;
                 if(!legacy.site && ((enabled&1) || (legacyRing.proven &&
                    legacyRing.before.base==cursor.base && legacyRing.before.size==cursor.size)))return;
-                legacyRing.begin(fields);
+                if(active)legacyRing.refresh(fields,cursor);
+                else legacyRing.begin(fields);
             }else if(!legacy.site && ((enabled&1) || legacyRing.proven)){
                 if(live && ++missingRing<3)return;
                 legacyRing={};
