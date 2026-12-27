@@ -10,7 +10,7 @@ namespace exdi {
 class KernelOutput {
     wchar_t source[256]{};
     HANDLE serial=INVALID_HANDLE_VALUE;
-    ULONGLONG retryAt=0,nextSymbolPath=0;
+    ULONGLONG retryAt=0;
     PrintCursor cursor;
     PrintChannel channel;
     unsigned port=1234;
@@ -42,6 +42,7 @@ class KernelOutput {
         try {
             // Finish the local batch before acknowledging another mailbox.
             if (!deliver(ctl,client)) return false;
+            if (channel.receiveUser(pending) && !deliver(ctl,client)) return false;
             if (!streaming) return true;
             bool lost=false;
             if (!channel.receive(cursor,pending,lost)) {
@@ -211,16 +212,6 @@ public:
     }
     bool identifyDebugger() {
         return channel.connect(port,false) && channel.publishDebugger(GetCurrentProcessId());
-    }
-    void offerSymbols(IUnknown* client) {
-        if(GetTickCount64()<nextSymbolPath)return;
-        if(channel.hasPaths() || !identifyDebugger())return;
-        nextSymbolPath=GetTickCount64()+500;
-        IDebugSymbols* symbols=nullptr;
-        if(client->QueryInterface(__uuidof(IDebugSymbols),reinterpret_cast<void**>(&symbols))!=S_OK)return;
-        char paths[4096]{};
-        if(symbols->GetSymbolPath(paths,sizeof(paths),nullptr)==S_OK)channel.publishPaths(paths);
-        symbols->Release();
     }
     void recordPath(ResumePath path) {
         if (path!=ResumePath::None) identifyDebugger();

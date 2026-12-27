@@ -207,7 +207,6 @@ class StartupEvents final : public DebugBaseEventCallbacks {
             return DEBUG_STATUS_NO_CHANGE;
         // Give the decision to DbgEng while it still owns the event. It can
         // finish initialization and call Run without a second command.
-        output.offerSymbols(control);
         output.prepareRunning();
         output.recordPath(exdi::ResumePath::Image);
         early=true;
@@ -376,7 +375,6 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             identified=output.identifyDebugger();
             if (!identified && elapsed>=exdi::ProxyStartup::timeoutMs) identified=true;
         }
-        if(identified && (status==DEBUG_STATUS_BREAK || !wasStopped))output.offerSymbols(client);
         const auto watchHit=output.pendingWatch();
         if (!watchHit)watchRetry=0;
         if (watchHit && status==DEBUG_STATUS_BREAK) {
