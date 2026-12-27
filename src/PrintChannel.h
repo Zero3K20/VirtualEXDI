@@ -31,6 +31,7 @@ class PrintChannel {
         PrintCursor cursor;
         volatile LONG head,tail;
         Batch batches[slots];
+        volatile LONG directPrint;
         volatile LONG userLength;
         char userBytes[544];
     };
@@ -54,7 +55,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v14.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v15.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -164,6 +165,14 @@ public:
         return box?static_cast<uint32_t>(InterlockedCompareExchange(&box->bugCheck,0,0)):0;
     }
     // Single producer and consumer, independent of the kernel ring cursor.
+    // While the legacy trap owns output, the stopped proxy must not replay
+    // those same messages from the guest circular buffer.
+    bool directPrint() const {
+        return box && InterlockedCompareExchange(&box->directPrint,0,0)!=0;
+    }
+    void directPrint(bool active){
+        if(box)InterlockedExchange(&box->directPrint,active?1:0);
+    }
     bool sendUser(const std::string& line) {
         if(!box || line.empty() || line.size()>sizeof(box->userBytes) ||
            InterlockedCompareExchange(&box->userLength,0,0))return false;
