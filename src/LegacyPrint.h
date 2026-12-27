@@ -99,7 +99,8 @@ struct LegacyPrint {
 struct LegacyResume {
     uint32_t site=0;
     bool verified=false,disabled=false;
-    rsp::Registers previous;
+    rsp::Registers previous, repeated;
+    unsigned repeats=0;
 
     static bool rf(const rsp::Registers& regs){
         const auto flags=regs.find("eflags");
@@ -109,7 +110,16 @@ struct LegacyResume {
         if(disabled || !address || address!=site || !rf(regs))return false;
         // A stub can behave differently on continue and step. Never spin
         // on an unchanged snapshot. Preserve legitimate repeated prints.
-        if(verified && regs==previous){disabled=true;return false;}
+        // A print loop may reuse the same stack and buffer. Keep stepping
+        // that snapshot with Z1 removed. A distinct stop may try an
+        // armed step again, but cannot go straight to continue.
+        if(!repeated.empty() && regs==repeated)return false;
+        if(verified && regs==previous){
+            repeated=regs;
+            ++repeats;
+            verified=false;
+            return false;
+        }
         return true;
     }
     void observe(uint32_t address,const rsp::Registers& before,
@@ -122,6 +132,7 @@ struct LegacyResume {
         }
         site=address;
         verified=armed;
+        if(armed)repeated.clear();
         previous.clear();
     }
 };

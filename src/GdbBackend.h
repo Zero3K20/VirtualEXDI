@@ -1019,7 +1019,8 @@ public:
         exdi::PrintPoller poller;
         poller.pcr=guestPcr;
         using Clock=std::chrono::steady_clock;
-        Clock::duration captureTime{};
+        Clock::duration captureTime{},registerTime{},decodeTime{},stepTime{},resumeTime{};
+        bool reportedVerification=false;
         unsigned captures=0,fast=0;
         exdi::LegacyResume resume;
         auto expose=[&](){
@@ -1047,6 +1048,7 @@ public:
             rsp::Registers snapshot;
             if(FAILED(refreshStoppedRegisters(snapshot)) || !snapshot.count("eip") ||
                snapshot.at("eip")!=address)return expose();
+            const auto registeredAt=Clock::now();
             bool armed=candidate && resume.keep(address,snapshot);
             if(candidate && !armed && !userPrint.set(client,0))return true;
             if(interruptPending || !client.lastStopNotification().empty())return expose();
@@ -1093,6 +1095,7 @@ public:
                     continue;
                 }
             }
+            const auto decodedAt=Clock::now();
             if(!line.empty() && !prints.sendUser(line)){
                 if(!lostUser)trace(L"User DbgPrint: proxy busy, dropped message");
                 lostUser=true;
@@ -1125,11 +1128,15 @@ public:
                     // Each decoder above validates its own instruction and
                     // stack transition before sharing the RF state machine.
                     resume.observe(address,snapshot,after,armed);
-                    if(resume.verified)trace(direct?L"Legacy DbgPrint: verified RF resume with Z1 armed":
-                                                    L"User DbgPrint: verified RF resume with Z1 armed");
+                    if(resume.verified && !reportedVerification){
+                        reportedVerification=true;
+                        trace(direct?L"Legacy DbgPrint: verified RF resume with Z1 armed":
+                                                        L"User DbgPrint: verified RF resume with Z1 armed");
+                    }
                     break;
                 }
             }
+            const auto steppedAt=Clock::now();
             blockedSite=0;
             std::lock_guard<std::mutex> guard(liveRead);
             if(interruptPending || closingPrint)return expose();
@@ -1144,11 +1151,21 @@ public:
             if(!client.resume("c"))return false;
             awaitingStop=true;
             if(!line.empty() && captures<64){
-                captureTime+=Clock::now()-started;
+                const auto finished=Clock::now();
+                captureTime+=finished-started;
+                registerTime+=registeredAt-started;
+                decodeTime+=decodedAt-registeredAt;
+                stepTime+=steppedAt-decodedAt;
+                resumeTime+=finished-steppedAt;
                 if(++captures==1 || captures==64){
+                    auto mean=[captures](Clock::duration d){
+                        return std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(d).count()/captures);
+                    };
                     const auto us=std::chrono::duration_cast<std::chrono::microseconds>(captureTime).count();
                     traceAscii("DbgPrint direct: first "+std::to_string(captures)+" prints, mean stop-to-resume us="+std::to_string(us/captures)+
-                               " RF continues="+std::to_string(fast));
+                               " RF continues="+std::to_string(fast)+" repeats="+std::to_string(resume.repeats)+
+                               " mean us: disarm+regs="+mean(registerTime)+" decode+probe="+mean(decodeTime)+
+                               " publish+step="+mean(stepTime)+" rearm+resume="+mean(resumeTime));
                 }
             }
         }

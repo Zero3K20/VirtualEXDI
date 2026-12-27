@@ -79,7 +79,21 @@ int main() {
             auto single=before;single["eflags"]|=0x100;
             CHECK(!resume.keep(site,single));
             resume.previous=before;
-            CHECK(!resume.keep(site,before) && resume.disabled);
+            CHECK(!resume.keep(site,before) && !resume.verified && resume.repeats==1);
+            for(unsigned i=0;i<100;++i){
+                resume.observe(site,before,after,false);
+                CHECK(!resume.keep(site,before) && !resume.verified);
+            }
+            auto changed=before;
+            changed["ecx"]=0x80408000;
+            CHECK(resume.keep(site,changed) && !resume.verified);
+            resume.observe(site,changed,after,true);
+            CHECK(resume.verified && resume.keep(site,changed));
+            resume.previous=changed;
+            CHECK(!resume.keep(site,changed) && resume.repeats==2);
+            resume.disabled=true; // actual armed-step retrap is permanent
+            resume.observe(site,changed,after,false);
+            CHECK(!resume.keep(site,before) && !resume.verified);
         }
         {
             using L=exdi::LegacyPrint;
