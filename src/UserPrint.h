@@ -3,6 +3,53 @@
 #include "KdVersion.h"
 
 namespace exdi {
+// Internal x86 print stops only. Match the twelve registers returned by
+// r150532's g packet, including the rflags alias used in stoppedRegisters.
+struct PrintCpu {
+    rsp::Registers first;
+    unsigned checks=0,used=0,sinceCheck=0;
+    bool disabled=false;
+    static bool decode(const std::string& dump,uint32_t site,rsp::Registers& out){
+        const std::string header="Guest CPUM (VCPU 0) state:";
+        if(dump.compare(0,header.size(),header) || dump.find("Guest CPUM",1)!=std::string::npos ||
+           dump.find("error:")!=std::string::npos || dump.size()>2048)return false;
+        rsp::MonitorRegisters raw;
+        if(!rsp::parseMonitorRegisters(dump,raw))return false;
+        rsp::Registers regs;
+        for(const char* key:{"eax","ebx","ecx","edx","esi","edi","ebp","esp","eip","eflags","cs","ss"}){
+            uint32_t v=0;
+            if(!rsp::parseMonitorDword(raw,key,v))return false;
+            regs[key]=v;
+        }
+        if(!site || regs.at("eip")!=site || !rsp::validX86Flags(regs.at("eflags")) ||
+           (regs.at("eflags")&0x10100u)!=0x10000u ||
+           regs.at("cs")!=(site>=0x80000000u?8u:0x1bu))return false;
+        regs["rflags"]=regs.at("eflags");
+        out.swap(regs);
+        return true;
+    }
+
+    // Always use the wire sample on calibration, repeated state and audit
+    // stops. A mismatch disables COM for the rest of this Run.
+    template<class ReadWire>
+    bool selectSnapshot(const rsp::Registers& cpu,const rsp::Registers& previous,
+                        ReadWire readWire,rsp::Registers& out){
+        if(disabled)return readWire(out);
+        if(checks<2 || cpu==previous || sinceCheck>=16){
+            if(!readWire(out))return false;
+            if(cpu!=out){disabled=true;return true;}
+            if(!checks){first=cpu;checks=1;}
+            else if(checks==1 && cpu!=first){checks=2;first.clear();}
+            sinceCheck=0;
+            return true;
+        }
+        ++sinceCheck;
+        out=cpu;
+        ++used;
+        return true;
+    }
+};
+
 // Win7 SP1 x86 ntdll, immediately before push eax / call RtlRaiseException.
 // A trap alone is never sufficient to take over a stop.
 struct UserPrint {

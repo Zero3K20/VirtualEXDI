@@ -1033,6 +1033,13 @@ public:
         bool reportedVerification=false;
         unsigned captures=0,fast=0;
         exdi::LegacyResume resume;
+        // Keep the COM reference in this worker's apartment. The temporary
+        // shared session is unlocked by withVmDebugger before the first read.
+        vboxapi::ComApartment cpuApartment;
+        vboxapi::DispatchRef cpuDebugger;
+        exdi::PrintCpu cpu;
+        cpu.disabled=x64 || wire64 || env(L"EXDIVBOX_PRINT_COM")==L"0";
+        rsp::PrintTiming::Phase cpuReads;
         exdi::LegacyPrint::CodeWindow code;
         const bool reuseCode=env(L"EXDIVBOX_STRICT_PRINT_CODE")!=L"1";
         rsp::PrintTiming transactions,polling;
@@ -1063,7 +1070,45 @@ public:
             if(!client.lastStopNotification().empty() || interruptPending ||
                crash.latched || prints.pendingBugCheck() || !exdi::UserPrint::trap(stop))return expose();
             rsp::Registers snapshot;
-            if(FAILED(refreshStoppedRegisters(snapshot)) || !snapshot.count("eip") ||
+            auto wireRead=[&](rsp::Registers& out){return SUCCEEDED(refreshStoppedRegisters(out));};
+            bool sampled=false;
+            if(candidate && resume.verified && !cpu.disabled && stop=="T05thread:01;"){
+                const wchar_t* reason=L"DbgPrint COM: debugger connection failed, using GDB";
+                if(!cpuDebugger){
+                    if(FAILED(cpuApartment.initialize()) || FAILED(withVmDebugger([&](IDispatch* dbg){
+                        dbg->AddRef();
+                        cpuDebugger.reset(dbg);
+                        return S_OK;
+                    },true)))cpu.disabled=true;
+                }
+                if(!cpu.disabled){
+                    std::string dump;
+                    rsp::Registers current;
+                    const auto beginRead=Clock::now();
+                    const bool available=vboxapi::guestInfo(cpuDebugger.get(),dump,true);
+                    const bool ok=available && exdi::PrintCpu::decode(dump,address,current);
+                    const auto elapsed=Clock::now()-beginRead;
+                    cpuReads.add(elapsed);
+                    if(!ok || elapsed>=std::chrono::milliseconds(16)){
+                        reason=!available?L"DbgPrint COM: cpumguest unavailable, using GDB":
+                               !ok?L"DbgPrint COM: invalid CPU 0 snapshot or RF absent, using GDB":
+                                   L"DbgPrint COM: read took at least 16 ms, using GDB";
+                        cpu.disabled=true;
+                    }else {
+                        reason=L"DbgPrint COM: register mismatch, using GDB";
+                        const auto checks=cpu.checks;
+                        if(!cpu.selectSnapshot(current,resume.previous,wireRead,snapshot))return expose();
+                        sampled=true;
+                        if(checks==1 && cpu.checks==2)
+                            trace(L"DbgPrint: verified COM CPU 0 snapshots against GDB");
+                    }
+                }
+                if(cpu.disabled){
+                    cpuDebugger.reset();
+                    trace(reason);
+                }
+            }
+            if((!sampled && !wireRead(snapshot)) || !snapshot.count("eip") ||
                snapshot.at("eip")!=address)return expose();
             const auto registeredAt=Clock::now();
             bool armed=candidate && resume.keep(address,snapshot);
@@ -1191,7 +1236,8 @@ public:
                     traceAscii("RSP direct count/mean-us g-ack="+transactions.regsAck.summary()+
                                " g-reply="+transactions.regsReply.summary()+" m-ack="+transactions.memAck.summary()+
                                " m-reply="+transactions.memReply.summary()+" c-ack="+transactions.continueAck.summary()+
-                               " code-reuses="+std::to_string(hits));
+                               " code-reuses="+std::to_string(hits)+" com-read="+cpuReads.summary()+
+                               " g-skipped="+std::to_string(cpu.used));
                 }
             }
         }

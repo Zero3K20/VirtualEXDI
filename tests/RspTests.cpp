@@ -284,6 +284,49 @@ int main() {
             CHECK(!d.resolve(read));
         }
         {
+            const std::string dump="Guest CPUM (VCPU 0) state: \n"
+                "eax=00000001 ebx=00000020 ecx=80505040 edx=00000004 esi=00000000 edi=00000000\n"
+                "eip=80412340 esp=80505000 ebp=80505100 iopl=0 nv up ei pl nz na pe nc\n"
+                "cs=0008 ss=0010 ds=0023 es=0023 fs=0030 gs=0000                eflags=00010202\n";
+            const uint32_t site=0x80412340;
+            rsp::Registers regs,out,previous;
+            using Cpu=exdi::PrintCpu;
+            CHECK(Cpu::decode(dump,site,regs) && regs.size()==13 && regs.at("rflags")==0x10202);
+            CHECK(!Cpu::decode(dump,site+1,out));
+            CHECK(!Cpu::decode(dump+dump,site,out));
+            CHECK(!Cpu::decode(dump.substr(0,dump.find("eflags")),site,out));
+            auto other=dump;
+            other[other.find("VCPU 0")+5]='1';
+            CHECK(!Cpu::decode(other,site,out));
+            other=dump;
+            other.replace(other.find("00010202"),8,"00000202");
+            CHECK(!Cpu::decode(other,site,out));
+            other=dump;
+            other.replace(other.find("80412340"),8,"77214dc6");
+            other.replace(other.find("cs=0008"),7,"cs=001b");
+            CHECK(Cpu::decode(other,0x77214dc6,out));
+            unsigned calls=0;
+            auto wire=[&](rsp::Registers& dest){++calls;dest=regs;return true;};
+            Cpu state;
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==1);
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==1);
+            ++regs["ebx"];
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==2);
+            for(unsigned i=0;i<16;i++){
+                previous=out;
+                ++regs["ebx"];
+                CHECK(state.selectSnapshot(regs,previous,wire,out) && out==regs);
+            }
+            CHECK(calls==3 && state.used==16);
+            ++regs["ebx"];
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && calls==4);
+            previous=out;
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && calls==5);
+            ++regs["esp"];
+            CHECK(state.selectSnapshot(previous,previous,wire,out) && state.disabled && out==regs);
+            CHECK(state.selectSnapshot(previous,previous,wire,out) && calls==7);
+        }
+        {
             using U=exdi::UserPrint;
             constexpr uint32_t pc=0x77314dc6,bp=0x123000;
             CHECK(U::trap("T05thread:01;") && !U::trap("T02") &&

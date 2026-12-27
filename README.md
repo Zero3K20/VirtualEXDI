@@ -248,6 +248,27 @@ go unnoticed within that window. Set `EXDIVBOX_STRICT_PRINT_CODE` to `1`
 (REG_SZ under `HKLM\SOFTWARE\ExdiVBox` for the COM surrogate) before
 attaching to check instructions on every stop.
 
+**Direct print registers on VirtualBox 6.1.97.** After RF verification,
+x86 CPU 0 print traps (`T05thread:01;`) can use the host COM debugger's
+`info cpumguest terse` snapshot. The worker checks two distinct snapshots
+against GDB, rechecks repeated states and audits after 16 skipped reads.
+It releases the shared VM lock before using the debugger reference and
+releases the reference when the run worker exits. A failed connection,
+invalid snapshot, mismatch or read taking at least 16 ms switches back to
+GDB for that run. The 16 ms test is applied after a call returns and is
+not a timeout. This leaves all memory reads, stepping and resume on GDB.
+Guest settings, kernel buffer polling and WinDbg register requests are
+unchanged. The VM still stops for prints that bypass the buffer.
+
+Look for `verified COM CPU 0 snapshots against GDB` or a `DbgPrint COM:`
+fallback reason. In the 64-print sample, `com-read` gives the call count
+and mean microseconds including parsing, excluding connection setup.
+`g-skipped` counts GDB register requests replaced by COM. Compare numbered
+output, mean stop-to-resume time, Ctrl+Break and resume with the same
+workload. Set `EXDIVBOX_PRINT_COM` to `0` before attaching to disable the
+experiment (REG_SZ under `HKLM\SOFTWARE\ExdiVBox` for the surrogate).
+No new setting is required to try it.
+
 In the EXDI log, `RSP direct` covers internal print stops up to the first
 and 64th messages. `RSP live reads` separately samples background polling
 and discovery. Each count/mean-us pair reports completed commands and
