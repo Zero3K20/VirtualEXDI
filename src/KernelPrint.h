@@ -188,9 +188,19 @@ const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=
         return pointer(offset,addr) && addr<=0xfffffffcu && read(addr,&value,4);
     };
     PrintCursor c;
+    PrintFields f;
+    // Use one read for the common adjacent cursor/bounds layout. Keep
+    // individual reads below for legacy targets and field diagnostics.
+    if(size>=728 && pointer(496,f.write) && pointer(504,f.wraps) &&
+       pointer(712,f.base) && pointer(720,f.size) &&
+       (std::max)({f.write,f.wraps,f.base,f.size})<=0xfffffffcu && f.sample(read,c)){
+        if(fields)*fields=f;
+        result=c;
+        return nullptr;
+    }
+    f={};
     if (!field(496,c.write)) return "KdPrintWritePointer";
     if (!field(504,c.wraps)) return "KdPrintRolloverCount";
-    PrintFields f;
     pointer(496,f.write);
     pointer(504,f.wraps);
     if (size>=728 && field(712,c.base) && field(720,c.size) && c.valid()) {
@@ -235,8 +245,12 @@ bool collectPrint(PrintCursor& last, const PrintCursor& now, Reader read,
         const uint32_t start=(offset+now.size-n)%now.size;
         const uint32_t first=(std::min)(n,now.size-start);
         std::string data(n,'\0');
-        if (!read(now.base+start,&data[0],first) ||
-            (first<n && !read(now.base,&data[first],n-first))) return false;
+        if(n==now.size && start){
+            // One aligned ring transfer avoids splitting a page at write.
+            if(!read(now.base,&data[0],n))return false;
+            std::rotate(data.begin(),data.begin()+start,data.end());
+        }else if (!read(now.base+start,&data[0],first) ||
+                  (first<n && !read(now.base,&data[first],n-first))) return false;
         bytes.swap(data);
     }
     last=now;
@@ -246,19 +260,23 @@ bool collectPrint(PrintCursor& last, const PrintCursor& now, Reader read,
 // Recheck after copying. Appends are safe until they overwrite our oldest byte.
 template<class Reader>
 bool samplePrint(const PrintFields& fields,Reader read,PrintCursor& cursor,
-                 std::string& data,bool& lost) {
-    PrintCursor now;
-    if (!fields.sample(read,now)) return false;
+                 std::string& data,bool& lost,PrintCursor now={},PrintCursor* ahead=nullptr) {
+    if(ahead)*ahead={};
+    if (!now.valid() && !fields.sample(read,now)) return false;
     PrintCursor next=cursor;
     if (!collectPrint(next,now,read,data,lost)) return false;
     if (!data.empty()) {
         PrintCursor after;
         if (!fields.sample(read,after) || after.base!=now.base || after.size!=now.size)
             return false;
-        const uint32_t turns=after.wraps-now.wraps;
-        if (turns>1) return false;
-        uint64_t end=uint64_t(turns)*now.size+after.write;
-        if (end<now.write || end-now.write>=now.size) return false;
+        if(after.wraps<now.wraps && !(now.wraps==UINT32_MAX && after.wraps==1))return false;
+        const uint32_t turns=after.wraps<now.wraps?1u:after.wraps-now.wraps;
+        const uint64_t end=uint64_t(turns)*now.size+after.write;
+        if(end<now.write)return false;
+        // If the writer advanced, the verification read is also the next
+        // snapshot. Never commit this cursor until its bytes are verified.
+        if(ahead && end>now.write)*ahead=after;
+        if(end-now.write>=now.size)return false;
         // A busy writer can advance during every full-ring copy. Keep the
         // suffix that still belongs to this snapshot instead of starving.
         const auto safe=static_cast<size_t>(now.size-(end-now.write));
@@ -277,29 +295,38 @@ bool samplePrint(const PrintFields& fields,Reader read,PrintCursor& cursor,
 struct PrintPoller {
     uint32_t pcr=kd::X86_PCR_ADDRESS;
     PrintFields fields;
-    unsigned delay=5;
+    PrintCursor ahead;
+    unsigned delay=1;
     bool kernelMissing=false;
     unsigned missingProbes=0;
     enum class Result { Retry, Idle, Publish };
     template<class Reader>
     Result poll(Reader read,PrintCursor& cursor,std::string& data,bool& lost) {
         bool versionFound=true;
-        PrintCursor initial;
+        PrintCursor initial=ahead;
+        ahead={};
         const bool discoveryFailed=!fields.write &&
             discoverPrint(read,initial,&fields,&versionFound,pcr);
         PrintCursor next=kernelMissing?PrintCursor{}:cursor;
-        if (discoveryFailed || !samplePrint(fields,read,next,data,lost)) {
+        if (discoveryFailed || !samplePrint(fields,read,next,data,lost,initial,&ahead)) {
+            if(ahead.valid()){
+                // Writer lapped us. Discard the torn copy, retain the field
+                // addresses and retry from the verified newer position.
+                data.clear();
+                delay=1;
+                return Result::Retry;
+            }
             if (versionFound) missingProbes=0;
             else if (!kernelMissing && ++missingProbes>=3) kernelMissing=true;
             fields={};
-            delay=(std::min)(delay*2,250u);
+            delay=(std::min)((std::max)(delay*2,2u),250u);
             return Result::Retry;
         }
         missingProbes=0;
         cursor=next;
         const bool publish=kernelMissing || !data.empty() || lost;
         kernelMissing=false;
-        delay=data.empty()?(std::min)(delay+5,30u):2u;
+        delay=data.empty()?(std::min)(delay+1,10u):0u;
         return publish?Result::Publish:Result::Idle;
     }
 };
