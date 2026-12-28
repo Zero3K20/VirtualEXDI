@@ -75,6 +75,8 @@ Start either or both VMs normally. Every 250 ms the watcher checks the TCP table
 
 The watcher requires two consecutive CPU 0 snapshots with x86 NT segment selectors and a kernel address. It rejects real mode, disabled paging and 16-bit code when those fields are available. A listening socket or elapsed time alone cannot trigger an attach. If VirtualBox omits registers, the watcher tries its COM `info cpumguest verbose` output. If both are unavailable, automatic launch waits. Use manual launch after Windows boots in that case. No test connection occupies the stub. To update an installed watcher, repeat step 3 after rebuilding.
 
+The watcher uses WinDbg's `-T` option to show the VirtualBox VM name in each window title, for example `WinDbg - Windows Server 2003`. If the name is unavailable, the title uses the VM process ID, for example `WinDbg - VM-1234`.
+
 Each WinDbg gets `-kx "exdi:clsid={session-specific GUID},Kd=Ioctl"`. The watcher passes a private reservation for that VM's PID, creation time and port. The server checks TCP ownership again before GDB negotiation, including after early-boot reconnects. A missing or stale reservation fails the attach. The original CLSID and manual port settings remain available to `launch.cmd`.
 
 Each automatic session has its own COM surrogate, control callbacks, KdPrint channel and bug-check monitor. Automatic sessions use buffer capture instead of sharing one configured serial pipe. Output set to `off` stays off. To verify isolation, interrupt one VM while the other runs, close its debugger, then confirm that the second debugger can still interrupt and resume its own guest.
