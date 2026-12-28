@@ -5,8 +5,8 @@
 > traffic only. WinDbg 6.12 activation and live VirtualBox 6.1.97 interoperability
 > have not been verified here. In particular, the `0x8665` IOCTL response is
 > experimental. Code breakpoints and physical-memory access are unavailable.
-> AMD64 guests use the experimental [KD bridge](#amd64-windows-guests). Legacy `Kd=Ioctl` provides
-> x86 kernel-version metadata through a validated boot-processor KPCR lookup.
+> AMD64 support uses [legacy EXDI](#amd64-windows-guests). Live WinDbg
+> 6.12 selection of the AMD64 interface remains unverified.
 > Do not assume kernel-symbol or `!process` support.
 
 This release replaces the EXDI v3 COM surface from 0.2.3 with the original legacy `IeXdiServer` interface from Microsoft's Windows XP SP1 source tree, and exposes the legacy `IeXdiX86ExContext` interface for extended x86 state. It retains the 0.2.3 GDB Remote Serial Protocol transport, including its target.xml register mapping and VirtualBox 6.1.97 r150532 compatibility fixes.
@@ -17,33 +17,32 @@ This release replaces the EXDI v3 COM surface from 0.2.3 with the original legac
 
 - Legacy `IeXdiServer`, `IeXdiX86Context`, and `IeXdiX86ExContext` are exposed for x86 guests.
 - Intended first target: x86 Windows guests (Windows XP / Server 2003) using AMD64 WinDbg 6.12 or a later debugger that still accepts this legacy contract.
-- The legacy COM DLL exposes x86 guest context. For AMD64 guests, use the separate `VBoxKd64.exe` helper built with the x64 solution.
+- AMD64 guests expose the [Server 2003 legacy `IeXdiX86_64Context` interface](https://github.com/selfrender/Windows-Server-2003/blob/master/sdktools/debuggers/exdi/exdi.idl#L3002-L3183) through the same server and proxy.
 - Implemented inspection: target information, run status, x86 core registers, and virtual-memory reads. `IeXdiX86ExContext` attempts to read CR0–CR4, MXCSR, XMM0–XMM7 and segment descriptors from the GDB monitor or the VirtualBox Main COM API (`IMachineDebugger::getRegisters`), caching results for the halted stop. If neither source or the required fields are available, the extended call still returns the basic context and marks the unsupported optional groups unavailable. Basic `IeXdiX86Context` requests do not invoke either fallback; missing selectors use individual `p` reads as a fallback to VirtualBox's `g` packet.
 - Implemented run/interrupt control through GDB RSP continue and Ctrl-C packets. Debugger-requested register and memory writes require a halt.
 - Both x86 `SetContext` interfaces validate ordinary scalar requests against `target.xml` and skip values already observed at this stop. VirtualBox 6.1.97 can acknowledge a GDB `P` packet without replying, so the backend uses CPU 0's COM `setRegister` for changes and verifies each with a fresh lowercase `p` read. If VM lookup or COM fails, the request fails without sending `P`. Writes are sequential. A failed verification can leave the guest changed. The completed count includes unchanged and verified registers.
 - Implemented virtual-memory writes through the standard GDB RSP `M` packet. Writes are chunked to the negotiated packet size and capped at 16 MiB per EXDI request.
-- Deliberately not implemented: multi-instruction and range stepping, physical-memory access, code breakpoints, reboot, x87/SSE register groups, segment-descriptor writes, unavailable debug/system registers, and kernel-specific KD structures beyond the `KdVersionBlock` needed for x86 initialization. Unsupported requests return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Avoid breakpoint commands and stepping over calls.
+- Deliberately not implemented: multi-instruction and range stepping, physical-memory access, code breakpoints, reboot, x87/SSE register groups, segment-descriptor writes, unavailable debug/system registers, and kernel-specific KD structures beyond the `KdVersionBlock` needed for kernel initialization. Unsupported requests return the legacy `EXDI_E_NOTIMPL` status or report zero available breakpoint resources. Avoid breakpoint commands and stepping over calls.
 - The GDB backend connects to the VM's GDB stub and expects the target to be halted when it first attaches. Run and Halt resume execution and interrupt it through RSP; single instructions use the RSP `s` command. Virtual-memory writes are sent only while the guest is halted.
 
 This is a compatibility/bring-up release, not a complete Windows kernel debugger. The COM ABI declarations are based on the cited IDL. This release also includes a reduced MIDL contract and proxy/stub build for COM surrogate activation, plus a small `VBoxConfig.exe` utility for configuring VirtualBox through its COM API. Neither the Visual Studio 2019 build nor WinDbg 6.12 activation can be executed in this environment; the user must build and test on Windows.
 
 ## AMD64 Windows guests
 
-This experimental path targets classic AMD64 WinDbg and a single-vCPU Windows x64 VM. Start with Windows 7 x64. The host helper translates a private local WinDbg KD pipe into VirtualBox GDB requests. It needs no virtual serial port, guest boot configuration change or EXDI registration.
+Use classic AMD64 WinDbg and start with a single-vCPU Windows 7 x64 VM. The server uses the existing VirtualBox GDB stub, legacy COM server and `-kx` connection. No serial port or KD pipe is needed.
 
-1. Build with `build.cmd x64 Release` in a VS 2019 developer prompt.
-2. With the VM off, configure its GDB stub using `out\x64\Release\VBoxConfig.exe "Windows 7 x64" 1234`. Substitute your VM name and an unused port.
-3. Boot into 64-bit Windows. Keep the GDB stub free and launch manually as the VirtualBox user.
+1. Close existing sessions and build with `build.cmd x64 Release` from a VS 2019 developer prompt.
+2. Run `register.cmd x64 Release` elevated to refresh both DLLs and register the new interface.
+3. With the VM powered off, run `out\x64\Release\VBoxConfig.exe "Windows 7 x64" 1234`. Substitute your VM name and a free port.
+4. Choose one launch method below. Use the same Windows account as VirtualBox.
 
-```bat
-launch.cmd "C:\Debuggers\windbg.exe" x64 x64 1234
-```
+For manual launch, boot Windows and run `launch.cmd "C:\Debuggers\windbg.exe" x64 x64 1234`. The existing VBoxAutoLaunch helper reserves a session for the VM that owns the specified port. It checks the VirtualBox configuration and passes the architecture to the COM surrogate.
 
-Keep the console open. Check `vertarget`, `r rip`, `dq @rsp L4`, `lm m nt` and `u @rip`. Try `t` on a single instruction, then `g` and Debug > Break. Save VM work first. Attaching halts the guest and a failed attach or disconnect can leave it paused.
+For automatic launch, refresh the installed watcher with `configure.cmd --auto-launch "C:\Debuggers\windbg.exe"`. Start the VM normally. Each VM gets its own architecture selection. The watcher recognizes AMD64 kernel and user selectors, including WOW64, with a high kernel address. If the CPU snapshot is incomplete, try manual launch after boot.
 
-The bridge reports CPU 0 integer, control and segment context, virtual memory and kernel version metadata. It supports continue, break-in and instruction stepping. Guest writes, breakpoints, physical memory, SIMD state, automatic launch, print forwarding and multi-CPU debugging are outside this initial path. Stops are synthetic debugger events. The x86 EXDI features described below apply to the DLL.
+**Verification.** Check the session log for a successful QueryInterface for `4795B125-6CDE-4E76-B8D3-D5ED69ECE739`, `IeXdiX86_64Context::GetContext` and `AMD64 VDKG`. In WinDbg check `vertarget`, `r rip`, `dq @rsp L4`, `u @rip` and `lm m nt`. Try a single instruction step, continue and interrupt. A failed attach can leave the guest paused.
 
-Discovery checks the kernel GS base, KPCR self pointer, current PRCB and AMD64 version record. A null version pointer triggers a bounded search using the IDT and kernel PE image. If VirtualBox omits GS base, set `EXDIVBOX_KPCR64` to the known CPU 0 KPCR hexadecimal address for this boot before launching. The helper rejects missing or inconsistent metadata. Kernels with inaccessible kernel mappings or different layouts may fail to attach.
+The AMD64 path supports CPU 0 general registers, control and segment groups, virtual memory reads and writes, and the existing run controls. Register writes require a halted guest and a matching target XML description. The server verifies changes individually. An error can leave earlier changes applied. System register reads depend on VirtualBox availability. Kernel discovery needs a readable kernel GS base and valid KPCR. A missing version pointer triggers a bounded search of the kernel image. AMD64 debug registers, breakpoints, SIMD, print forwarding, crash capture and multi-CPU selection remain unsupported. The detailed capture and watchpoint instructions below apply to x86.
 
 ## Build (Visual Studio 2019)
 
@@ -91,7 +90,7 @@ Each eligible x86 VM needs its own TCP GDB stub port. One installation supports 
 
 Start either or both VMs normally. Every 250 ms the watcher checks the TCP table without connecting. It matches the process with the VirtualBox COM session and `VBoxInternal/DBGC/gdb` TCP provider, Gdb stub type and port. It skips occupied stubs, ambiguous listeners and bindings that exclude localhost. If all slots are occupied, new eligible VMs wait until a slot is free.
 
-The watcher requires two consecutive CPU 0 snapshots with x86 NT segment selectors and a kernel address. It rejects real mode, disabled paging and 16-bit code when those fields are available. A listening socket or elapsed time alone cannot trigger an attach. If VirtualBox omits registers, the watcher tries its COM `info cpumguest verbose` output. If both are unavailable, automatic launch waits. Use manual launch after Windows boots in that case. No test connection occupies the stub. To update an installed watcher, repeat step 3 after rebuilding.
+The watcher requires two consecutive CPU 0 snapshots with matching guest architectures, Windows segment selectors and a kernel address. It rejects real mode, disabled paging and 16-bit code when those fields are available. A listening socket or elapsed time alone cannot trigger an attach. If VirtualBox omits registers, the watcher tries its COM `info cpumguest verbose` output. If both are unavailable, automatic launch waits. Use manual launch after Windows boots in that case. No test connection occupies the stub. To update an installed watcher, repeat step 3 after rebuilding.
 
 Each WinDbg gets `-kx "exdi:clsid={session-specific GUID},Kd=Ioctl"`. The watcher passes a private reservation for that VM's PID, creation time and port. The server checks TCP ownership again before GDB negotiation, including after early-boot reconnects. A missing or stale reservation fails the attach. The original CLSID and manual port settings remain available to `launch.cmd`.
 
@@ -460,7 +459,7 @@ unregister.cmd x64 Release
 
 | Variable | Default | Meaning |
 |---|---:|---|
-| `EXDIVBOX_ARCH` | `x86` | `x86` for legacy COM. Use the x64 launch command above for AMD64 guests. |
+| `EXDIVBOX_ARCH` | `x86` | Guest architecture for the original manual CLSID. Reserved sessions select x86 or x64 independently. |
 | `EXDIVBOX_PORT` | `1234` | VirtualBox GDB TCP port |
 | `EXDIVBOX_VM` | automatic by PID | VM name or UUID used to attach through the VirtualBox Main COM API |
 | `EXDIVBOX_REG_LAYOUT` | guest architecture | Optional RSP register layout override |

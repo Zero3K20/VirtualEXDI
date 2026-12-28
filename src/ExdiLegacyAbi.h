@@ -187,3 +187,9 @@ struct __declspec(uuid("47486F67-6461-6C65-5844-49434E4D4300")) IeXdiClientNotif
     virtual HRESULT STDMETHODCALLTYPE NotifyMemoryChange(MEM_TYPE, ADDRESS_TYPE, BYTE, DWORD, BYTE) = 0;
 };
 #pragma pack(pop)
+
+#include "Amd64Context.h"
+struct __declspec(uuid("4795B125-6CDE-4E76-B8D3-D5ED69ECE739")) IeXdiX86_64Context : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetContext(CONTEXT_X86_64*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetContext(CONTEXT_X86_64) = 0;
+};

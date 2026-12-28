@@ -1,5 +1,6 @@
 #include "Rsp.h"
 #include "../src/KdAmd64.h"
+#include "../src/Amd64Context.h"
 #include "../src/UserPrint.h"
 #include "../src/LegacyPrint.h"
 #include "../src/UserPrintDiscovery.h"
@@ -61,13 +62,41 @@ static void testKd64(){
     stream.input="+"+rsp::frame(g);
     rsp::Registers regs;
     CHECK(client.stoppedRegisters({},true,true,regs)==rsp::Client::StopRead::Bulk);
-    CHECK(state.capture(regs));
-    CHECK(kd::read64(state.context,0xf8)==pc);
-    CHECK(kd::read64(state.context,0x98)==base+7);
-    CHECK(kd::read64(state.context,0xf0)==base+15);
+    CONTEXT_X86_64 c{};
+    c.RegGroupSelection.fControlRegs=1;
+    c.RegGroupSelection.fIntegerRegs=1;
+    c.RegGroupSelection.fSegmentRegs=1;
+    CHECK(exdi::readCore(c,regs));
+    CHECK(c.Rip==pc && c.Rsp==base+7 && c.R15==base+15 && c.ModeFlags==6);
+    c.Rax=UINT64_MAX;
+    rsp::Registers changed;
+    CHECK(exdi::visitCore(c,[&](const char* key,uint64_t value){
+        changed[key]=value;
+        return true;
+    }));
+    CHECK(changed.size()==24 && changed.at("rax")==UINT64_MAX && changed.at("rip")==pc);
     regs.erase("rip");
-    CHECK(!state.capture(regs));
-
+    CHECK(!exdi::readCore(c,regs));
+    c.RegGroupSelection.fControlRegs=0;
+    regs["cs"]=0x23;
+    CHECK(exdi::readCore(c,regs) && c.ModeFlags==5);
+    uint64_t va=0;
+    CHECK(exdi::guestRange(true,pc,8,va) && va==pc);
+    CHECK(exdi::guestRange(true,0x7fff00123456ULL,4,va) && va==0x7fff00123456ULL);
+    CHECK(!exdi::guestRange(true,UINT64_MAX,2,va));
+    CHECK(!exdi::guestRange(true,0x7fffffffffffULL,2,va));
+    CHECK(!exdi::guestRange(false,pc,8,va));
+    CHECK(exdi::guestRange(false,0xffffffff80600000ULL,8,va) && va==0x80600000);
+    stream.input+="+"+rsp::frame("90cc");
+    Bytes memory;
+    CHECK(client.read(pc,2,memory) && stream.output.find("mfffff80001239678,2")!=std::string::npos);
+    stream.input+="+"+rsp::frame("OK");
+    size_t done=0;
+    CHECK(client.writeWithByteFallback(pc,memory.data(),memory.size(),done,false));
+    CHECK(done==2 && stream.output.find("Mfffff80001239678,2:90cc")!=std::string::npos);
+    auto put=[](Bytes& b,size_t offset,uint64_t value,size_t width=4){
+        for(size_t i=0;i<width;++i)b.at(offset+i)=uint8_t(value>>(8*i));
+    };
     Bytes pcr(0x110),version(40),thread(8);
     put(pcr,0x18,base,8);
     put(pcr,0x20,base+0x180,8);
@@ -114,54 +143,24 @@ static void testKd64(){
     put(version,8,0x14c,2);
     CHECK(!state.discover(base,read));
     CHECK(!state.discover(0xffdff000,read));
-    auto event=state.event(false,{0x90});
-    CHECK(event.size()==240 && kd::read64(event,24)==pc && event[216]==0x90);
-    CHECK(kd::read64(event,16)==base+0x9000 && kd::read64(event,48)==pc);
-    Bytes request(header),reply;
-    put(request,0,0x3146);
-    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read16(reply,24)==0x8664);
-    put(request,0,0x3132);
-    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read64(reply,header+0xf8)==pc);
-    put(request,0,0x3130);
-    put(request,16,pc,8);
-    put(request,24,2);
-    stream.input+="+"+rsp::frame("90cc");
-    CHECK(handle(state,request,reply,read)==Action::Reply && reply.size()==header+2);
-    CHECK(stream.output.find("mfffff80001239678,2")!=std::string::npos);
-    put(request,16,UINT64_MAX,8);
-    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read32(reply,8)!=0);
-    put(request,0,0x3131);
-    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read32(reply,8)==0xc00000bb);
-    put(request,0,0x313c);
-    put(request,20,0);
-    CHECK(handle(state,request,reply,read)==Action::Run);
-    put(request,20,1);
-    CHECK(handle(state,request,reply,read)==Action::Step);
-
-    Link link;
-    std::vector<Bytes> sent;
-    auto send=[&](const Bytes& b){sent.push_back(b);return true;};
-    Bytes input=packet(reset,0),query;
-    size_t offset=0;
-    auto receive=[&](uint8_t* dest,size_t n){
-        if(n>input.size()-offset)return false;
-        std::copy_n(input.begin()+offset,n,dest);
-        offset+=n;
-        return true;
-    };
-    CHECK(link.next(query,receive,send) && query.empty() && sent.back()==input);
-    CHECK(link.send(change,event,send));
-    auto append=[&](const Bytes& b){input.insert(input.end(),b.begin(),b.end());};
-    append(packet(resend,0));
-    append(packet(manipulate,initial,request));
-    input.back()=0;
-    append(packet(manipulate,initial,request));
-    CHECK(link.next(query,receive,send) && query==request);
-    CHECK(sent[1]==sent[2] && sent[3]==packet(resend,0) && sent[4]==packet(ack,initial));
-    append(packet(manipulate,initial,request));
-    put(request,0,0x3136);
-    append(packet(manipulate,initial+1,request));
-    CHECK(link.next(query,receive,send) && query==request);
+    CHECK(state.versionAddress==base+0x4000);
+    using namespace autolaunch;
+    rsp::MonitorRegisters cpu={{"cs","10"},{"cr0","80050033"},{"cs_attr","a09b"},
+                               {"gdtr_base","fffff80012345000"},{"efer","d01"}};
+    Readiness readiness;
+    CHECK(inspectCpu(cpu)==CpuState::Ready64);
+    CHECK(!readiness.sample(1234,CpuState::Ready));
+    CHECK(!readiness.sample(1234,inspectCpu(cpu)));
+    cpu["cs"]="33";
+    CHECK(readiness.sample(1234,inspectCpu(cpu)));
+    cpu["cs"]="23";
+    cpu["cs_attr"]="c0fb";
+    CHECK(inspectCpu(cpu)==CpuState::Ready64);
+    cpu["efer"]="0";
+    CHECK(inspectCpu(cpu)==CpuState::Booting);
+    cpu.erase("efer");
+    cpu["gdtr_base"]="83000000";
+    CHECK(inspectCpu(cpu)==CpuState::Booting);
 }
 
 int main() {
@@ -2042,6 +2041,13 @@ int main() {
             std::string response;
             CHECK(cpu.monitorCommand("info cpumguest verbose",response));
             rsp::MonitorRegisters recovered;
+            auto amdDump=response;
+            amdDump.replace(amdDump.find("eip=80364f91"),12,"rip=fffff80080364f91");
+            amdDump.replace(amdDump.find("0000000080a96000"),16,"fffff80080a96000");
+            const uint64_t stopped=0xfffff80080364f91ULL;
+            CHECK(!rsp::parseGuestSnapshot(amdDump,recovered));
+            CHECK(rsp::parseGuestSnapshot(amdDump,recovered,&stopped,true));
+            CHECK(recovered.at("gdtr_base")=="fffff80080a96000");
             CHECK(rsp::parseGuestSnapshot(response,recovered));
             CHECK(rsp::parseGuestContext(response,0x80364f91,recovered));
             CHECK(recovered.at("cs_attr")=="0000c09b" && recovered.at("tr")=="0028");
@@ -2286,7 +2292,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: AMD64 KD bridge, x86 DR contexts, data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: legacy AMD64 EXDI, x86 DR contexts, data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

@@ -45,6 +45,7 @@ struct SessionRoute {
 struct LaunchInfo {
     SessionRoute route{};
     wchar_t vm[512]{};
+    uint32_t amd64=0; // Per-VM selection, also visible to the COM surrogate.
     void setName(const std::wstring& text){
         size_t i=0;
         for(;i<text.size() && i+1<512;++i)vm[i]=text[i]<32?L' ':text[i];

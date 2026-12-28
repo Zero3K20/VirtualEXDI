@@ -20,8 +20,7 @@ rem The server discovers the block via the x86 boot-processor KPCR.
 exit /b %ERRORLEVEL%
 
 :amd64
-if /i not "%PLAT%"=="x64" (echo Use an x64 build for AMD64 guests.& exit /b 2)
-set "BRIDGE=%~dp0out\x64\Release\VBoxKd64.exe"
-if not exist "%BRIDGE%" (echo Build the x64 Release solution first.& exit /b 1)
-"%BRIDGE%" "%~1" "%EXDIVBOX_PORT%"
-exit /b %ERRORLEVEL%
+if /i not "%PLAT%"=="x64" (echo Use the x64 Release build.& exit /b 2)
+"%~dp0out\x64\Release\VBoxAutoLaunch.exe" --attach64 "%~1" "%EXDIVBOX_PORT%"
+if errorlevel 1 (echo Check the VM, its GDB port, and the x64 Release build.& exit /b 1)
+exit /b 0

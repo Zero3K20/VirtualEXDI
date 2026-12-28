@@ -64,12 +64,24 @@ inline bool matches(const std::wstring& provider,const std::wstring& type,
 
 // Paging alone can be temporary in the Windows boot manager. Look for
 // NT's kernel FS or its user-mode selectors with a kernel GDT.
-enum class CpuState { Unknown, Booting, Ready };
+enum class CpuState { Unknown, Booting, Ready, Ready64 };
 inline CpuState inspectCpu(const rsp::MonitorRegisters& regs){
     uint32_t cr0=0,cs=0,fs=0,gdt=0,base=0,ip=0,flags=0;
     const bool paged=rsp::parseMonitorDword(regs,"cr0",cr0);
     if(paged && (cr0&0x80000001u)!=0x80000001u)return CpuState::Booting;
     if(!rsp::parseMonitorDword(regs,"cs",cs))return CpuState::Unknown;
+    // NT AMD64 kernel, native user mode and WOW64. Require a canonical
+    // kernel table or GS base so loader selectors alone cannot trigger us.
+    if(cs==0x10 || cs==0x33 || cs==0x23){
+        uint64_t address=0,efer=0;
+        if(rsp::parseMonitorQword(regs,"efer",efer) && !(efer&0x400))return CpuState::Booting;
+        if(cs!=0x23 && rsp::parseMonitorDword(regs,"cs_attr",flags) && !(flags&0x2000))
+            return CpuState::Booting;
+        for(auto key:{"gdtr_base","idtr_base","kernel_gs_base","kernelgsbase","gs_base"})
+            if(rsp::parseMonitorQword(regs,key,address) &&
+               address>=0xffff800000000000ULL && address!=UINT64_MAX)return CpuState::Ready64;
+        return regs.count("gdtr_base")?CpuState::Booting:CpuState::Unknown;
+    }
     if(cs!=8 && cs!=0x1b)return CpuState::Booting;
     if(rsp::parseMonitorDword(regs,"cs_attr",flags) && !(flags&0x4000u))
         return CpuState::Booting;
@@ -87,9 +99,11 @@ inline CpuState inspectCpu(const rsp::MonitorRegisters& regs){
 
 struct Readiness {
     unsigned port=0;
+    CpuState previous=CpuState::Unknown;
     bool sample(unsigned current,CpuState state){
-        const bool consecutive=current && current==port;
-        port=state==CpuState::Ready ? current : 0;
+        const bool consecutive=current && current==port && state==previous;
+        previous=state;
+        port=(state==CpuState::Ready || state==CpuState::Ready64) ? current : 0;
         return consecutive && port;
     }
 };

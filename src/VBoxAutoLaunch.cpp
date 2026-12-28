@@ -57,15 +57,6 @@ bool launch(const std::wstring& path,const std::wstring& args,HANDLE route=nullp
     return true;
 }
 
-std::wstring setting(const wchar_t* key,const wchar_t* fallback){
-    wchar_t text[1024]{};
-    DWORD bytes=sizeof(text);
-    LONG rc=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\ExdiVBox",key,
-                         RRF_RT_REG_SZ,nullptr,text,&bytes);
-    if(rc==ERROR_FILE_NOT_FOUND)return fallback;
-    return rc==ERROR_SUCCESS?text:L"";
-}
-
 struct Session {
     Handle vm,debugger;
     Shutdown shutdown;
@@ -212,12 +203,30 @@ bool guestReady(Boot& boot,unsigned port){
         if(SUCCEEDED(vboxapi::getRegisters(debugger,0,regs)))state=inspectCpu(regs);
         if(state==CpuState::Unknown){
             std::string text;
-            if(vboxapi::guestInfo(debugger,text) && rsp::parseGuestSnapshot(std::move(text),regs))
+            if(vboxapi::guestInfo(debugger,text) &&
+               (rsp::parseGuestSnapshot(text,regs,nullptr,true) ||
+                rsp::parseGuestSnapshot(std::move(text),regs)))
                 state=inspectCpu(regs);
         }
         return S_OK;
     });
     return boot.readiness.sample(port,SUCCEEDED(hr)?state:CpuState::Unknown);
+}
+
+// Use the existing reserved session route for explicit AMD64 launches too.
+// dllhost does not inherit the environment of launch.cmd.
+int attach64(const std::wstring& debugger,unsigned port){
+    vboxapi::ComApartment com;
+    if(!port || FAILED(com.initialize()))return 1;
+    const auto endpoint=inspect()[port];
+    if(!endpoint.ready())return 1;
+    const auto started=birth(endpoint.owner);
+    exdi::LaunchInfo info{};
+    if(!started || configured(endpoint.owner,info)!=port || birth(endpoint.owner)!=started)return 1;
+    info.route={started,endpoint.owner,port};
+    info.amd64=1;
+    Handle child;
+    return launchVm(debugger,info,child)==LaunchResult::Started?0:1;
 }
 
 int watch(const std::wstring& debugger){
@@ -233,7 +242,6 @@ int watch(const std::wstring& debugger){
             if(it->finished())it=sessions.erase(it);
             else ++it;
         }
-        if(setting(L"EXDIVBOX_ARCH",L"x86")!=L"x86")continue;
         const auto endpoints=inspect();
         // A VM can own unrelated listeners. Query VirtualBox only once
         // per process, and only inspect the port that VM configured.
@@ -258,6 +266,7 @@ int watch(const std::wstring& debugger){
                 continue;
             }
             if(!guestReady(boot,port))continue;
+            info.amd64=boot.readiness.previous==CpuState::Ready64;
             const auto current=inspect()[port];
             if(current.owner!=pid || !boot.observe(current,started) || !current.ready() ||
                birth(pid)!=started || WaitForSingleObject(stop.h,0)!=WAIT_TIMEOUT){
@@ -340,8 +349,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     auto args=CommandLineToArgvW(GetCommandLineW(),&count);
     if(!args)return 1;
     const std::wstring mode=count>=2?args[1]:L"";
-    const std::wstring path=count==3?args[2]:L"";
+    const std::wstring path=count>=3?args[2]:L"";
+    const unsigned port=count==4?portNumber(args[3]):0;
     LocalFree(args);
+    if(mode==L"--attach64" && count==4 && !path.empty())return attach64(path,port);
+    if(count>3)return 1;
     if(mode==L"--watch" && !path.empty())return watch(path);
     if((mode==L"--disable" && count==2) || (mode==L"--enable" && !path.empty())){
         if(configure(path))return 0;

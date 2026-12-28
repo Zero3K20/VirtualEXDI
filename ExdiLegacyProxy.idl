@@ -158,3 +158,40 @@ interface IeXdiEnumDataBreakpoint : IUnknown {
     HRESULT Skip([in] DWORD celt); HRESULT Reset(); HRESULT GetCount([out] DWORD* pcelt);
     HRESULT GetNext([out] IeXdiDataBreakpoint** ppieXdiDataBreakpoint); HRESULT DisableAll(); HRESULT EnableAll();
 };
+
+// Legacy IeXdiX86_64Context (Windows Server 2003 exdi.idl), pack 8.
+typedef struct _EXDI_SEG64 {
+    unsigned hyper SegBase; unsigned hyper SegLimit;
+    DWORD SegFlags;
+} EXDI_SEG64;
+typedef struct _EXDI_SSE64 {
+    DWORD Reg0; DWORD Reg1; DWORD Reg2; DWORD Reg3;
+} EXDI_SSE64;
+typedef struct _CONTEXT_X86_64 {
+    struct {
+        BOOL fSegmentRegs; BOOL fControlRegs; BOOL fIntegerRegs; BOOL fFloatingPointRegs;
+        BOOL fDebugRegs; BOOL fSegmentDescriptors; BOOL fSSERegisters; BOOL fSystemRegisters;
+    } RegGroupSelection;
+    DWORD SegCs; DWORD SegSs; DWORD SegGs; DWORD SegFs; DWORD SegEs; DWORD SegDs;
+    unsigned hyper ModeFlags; unsigned hyper EFlags; unsigned hyper Rbp; unsigned hyper Rip; unsigned hyper Rsp;
+    unsigned hyper Rax; unsigned hyper Rbx; unsigned hyper Rcx; unsigned hyper Rdx; unsigned hyper Rsi; unsigned hyper Rdi;
+    unsigned hyper R8; unsigned hyper R9; unsigned hyper R10; unsigned hyper R11; unsigned hyper R12; unsigned hyper R13; unsigned hyper R14; unsigned hyper R15;
+    DWORD ControlWord; DWORD StatusWord; DWORD TagWord; DWORD ErrorOffset; DWORD ErrorSelector; DWORD DataOffset; DWORD DataSelector;
+    BYTE RegisterArea[80];
+    unsigned hyper Dr0; unsigned hyper Dr1; unsigned hyper Dr2; unsigned hyper Dr3; unsigned hyper Dr6; unsigned hyper Dr7;
+    EXDI_SEG64 DescriptorCs; EXDI_SEG64 DescriptorSs; EXDI_SEG64 DescriptorGs; EXDI_SEG64 DescriptorFs; EXDI_SEG64 DescriptorEs; EXDI_SEG64 DescriptorDs;
+    unsigned hyper IDTBase; unsigned hyper IDTLimit; unsigned hyper GDTBase; unsigned hyper GDTLimit;
+    DWORD SelLDT;
+    EXDI_SEG64 SegLDT;
+    DWORD SelTSS;
+    EXDI_SEG64 SegTSS;
+    unsigned hyper RegCr0; unsigned hyper RegCr2; unsigned hyper RegCr3; unsigned hyper RegCr4; unsigned hyper RegCr8;
+    DWORD RegMXCSR;
+    EXDI_SSE64 RegSSE[16];
+} CONTEXT_X86_64;
+
+[object, uuid(4795B125-6CDE-4E76-B8D3-D5ED69ECE739), pointer_default(ref)]
+interface IeXdiX86_64Context : IUnknown {
+    HRESULT GetContext([in, out] CONTEXT_X86_64* pContext);
+    HRESULT SetContext([in] CONTEXT_X86_64 Context);
+};

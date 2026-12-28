@@ -146,8 +146,8 @@ inline bool parseMonitorRegisters(const std::string& text, MonitorRegisters& out
     }
     return !out.empty();
 }
-inline bool parseMonitorDword(const MonitorRegisters& registers, const std::string& name,
-                              uint32_t& value) {
+inline bool parseMonitorQword(const MonitorRegisters& registers, const std::string& name,
+                              uint64_t& value) {
     auto it = registers.find(name);
     if (it == registers.end() || it->second.empty() || it->second.size() > 16) return false;
     uint64_t parsed = 0;
@@ -156,14 +156,21 @@ inline bool parseMonitorDword(const MonitorRegisters& registers, const std::stri
         if (digit < 0) return false;
         parsed = (parsed << 4) | static_cast<unsigned>(digit);
     }
+    value=parsed;
+    return true;
+}
+inline bool parseMonitorDword(const MonitorRegisters& registers, const std::string& name,
+                              uint32_t& value) {
+    uint64_t parsed=0;
+    if(!parseMonitorQword(registers,name,parsed))return false;
     if (parsed > UINT32_MAX) return false;
     value = static_cast<uint32_t>(parsed);
     return true;
 }
 // VirtualBox "info cpumguest verbose" uses structured descriptors rather
 // than the flat names returned by IMachineDebugger. Accept only a complete
-// x86 snapshot. For stopped reads also require the RSP instruction pointer.
-inline bool parseGuestSnapshot(std::string text, MonitorRegisters& output, const uint64_t* pc=nullptr) {
+// snapshot. For stopped reads also require the RSP instruction pointer.
+inline bool parseGuestSnapshot(std::string text, MonitorRegisters& output, const uint64_t* pc=nullptr,bool amd64=false) {
     if (text.find("error:")!=std::string::npos) return false;
     std::transform(text.begin(),text.end(),text.begin(),
                    [](unsigned char c){return static_cast<char>(std::tolower(c));});
@@ -174,6 +181,10 @@ inline bool parseGuestSnapshot(std::string text, MonitorRegisters& output, const
         const size_t first=pos;
         while (pos<text.size() && nibble(text[pos])>=0) ++pos;
         regs[key]=text.substr(first,pos-first);
+        if(amd64 && key.size()>=5 && key.compare(key.size()-5,5,"_base")==0){
+            uint64_t address=0;
+            return parseMonitorQword(regs,key,address);
+        }
         uint32_t value=0;
         return parseMonitorDword(regs,key,value);
     };
@@ -204,8 +215,10 @@ inline bool parseGuestSnapshot(std::string text, MonitorRegisters& output, const
             }
         }
     }
-    uint32_t ip=0;
-    if ((!parseMonitorDword(regs,"eip",ip) && !parseMonitorDword(regs,"rip",ip)) || (pc && ip!=*pc)) return false;
+    uint64_t ip=0;
+    if(!parseMonitorQword(regs,amd64?"rip":"eip",ip) &&
+       (amd64 || !parseMonitorQword(regs,"rip",ip)))return false;
+    if((!amd64 && ip>UINT32_MAX) || (pc && ip!=*pc))return false;
     for (std::string name:{"cs","ss","ds","es","fs","gs","ldtr","tr","gdtr","idtr"}) {
         size_t pos=0;
         for (;;) {
