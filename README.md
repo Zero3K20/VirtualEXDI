@@ -213,8 +213,8 @@ handler entry. With a valid KD version block it requires build 2600 or
 This does not restore missing WinDbg kernel metadata.
 
 Look for `Legacy DbgPrint armed at` in the server log. Trigger a known
-driver print and an application DbgPrint. Direct messages appear as
-`[Kernel DbgPrint]` or `[User DbgPrint]`. They may be absent from
+driver print and an application DbgPrint. WinDbg displays both messages
+without adding a source label. They may be absent from
 `!dbgprint`. The proxy skips the ring while direct capture owns output.
 On returning to polling the server starts at the current write position
 to avoid replaying captured text. Messages during a transition can be missed.
@@ -323,8 +323,8 @@ path. Unreadable pages are retried while the VM runs. A changed system-call
 entry, kernel base or decreasing guest uptime invalidates cached addresses.
 An unrecognized layout leaves capture inactive.
 
-Look for `User DbgPrint armed` in the EXDI server log and `[User DbgPrint]`
-in WinDbg when an application prints via this path. These messages bypass
+Look for `User DbgPrint armed` in the EXDI server log and the application's
+original text in WinDbg. These messages bypass
 the kernel ring and may be absent from `!dbgprint`. Messages emitted before
 discovery finishes cannot be replayed. If the stub rejects live breakpoint
 insertion, the server retries on the next normal Run.
