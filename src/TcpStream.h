@@ -46,6 +46,17 @@ public:
 #endif
     }
 #ifdef _WIN32
+    // Include bytes already read ahead while accepting the continue ACK.
+    int pollRun(long milliseconds) const {
+        if(pos<end)return 1;
+        const SOCKET active=sock.load();
+        if(active==invalid)return -1;
+        fd_set ready;
+        FD_ZERO(&ready);
+        FD_SET(active,&ready);
+        timeval timeout{milliseconds/1000,(milliseconds%1000)*1000};
+        return select(0,&ready,nullptr,nullptr,&timeout);
+    }
     bool immediateAck() const {return quickAck;}
     // Match the server half of this exact connection, including our ephemeral port.
     DWORD peerPid() const {

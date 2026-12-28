@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/KdAmd64.h"
 #include "../src/UserPrint.h"
 #include "../src/LegacyPrint.h"
 #include "../src/UserPrintDiscovery.h"
@@ -47,8 +48,125 @@ static std::string littleHex(uint64_t value, size_t bytes) {
     return out;
 }
 
+static void testKd64(){
+    using namespace kd64;
+    constexpr uint64_t base=0xfffff80001234000ull,pc=base+0x5678;
+    Snapshot state;
+    Fake stream;
+    rsp::Client client(stream);
+    std::string g;
+    for(unsigned i=0;i<16;++i)g+=littleHex(base+i,8);
+    g+=littleHex(pc,8)+littleHex(0x202,4)+littleHex(0x10,4);
+    for(int i=0;i<5;++i)g+=littleHex(0x18,4);
+    stream.input="+"+rsp::frame(g);
+    rsp::Registers regs;
+    CHECK(client.stoppedRegisters({},true,true,regs)==rsp::Client::StopRead::Bulk);
+    CHECK(state.capture(regs));
+    CHECK(kd::read64(state.context,0xf8)==pc);
+    CHECK(kd::read64(state.context,0x98)==base+7);
+    CHECK(kd::read64(state.context,0xf0)==base+15);
+    regs.erase("rip");
+    CHECK(!state.capture(regs));
+
+    Bytes pcr(0x110),version(40),thread(8);
+    put(pcr,0x18,base,8);
+    put(pcr,0x20,base+0x180,8);
+    put(pcr,0x108,base+0x4000,8);
+    put(thread,0,base+0x9000,8);
+    put(version,6,6,2);
+    put(version,8,0x8664,2);
+    for(unsigned i=16;i<40;i+=8)put(version,i,base+i*4096,8);
+    auto read=[&](uint64_t addr,size_t n,Bytes& data){
+        if(addr==base)data=pcr;
+        else if(addr==base+0x4000)data=version;
+        else if(addr==base+0x188)data=thread;
+        else return client.read(addr,n,data);
+        return data.size()==n;
+    };
+    CHECK(state.discover(base,read));
+    Bytes gate(16),image(4096);
+    put(gate,0,base+4096,2);
+    put(gate,5,0x8e,1);
+    put(gate,6,(base+4096)>>16,2);
+    put(gate,8,base>>32);
+    put(image,0,0x5a4d,2);
+    put(image,60,0x80);
+    put(image,0x80,0x4550);
+    put(image,0x84,0x8664,2);
+    put(image,0x86,1,2);
+    put(image,0x94,0xf0,2);
+    put(image,0x98,0x20b,2);
+    put(image,0xd0,0x10000);
+    put(image,0x188,0x7461642e);
+    put(image,0x18c,0x61,2);
+    put(image,0x190,40);
+    put(image,0x194,0x4000);
+    auto scan=[&](uint64_t addr,size_t n,Bytes& data){
+        if(addr==base+0x8000)data=gate;
+        else if(addr==base)data=Bytes(image.begin(),image.begin()+n);
+        else if(addr==base+0x4000){data=version;put(data,16,base,8);}
+        else return false;
+        return data.size()==n;
+    };
+    CHECK(locateVersion(base+0x8000,scan)==base+0x4000);
+    put(image,60,0xffffffff);
+    CHECK(locateVersion(base+0x8000,scan)==0);
+    put(version,8,0x14c,2);
+    CHECK(!state.discover(base,read));
+    CHECK(!state.discover(0xffdff000,read));
+    auto event=state.event(false,{0x90});
+    CHECK(event.size()==240 && kd::read64(event,24)==pc && event[216]==0x90);
+    CHECK(kd::read64(event,16)==base+0x9000 && kd::read64(event,48)==pc);
+    Bytes request(header),reply;
+    put(request,0,0x3146);
+    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read16(reply,24)==0x8664);
+    put(request,0,0x3132);
+    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read64(reply,header+0xf8)==pc);
+    put(request,0,0x3130);
+    put(request,16,pc,8);
+    put(request,24,2);
+    stream.input+="+"+rsp::frame("90cc");
+    CHECK(handle(state,request,reply,read)==Action::Reply && reply.size()==header+2);
+    CHECK(stream.output.find("mfffff80001239678,2")!=std::string::npos);
+    put(request,16,UINT64_MAX,8);
+    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read32(reply,8)!=0);
+    put(request,0,0x3131);
+    CHECK(handle(state,request,reply,read)==Action::Reply && kd::read32(reply,8)==0xc00000bb);
+    put(request,0,0x313c);
+    put(request,20,0);
+    CHECK(handle(state,request,reply,read)==Action::Run);
+    put(request,20,1);
+    CHECK(handle(state,request,reply,read)==Action::Step);
+
+    Link link;
+    std::vector<Bytes> sent;
+    auto send=[&](const Bytes& b){sent.push_back(b);return true;};
+    Bytes input=packet(reset,0),query;
+    size_t offset=0;
+    auto receive=[&](uint8_t* dest,size_t n){
+        if(n>input.size()-offset)return false;
+        std::copy_n(input.begin()+offset,n,dest);
+        offset+=n;
+        return true;
+    };
+    CHECK(link.next(query,receive,send) && query.empty() && sent.back()==input);
+    CHECK(link.send(change,event,send));
+    auto append=[&](const Bytes& b){input.insert(input.end(),b.begin(),b.end());};
+    append(packet(resend,0));
+    append(packet(manipulate,initial,request));
+    input.back()=0;
+    append(packet(manipulate,initial,request));
+    CHECK(link.next(query,receive,send) && query==request);
+    CHECK(sent[1]==sent[2] && sent[3]==packet(resend,0) && sent[4]==packet(ack,initial));
+    append(packet(manipulate,initial,request));
+    put(request,0,0x3136);
+    append(packet(manipulate,initial+1,request));
+    CHECK(link.next(query,receive,send) && query==request);
+}
+
 int main() {
     try {
+        testKd64();
         {
             Fake stream;
             rsp::Client client(stream);
@@ -2168,7 +2286,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: x86 DR contexts, data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: AMD64 KD bridge, x86 DR contexts, data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
