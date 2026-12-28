@@ -120,8 +120,7 @@ struct UserPrint {
         }
         auto first=bytes.begin()+start,last=first+(n-1);
         if(*last || std::find(first,last,0)!=last)return false;
-        line="[User DbgPrint] ";
-        line.append(first,last);
+        line.assign(first,last);
         if(line.back()!='\n')line+='\n';
         return true;
     }
