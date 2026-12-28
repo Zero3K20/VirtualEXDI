@@ -162,7 +162,7 @@ int main() {
                                      {"eax",1},{"ecx",text},{"edx",4}};
                 std::string line;
                 CHECK(trap.decode(regs,read,line));
-                CHECK(line==(user?"[User DbgPrint] x%y\n":"[Kernel DbgPrint] x%y\n"));
+                CHECK(line=="x%y\n");
                 if(!user){
                     unsigned reads=0;
                     regs["ecx"]=sp+64;
@@ -174,7 +174,7 @@ int main() {
                         std::memcpy(out.data()+64,"x%y",4);
                         return true;
                     };
-                    CHECK(trap.decode(regs,combined,line) && reads==3 && line=="[Kernel DbgPrint] x%y\n");
+                    CHECK(trap.decode(regs,combined,line) && reads==3 && line=="x%y\n");
                     L::CodeWindow window;
                     unsigned messages=0;
                     auto fresh=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
@@ -185,7 +185,7 @@ int main() {
                     reads=0;
                     for(unsigned i=0;i<64;++i){
                         CHECK(trap.decode(regs,fresh,line,nullptr,512,&window));
-                        CHECK(line=="[Kernel DbgPrint] "+std::string(1,char('A'+i%26))+"%y\n");
+                        CHECK(line==std::string(1,char('A'+i%26))+"%y\n");
                     }
                     CHECK(reads==72 && messages==64);
                     CHECK(trap.decode(regs,combined,line,nullptr,512,&window));
@@ -387,7 +387,7 @@ int main() {
                 return out.size()==n;
             };
             std::string line;
-            CHECK(u.decode(r,read,line) && line=="[User DbgPrint] x%\n");
+            CHECK(u.decode(r,read,line) && line=="x%\n");
             unsigned reads=0;
             auto counted=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
                 ++reads;
@@ -396,12 +396,17 @@ int main() {
             CHECK(u.decode(r,counted,line) && reads==2);
             reads=0;CHECK(u.decode(r,counted,line,128) && reads==2);
             reads=0;CHECK(u.decode(r,counted,line,112) && reads==3);
+            // Keep labels supplied by the guest and avoid adding a second newline.
+            const std::string tagged="[driver] 100%\r\n";
+            data.assign(tagged.begin(),tagged.end());
+            data.push_back(0);put(20,static_cast<uint32_t>(data.size()));
+            CHECK(u.decode(r,read,line) && line==tagged);
             data.assign(145,'q');data.back()=0;put(20,145);reads=0;
-            CHECK(u.decode(r,counted,line) && reads==2 && line=="[User DbgPrint] "+std::string(144,'q')+"\n");
+            CHECK(u.decode(r,counted,line) && reads==2 && line==std::string(144,'q')+"\n");
             for(unsigned n:{400u,401u,512u}){
                 data.assign(n,'q');data.back()=0;put(20,n);reads=0;
                 CHECK(u.decode(r,counted,line) && reads==(n<=400?2u:3u));
-                CHECK(line=="[User DbgPrint] "+std::string(n-1,'q')+"\n");
+                CHECK(line==std::string(n-1,'q')+"\n");
             }
             data={'x','%',0};put(20,3);
             record[0]=5;CHECK(!u.decode(r,read,line));record[0]=6;

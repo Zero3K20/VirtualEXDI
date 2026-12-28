@@ -112,8 +112,7 @@ struct LegacyPrint {
                 *window={site,opcode,ip,15,CodeWindow::Clock::now()+std::chrono::seconds(2)};
             }
         }
-        line=user?"[User DbgPrint] ":"[Kernel DbgPrint] ";
-        line.append(b.begin(),b.end());
+        line.assign(b.begin(),b.end());
         if(line.back()!='\n')line+='\n';
         return true;
     }
