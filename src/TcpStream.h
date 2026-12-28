@@ -6,6 +6,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <iphlpapi.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "iphlpapi.lib")
@@ -22,18 +23,20 @@
 #endif
 #include "Rsp.h"
 #include <atomic>
+#include <cstddef>
 #include <mutex>
 namespace rsp {
 class TcpStream final:public Stream {
 #ifdef _WIN32
     using Sock=SOCKET; static constexpr Sock invalid=INVALID_SOCKET;
     bool started=false;
+    bool quickAck=false;
 #else
     using Sock=int; static constexpr Sock invalid=-1;
 #endif
     std::mutex sendMutex;
     std::atomic<Sock> sock{invalid};
-    char buffer[8192];size_t pos=0,end=0;
+    char buffer[8192]{};size_t pos=0,end=0;
 public:
     TcpStream()=default;
     TcpStream(const TcpStream&)=delete;TcpStream& operator=(const TcpStream&)=delete;
@@ -43,6 +46,7 @@ public:
 #endif
     }
 #ifdef _WIN32
+    bool immediateAck() const {return quickAck;}
     // Match the server half of this exact connection, including our ephemeral port.
     DWORD peerPid() const {
         const SOCKET active = sock.load();
@@ -52,17 +56,23 @@ public:
             getsockname(active, reinterpret_cast<sockaddr*>(&local), &length) ||
             getpeername(active, reinterpret_cast<sockaddr*>(&peer), &length)) return 0;
 
-        DWORD bytes = 0;
-        std::vector<DWORD> buffer;
+        // Supply a real first row even on the sizing call. Connections can
+        // change between attempts, so keep the bounded resize loop.
+        std::vector<DWORD> rows(256);
+        DWORD bytes = static_cast<DWORD>(rows.size()*sizeof(DWORD));
         for (int attempt = 0; attempt < 4; ++attempt) {
-            const DWORD status = GetExtendedTcpTable(buffer.empty() ? nullptr : buffer.data(),
+            if (bytes < sizeof(MIB_TCPTABLE) || bytes < sizeof(MIB_TCPTABLE_OWNER_PID)) return 0;
+            const DWORD status = GetExtendedTcpTable(rows.data(),
                 &bytes, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
             if (status == ERROR_INSUFFICIENT_BUFFER) {
-                buffer.resize(bytes / sizeof(DWORD) + 1);
+                rows.resize(bytes / sizeof(DWORD) + 1);
                 continue;
             }
-            if (status != NO_ERROR || buffer.empty()) return 0;
-            auto table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.data());
+            if (status != NO_ERROR) return 0;
+            auto table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(rows.data());
+            const auto capacity = rows.size()*sizeof(DWORD);
+            if (table->dwNumEntries > (capacity - offsetof(MIB_TCPTABLE_OWNER_PID,table)) /
+                                      sizeof(MIB_TCPROW_OWNER_PID)) return 0;
             for (DWORD i = 0; i < table->dwNumEntries; ++i) {
                 const auto& row = table->table[i];
                 if (row.dwState == MIB_TCP_STATE_ESTAB &&
@@ -88,7 +98,15 @@ public:
         timeval tv{5,0};setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
 #endif
         sockaddr_in a{};a.sin_family=AF_INET;a.sin_port=htons(static_cast<unsigned short>(port));a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-        if(connect(connected,reinterpret_cast<sockaddr*>(&a),sizeof(a))!=0){close();return false;}return true;
+        if(connect(connected,reinterpret_cast<sockaddr*>(&a),sizeof(a))!=0){close();return false;}
+#if defined(_WIN32) && defined(SIO_TCP_SET_ACK_FREQUENCY)
+        // VBox can send the RSP '+' and its reply in separate small writes.
+        // TCP_NODELAY on our end only controls our own outgoing packets.
+        DWORD frequency=1,returned=0;
+        quickAck=WSAIoctl(connected,SIO_TCP_SET_ACK_FREQUENCY,&frequency,sizeof(frequency),
+                         nullptr,0,&returned,nullptr,nullptr)==0;
+#endif
+        return true;
     }
     void close() override {Sock closing=sock.exchange(invalid);if(closing!=invalid){
 #ifdef _WIN32

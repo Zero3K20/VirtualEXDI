@@ -50,6 +50,74 @@ static std::string littleHex(uint64_t value, size_t bytes) {
 int main() {
     try {
         {
+            Fake stream;
+            rsp::Client client(stream);
+            rsp::PrintTiming stats;
+            stream.input="-+"+rsp::frame("0102")+"+"+rsp::frame("T05thread:01;")+
+                         rsp::frame("aa")+"++"+rsp::frame("bb");
+            std::string reply;
+            std::vector<uint8_t> data;
+            {
+                rsp::Client::MeasurePrint scope(client,&stats);
+                CHECK(client.request("g",reply) && reply=="0102");
+                CHECK(client.readPrint(0x1234,1,data) && data[0]==0xaa);
+                CHECK(client.lastStopNotification()=="T05thread:01;");
+                client.clearStopNotification();
+                CHECK(client.resume("c"));
+            }
+            CHECK(client.readPrint(0x1235,1,data) && data[0]==0xbb);
+            CHECK(stats.regsAck.count==1 && stats.regsReply.count==1);
+            CHECK(stats.memAck.count==1 && stats.memReply.count==1 && stats.continueAck.count==1);
+            CHECK(stream.output==rsp::frame("g")+rsp::frame("g")+"+"+rsp::frame("m1234,1")+
+                  "++"+rsp::frame("c")+rsp::frame("m1235,1")+"+");
+        }
+        {
+            exdi::PrintFields fields{0x806017e8,0x806127a4,0x806017ec,0x806017f0,{}};
+            unsigned reads=0;
+            auto read=[&](uint32_t a,void* dest,uint32_t n){
+                ++reads;
+                uint32_t values[]={0x806127c0,0x806127c0,0x8000,0};
+                if(a==fields.write && n==12)std::memcpy(dest,values,n);
+                else if(a==fields.wraps && n==4)std::memcpy(dest,values+3,n);
+                else return false;
+                return true;
+            };
+            exdi::PrintCursor cursor;
+            CHECK(fields.sample(read,cursor) && reads==2 && cursor.write==cursor.base &&
+                  cursor.base==0x806127c0 && cursor.size==0x8000 && !cursor.wraps);
+        }
+        {
+            // ReactOS x86 trace at KiDebugService and after sub esp,68h.
+            exdi::LegacyResume resume;
+            const uint32_t site=0x80403c2f;
+            rsp::Registers before={{"eip",site},{"eflags",0x210046},{"esp",0xafa8848c}};
+            rsp::Registers after={{"eip",site+3},{"eflags",0x200086},{"esp",0xafa88424}};
+            CHECK(!resume.keep(site,before));
+            resume.observe(site,before,after,false);
+            CHECK(resume.keep(site,before) && !resume.verified);
+            resume.observe(site,before,after,true);
+            CHECK(resume.verified && resume.keep(site,before));
+            CHECK(!resume.keep(site+1,before) && !resume.keep(site,after));
+            auto single=before;single["eflags"]|=0x100;
+            CHECK(!resume.keep(site,single));
+            resume.previous=before;
+            CHECK(!resume.keep(site,before) && !resume.verified && resume.repeats==1);
+            for(unsigned i=0;i<100;++i){
+                resume.observe(site,before,after,false);
+                CHECK(!resume.keep(site,before) && !resume.verified);
+            }
+            auto changed=before;
+            changed["ecx"]=0x80408000;
+            CHECK(resume.keep(site,changed) && !resume.verified);
+            resume.observe(site,changed,after,true);
+            CHECK(resume.verified && resume.keep(site,changed));
+            resume.previous=changed;
+            CHECK(!resume.keep(site,changed) && resume.repeats==2);
+            resume.disabled=true; // actual armed-step retrap is permanent
+            resume.observe(site,changed,after,false);
+            CHECK(!resume.keep(site,before) && !resume.verified);
+        }
+        {
             using L=exdi::LegacyPrint;
             CHECK(L::supported(2600,5,1) && L::supported(3790,5,2));
             CHECK(L::supported(0,5,1) && L::supported(0,5,2));
@@ -67,6 +135,15 @@ int main() {
             };
             L trap;
             CHECK(trap.locate(locate,pcr) && trap.site==pc);
+            unsigned descriptorReads=0;
+            auto packed=[&](uint32_t a,void* dest,uint32_t n){
+                ++descriptorReads;
+                if(a!=pcr+0x1c || n!=32)return locate(a,dest,n);
+                uint32_t words[8]={pcr,0,0,0,0,0,0,idt};
+                std::memcpy(dest,words,n);
+                return true;
+            };
+            CHECK(trap.locate(packed,pcr) && trap.site==pc && descriptorReads==3);
             for(bool user:{true,false}){
                 const uint32_t ip=user?0x7c801234:0x80440123;
                 const uint32_t text=user?0x123450:0x80505200;
@@ -86,6 +163,53 @@ int main() {
                 std::string line;
                 CHECK(trap.decode(regs,read,line));
                 CHECK(line==(user?"[User DbgPrint] x%y\n":"[Kernel DbgPrint] x%y\n"));
+                if(!user){
+                    unsigned reads=0;
+                    regs["ecx"]=sp+64;
+                    auto combined=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                        ++reads;
+                        if(a!=sp || n!=68)return read(a,n,out);
+                        out.assign(n,0xcc);
+                        std::memcpy(out.data(),frame,12);
+                        std::memcpy(out.data()+64,"x%y",4);
+                        return true;
+                    };
+                    CHECK(trap.decode(regs,combined,line) && reads==3 && line=="[Kernel DbgPrint] x%y\n");
+                    L::CodeWindow window;
+                    unsigned messages=0;
+                    auto fresh=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                        if(!combined(a,n,out))return false;
+                        if(a==sp)out[64]=uint8_t('A'+(messages++%26));
+                        return true;
+                    };
+                    reads=0;
+                    for(unsigned i=0;i<64;++i){
+                        CHECK(trap.decode(regs,fresh,line,nullptr,512,&window));
+                        CHECK(line=="[Kernel DbgPrint] "+std::string(1,char('A'+i%26))+"%y\n");
+                    }
+                    CHECK(reads==72 && messages==64);
+                    CHECK(trap.decode(regs,combined,line,nullptr,512,&window));
+                    CHECK(window.remaining==15);
+                    frame[0]++;
+                    CHECK(!trap.decode(regs,combined,line,nullptr,512,&window) && !window.remaining);
+                    frame[0]--;
+                    CHECK(trap.decode(regs,combined,line,nullptr,512,&window));
+                    window.expires={};
+                    bad=true;
+                    CHECK(!trap.decode(regs,combined,line,nullptr,512,&window) && !window.remaining);
+                    bad=false;
+                    CHECK(trap.decode(regs,combined,line,nullptr,512,&window));
+                    frame[2]|=0x100;
+                    CHECK(!trap.decode(regs,combined,line,nullptr,512,&window) && !window.remaining);
+                    frame[2]=0x202;
+                    regs["ecx"]=text;
+                }else{
+                    L::CodeWindow window;
+                    CHECK(trap.decode(regs,read,line,nullptr,512,&window) && !window.remaining);
+                    bad=true;
+                    CHECK(!trap.decode(regs,read,line,nullptr,512,&window));
+                    bad=false;
+                }
                 bad=true;CHECK(!trap.decode(regs,read,line));bad=false;
                 regs["edx"]=513;CHECK(!trap.decode(regs,read,line));
                 regs["eax"]=3;CHECK(trap.decode(regs,read,line) && line.empty());
@@ -160,6 +284,77 @@ int main() {
             CHECK(!d.resolve(read));
         }
         {
+            const std::string dump="Guest CPUM (VCPU 0) state: \n"
+                "eax=00000001 ebx=00000020 ecx=80505040 edx=00000004 esi=00000000 edi=00000000\n"
+                "eip=80412340 esp=80505000 ebp=80505100 iopl=0 nv up ei pl nz na pe nc\n"
+                "cs=0008 ss=0010 ds=0023 es=0023 fs=0030 gs=0000                eflags=00010202\n";
+            const uint32_t site=0x80412340;
+            rsp::Registers regs,out,previous;
+            using Cpu=exdi::PrintCpu;
+            CHECK(Cpu::decode(dump,site,regs) && regs.size()==13 && regs.at("rflags")==0x10202);
+            CHECK(!Cpu::decode(dump,site+1,out));
+            CHECK(!Cpu::decode(dump+dump,site,out));
+            CHECK(!Cpu::decode(dump.substr(0,dump.find("eflags")),site,out));
+            auto other=dump;
+            other[other.find("VCPU 0")+5]='1';
+            CHECK(!Cpu::decode(other,site,out));
+            other=dump;
+            other.replace(other.find("00010202"),8,"00000202");
+            Cpu::Issue issue{};
+            CHECK(!Cpu::decode(other,site,out,&issue) && issue==Cpu::Issue::NoRf);
+            CHECK(!Cpu::decode(dump,site+1,out,&issue) && issue==Cpu::Issue::Site);
+            CHECK(!Cpu::decode("",site,out,&issue) && issue==Cpu::Issue::Format);
+            other.replace(other.find("00000202"),8,"00010302");
+            CHECK(!Cpu::decode(other,site,out,&issue) && issue==Cpu::Issue::Flags);
+            other=dump;
+            other.replace(other.find("80412340"),8,"77214dc6");
+            other.replace(other.find("cs=0008"),7,"cs=001b");
+            CHECK(Cpu::decode(other,0x77214dc6,out));
+            unsigned calls=0;
+            auto wire=[&](rsp::Registers& dest){++calls;dest=regs;return true;};
+            Cpu recovery;
+            for(unsigned i=0;i<2;++i){
+                ++regs["ebx"];
+                CHECK(recovery.selectSnapshot(regs,previous,wire,out));
+            }
+            for(unsigned i=0;i<18;++i){
+                ++regs["ebx"];
+                CHECK(recovery.selectSnapshot(regs,previous,wire,out));
+            }
+            CHECK(recovery.used==17 && recovery.sinceCheck==1);
+            recovery.reject();
+            CHECK(!recovery.disabled && !recovery.checks && !recovery.sinceCheck);
+            unsigned prior=calls;
+            for(unsigned i=0;i<3;++i){
+                ++regs["ebx"];
+                CHECK(recovery.selectSnapshot(regs,previous,wire,out));
+            }
+            CHECK(calls==prior+2 && !recovery.consecutive && recovery.used==18);
+            recovery.reject(); recovery.reject();
+            CHECK(!recovery.disabled);
+            recovery.reject();
+            CHECK(recovery.disabled && recovery.rejected==4);
+            calls=0;
+            Cpu state;
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==1);
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==1);
+            ++regs["ebx"];
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && state.checks==2);
+            for(unsigned i=0;i<16;i++){
+                previous=out;
+                ++regs["ebx"];
+                CHECK(state.selectSnapshot(regs,previous,wire,out) && out==regs);
+            }
+            CHECK(calls==3 && state.used==16);
+            ++regs["ebx"];
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && calls==4);
+            previous=out;
+            CHECK(state.selectSnapshot(regs,previous,wire,out) && calls==5);
+            ++regs["esp"];
+            CHECK(state.selectSnapshot(previous,previous,wire,out) && state.disabled && out==regs);
+            CHECK(state.selectSnapshot(previous,previous,wire,out) && calls==7);
+        }
+        {
             using U=exdi::UserPrint;
             constexpr uint32_t pc=0x77314dc6,bp=0x123000;
             CHECK(U::trap("T05thread:01;") && !U::trap("T02") &&
@@ -180,13 +375,35 @@ int main() {
             put(0,0x40010006);put(16,2);put(20,3);put(24,bp-0x21c);
             auto read=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
                 if(a==pc-6)out=code;
-                else if(a==bp-0x28c)out=record;
+                else if(a==bp-0x28c){
+                    out=record;
+                    if(n>=114 && n<=624){
+                        out.resize(n,0xaa);
+                        std::copy_n(data.begin(),(std::min)(data.size(),size_t(n-112)),out.begin()+112);
+                    }
+                }
                 else if(a==bp-0x21c)out=data;
                 else return false;
                 return out.size()==n;
             };
             std::string line;
             CHECK(u.decode(r,read,line) && line=="[User DbgPrint] x%\n");
+            unsigned reads=0;
+            auto counted=[&](uint32_t a,uint32_t n,std::vector<uint8_t>& out){
+                ++reads;
+                return read(a,n,out);
+            };
+            CHECK(u.decode(r,counted,line) && reads==2);
+            reads=0;CHECK(u.decode(r,counted,line,128) && reads==2);
+            reads=0;CHECK(u.decode(r,counted,line,112) && reads==3);
+            data.assign(145,'q');data.back()=0;put(20,145);reads=0;
+            CHECK(u.decode(r,counted,line) && reads==2 && line=="[User DbgPrint] "+std::string(144,'q')+"\n");
+            for(unsigned n:{400u,401u,512u}){
+                data.assign(n,'q');data.back()=0;put(20,n);reads=0;
+                CHECK(u.decode(r,counted,line) && reads==(n<=400?2u:3u));
+                CHECK(line=="[User DbgPrint] "+std::string(n-1,'q')+"\n");
+            }
+            data={'x','%',0};put(20,3);
             record[0]=5;CHECK(!u.decode(r,read,line));record[0]=6;
             put(24,0x80123400);CHECK(!u.decode(r,read,line));put(24,bp-0x21c);
             put(20,513);CHECK(!u.decode(r,read,line));put(20,3);
@@ -431,6 +648,73 @@ int main() {
             port.add(456,true,false,true);
             CHECK(!port.ready() && !state.observe(port,3));
         }
+        {
+            uint64_t decoded=0;
+            CHECK(rsp::little("ffffffffffffffff",0,8,decoded) && decoded==UINT64_MAX);
+            CHECK(!rsp::little("ffgg",0,2,decoded));
+            rsp::Registers wrapped={{"eip",0},{"esp",0x10000}};
+            CHECK(!exdi::UserPrint::stepped(UINT32_MAX,0x10004,"T05",wrapped));
+            exdi::LegacyPrint nearEnd{UINT32_MAX-1,0,2,4};
+            CHECK(!nearEnd.stepped(0x10004,wrapped));
+            CHECK(rsp::hex(0)=="0" && rsp::hex(UINT64_MAX)=="ffffffffffffffff");
+            constexpr uint32_t base=0x80520000,meta=base+0x1000;
+            uint32_t pos=6;
+            std::string ring(8,' ');
+            auto read=[&](uint32_t a,void* dest,uint32_t n){
+                if(a==meta && n==16){
+                    uint32_t m[]={base+pos%8,pos/8,base,8};
+                    std::memcpy(dest,m,16);
+                    return true;
+                }
+                if(a<base || a-base>=8 || n>8-(a-base))return false;
+                std::memcpy(dest,ring.data()+(a-base),n);
+                return true;
+            };
+            auto append=[&](const std::string& msg){for(char c:msg)ring[pos++%8]=c;};
+            exdi::PrintFields fields{meta,meta+4,meta+8,meta+12,{}};
+            exdi::LegacyRingProbe probe;
+            probe.begin(fields);
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(probe.observe(read,"now"));
+            auto cursor=probe.before;
+            exdi::PrintPoller poller;
+            poller.fields=fields;
+            std::string data;
+            bool lost=false;
+            append("now");
+            CHECK(poller.poll(read,cursor,data,lost)==exdi::PrintPoller::Result::Publish);
+            CHECK(!lost && data=="now");
+            data.clear();
+            CHECK(poller.poll(read,cursor,data,lost)==exdi::PrintPoller::Result::Idle);
+            probe.begin(fields);
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(!probe.observe(read,"abc"));
+            append("xyz");
+            CHECK(!probe.observe(read,"abc"));
+            CHECK(!probe.observe(read,"abc") && !probe.remaining);
+            CHECK(probe.previous.empty());
+            for(unsigned i=0;i<7;++i)CHECK(probe.quiet(read));
+            CHECK(!probe.quiet(read));
+            exdi::PrintCursor idle;
+            CHECK(fields.sample(read,idle) && !probe.refresh(fields,idle));
+            CHECK(!probe.remaining && probe.quiet(read));
+            CHECK(!probe.quiet([](uint32_t,void*,uint32_t){return false;}));
+            append("12345678"); // identical offset, different rollover count
+            CHECK(!probe.quiet(read));
+            CHECK(fields.sample(read,idle) && probe.refresh(fields,idle) && probe.remaining==4);
+            CHECK(!probe.observe(read,"abc"));
+            append("abc");
+            CHECK(!probe.observe(read,"xyz"));
+            append("xyz");
+            CHECK(probe.observe(read,"done"));
+            probe.begin(fields);
+            CHECK(!probe.observe([](uint32_t,void*,uint32_t){return false;},"abc"));
+            CHECK(!probe.remaining);
+        }
 #ifdef _WIN32
         {
             // Use a key outside the TCP port range to avoid live sessions.
@@ -438,8 +722,17 @@ int main() {
             exdi::PrintChannel server,proxy,watcher;
             CHECK(server.connect(key,true) && proxy.connect(key,false));
             std::string userLine;
-            CHECK(server.sendUser("first") && !server.sendUser("busy"));
-            CHECK(proxy.receiveUser(userLine) && userLine=="first" && !proxy.receiveUser(userLine));
+            for(unsigned cycle=0;cycle<4;++cycle){
+                std::string expected;
+                for(unsigned i=0;i<32;++i){
+                    auto line=std::to_string(32*cycle+i)+"\n";
+                    CHECK(server.sendUser(line));
+                    expected+=line;
+                }
+                CHECK(!server.sendUser("busy"));
+                CHECK(proxy.waitForOutput(0)==WAIT_OBJECT_0 && proxy.waitForOutput(0)==WAIT_TIMEOUT);
+                CHECK(proxy.receiveUser(userLine) && userLine==expected && !proxy.receiveUser(userLine));
+            }
             CHECK(!server.sendUser(std::string(545,'x')));
             CHECK(!proxy.publishDebugger(GetCurrentProcessId()));
             CHECK(!proxy.directPrint());
@@ -462,6 +755,7 @@ int main() {
             CHECK(server.pollDelay(30)==30 && server.pollDelay(250)==50);
             const exdi::PrintCursor win7{0x837bc000,4096,0x837bc0e5,0};
             server.send(win7,"driver message",false);
+            CHECK(proxy.waitForOutput(0)==WAIT_OBJECT_0 && proxy.waitForOutput(0)==WAIT_TIMEOUT);
             CHECK(server.ready() && server.pollDelay(0)==0);
             exdi::PrintCursor received;
             std::string text;
@@ -688,6 +982,15 @@ int main() {
             ring.assign(131072,'x');
             CHECK(exdi::collectPrint(last,{base,131072,base+100000,0},read,data,lost));
             CHECK(lost && data.size()==65536);
+            std::string burst;
+            for(unsigned i=0;i<32;++i)burst+="one line\n";
+            size_t sent=0;
+            unsigned calls=0;
+            CHECK(exdi::emitPrint(burst,sent,[&](const char* chunk,bool flush){
+                ++calls;
+                return flush && burst==chunk;
+            }));
+            CHECK(calls==1 && sent==burst.size());
             std::string text("A\0B\x1b%s\r\n",8);
             exdi::cleanPrint(text);
             CHECK(text=="A B %s\r\n");
@@ -1060,6 +1363,25 @@ int main() {
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Publish && delta=="boot");
             CHECK(!poller.kernelMissing && poller.delay==0);
             CHECK(poller.poll(load,live,delta,dropped)==Poll::Idle && delta.empty());
+            // ROSBE: same 4 KiB ring, wrap 21, 0x6b0 -> 0xe5d.
+            for(unsigned i=0;i<4096;i++)memory[0x80520000+i]='x';
+            for(bool reboot:{false,true}){
+                exdi::PrintPoller recovery;
+                exdi::PrintCursor pos{0x80520000,4096,0x805206b0,21};
+                store32(0x80510000,pos.write);
+                store32(0x80510004,pos.wraps);
+                CHECK(recovery.poll(load,pos,delta,dropped,200000000)==Poll::Idle);
+                for(unsigned i=0;i<5;++i)CHECK(recovery.poll(down,pos,delta,dropped,200000000)==Poll::Retry);
+                CHECK(recovery.kernelMissing);
+                store32(0xffdf0008,reboot?1000:210000000);
+                store32(0xffdf000c,0);store32(0xffdf0010,0);
+                store32(0x80510000,0x80520e5d);
+                CHECK(recovery.poll(load,pos,delta,dropped,200000000)==Poll::Publish);
+                CHECK(delta.size()==(reboot?4096u:0xe5du-0x6b0u));
+                CHECK(!recovery.kernelMissing && pos.write==0x80520e5d);
+            }
+            store32(0x80520000,0x746f6f62);
+            store32(0x80520004,0x7478656e);
             // Writer advances two bytes during a full ring snapshot.
             store32(0x8051000c,8);
             store32(0x80510000,0x80520000);
@@ -1376,6 +1698,18 @@ int main() {
 
         // Draining trace events allows later requests to be traced after more
         // than the client's per-batch event limit has been logged.
+        {
+            Fake stream;
+            stream.input="+"+rsp::frame("deadcafe")+"+"+rsp::frame("babe");
+            rsp::Client reader(stream);
+            reader.enableTrace();
+            CHECK(reader.readPrint(0x1234,4,data) && data.size()==4);
+            for(const auto& event:reader.takeTraceLog())CHECK(event.find("deadcafe")==std::string::npos);
+            CHECK(reader.read(0x1234,2,data));
+            bool restored=false;
+            for(const auto& event:reader.takeTraceLog())restored|=event=="RX packet: babe";
+            CHECK(restored);
+        }
         Fake traceFake;
         traceFake.input = "+" + rsp::frame("PacketSize=4000") +
             "+" + rsp::frame("T05thread:1;");

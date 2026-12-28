@@ -3,18 +3,19 @@
 #include <windows.h>
 #include <mutex>
 #include <cstring>
+#include <vector>
 
 namespace exdi {
 // Resolve the installed server, even when the watcher was copied to LocalAppData.
 inline std::wstring registeredFolder(unsigned slot){
     const auto key=L"SOFTWARE\\Classes\\CLSID\\"+sessionClass(slot)+L"\\InprocServer32";
-    wchar_t dll[32768]{};
-    DWORD size=sizeof(dll);
+    std::vector<wchar_t> dll(32768);
+    DWORD size=static_cast<DWORD>(dll.size()*sizeof(wchar_t));
     if(RegGetValueW(HKEY_LOCAL_MACHINE,key.c_str(),nullptr,RRF_RT_REG_SZ,
-                    nullptr,dll,&size)!=ERROR_SUCCESS)return {};
-    const auto slash=std::wcsrchr(dll,L'\\');
+                    nullptr,dll.data(),&size)!=ERROR_SUCCESS)return {};
+    const auto slash=std::wcsrchr(dll.data(),L'\\');
     if(!slash || _wcsicmp(slash+1,L"ExdiVBox.dll"))return {};
-    return std::wstring(dll,static_cast<size_t>(slash-dll)+1);
+    return std::wstring(dll.data(),static_cast<size_t>(slash-dll.data())+1);
 }
 
 inline bool appendLog(const std::wstring& path,const char* bytes,DWORD count){

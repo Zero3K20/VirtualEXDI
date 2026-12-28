@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -20,9 +21,13 @@ inline int nibble(char c) {
     return -1;
 }
 inline std::string hex(uint64_t n) {
-    std::ostringstream s;
-    s << std::hex << n;
-    return s.str();
+    char digits[16];
+    auto end=digits+sizeof(digits), first=end;
+    do {
+        *--first="0123456789abcdef"[n&15];
+        n>>=4;
+    } while(n);
+    return std::string(first,end);
 }
 inline std::string frame(const std::string& s) {
     unsigned char sum = 0;
@@ -70,7 +75,7 @@ inline bool little(const std::string& s, size_t pos, size_t bytes, uint64_t& val
     for (size_t i = 0; i < bytes; ++i) {
         int a = nibble(s[pos + i * 2]), b = nibble(s[pos + i * 2 + 1]);
         if (a < 0 || b < 0) return false;
-        v |= uint64_t(a * 16 + b) << (8 * i);
+        v |= ((static_cast<uint64_t>(a) << 4) | static_cast<uint64_t>(b)) << (8 * i);
     }
     value = v;
     return true;
@@ -446,7 +451,22 @@ public:
     virtual bool receiveRun(char& c) { return receive(c); }
     virtual void close() = 0;
 };
+// Timing is scoped to the run worker's direct-print transactions.
+struct PrintTiming {
+    using Clock=std::chrono::steady_clock;
+    struct Phase {
+        unsigned count=0;
+        Clock::duration elapsed{};
+        void add(Clock::duration d){++count;elapsed+=d;}
+        std::string summary() const {
+            const auto us=std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+            return std::to_string(count)+"/"+std::to_string(count?us/count:0);
+        }
+    };
+    Phase regsAck,regsReply,memAck,memReply,continueAck;
+};
 class Client {
+    PrintTiming* timing=nullptr;
     Stream& stream;
     bool healthy = true;
     bool negotiating = false;
@@ -455,7 +475,7 @@ class Client {
     size_t packetSize = 1024;
     std::string error;
     std::string stopNotification;
-    bool tracing = false;
+    bool tracing = false, printRead = false;
     bool captureConsole = false;
     std::string consoleOutput;
     std::vector<std::string> traceEvents;
@@ -525,13 +545,15 @@ class Client {
                 }
             }
             if (!stream.sendAll("+")) return fail("Cannot ACK response");
-            if (!decodePayload(wire, out)) return fail("Unsupported or invalid RSP encoding");
+            // Ordinary register and memory responses contain only hex.
+            if(wire.find('}')==std::string::npos && wire.find('*')==std::string::npos)out.swap(wire);
+            else if (!decodePayload(wire, out)) return fail("Unsupported or invalid RSP encoding");
             // VirtualBox r150532 appends a NUL byte to some ASCII replies (including
             // "g" and "m"). GDB tolerates this padding; textual decoders must too.
             while (!out.empty() && out.back() == '\0') out.pop_back();
             if (captureConsole && out.size() > 1 && out[0] == 'O')
                 record("RX monitor console output packet");
-            else
+            else if(tracing && !printRead && traceEvents.size()<512)
                 record("RX packet: " + printable(out));
             record("TX ACK +");
             return true;
@@ -562,6 +584,15 @@ class Client {
         return fail("No RSP ACK after asynchronous packets");
     }
 public:
+    class MeasurePrint {
+        Client& client;
+        PrintTiming* previous;
+    public:
+        MeasurePrint(Client& c,PrintTiming* value):client(c),previous(c.timing){c.timing=value;}
+        ~MeasurePrint(){client.timing=previous;}
+        MeasurePrint(const MeasurePrint&)=delete;
+        MeasurePrint& operator=(const MeasurePrint&)=delete;
+    };
     explicit Client(Stream& s) : stream(s) {}
     bool ok() const { return healthy; }
     const std::string& lastError() const { return error; }
@@ -582,8 +613,12 @@ public:
         error.clear();
         char ack = 0;
         bool gotAck = false;
+        const bool memory=timing && !cmd.empty() && cmd[0]=='m';
+        const bool measure=memory || (timing && cmd=="g");
+        using Clock=PrintTiming::Clock;
+        const auto started=measure?Clock::now():Clock::time_point{};
         for (unsigned retry = 0; retry < 3; ++retry) {
-            record("TX command: " + printable(cmd));
+            if(tracing && traceEvents.size()<512)record("TX command: " + printable(cmd));
             if (!stream.sendAll(frame(cmd))) return fail("Cannot send RSP request");
             bool nak = false;
             if (!waitForAck(ack, nak)) return false;
@@ -591,6 +626,7 @@ public:
         }
         if (!gotAck) return fail("Repeated request NAK");
 
+        const auto accepted=measure?Clock::now():Clock::time_point{};
         // A fast single-step stop may arrive before the command ACK.
         if (cmd == "s" && stopReply(stopNotification)) {
             response.swap(stopNotification);
@@ -625,6 +661,10 @@ public:
                     if (!stream.receive(first)) return fail("No response after console output");
                     continue;
                 }
+            }
+            if(measure){
+                (memory?timing->memAck:timing->regsAck).add(accepted-started);
+                (memory?timing->memReply:timing->regsReply).add(Clock::now()-accepted);
             }
             return true;
         }
@@ -665,13 +705,19 @@ public:
     bool resume(const std::string& cmd) {
         if (!healthy) return false;
         error.clear();
+        using Clock=PrintTiming::Clock;
+        const bool measure=timing && cmd=="c";
+        const auto started=measure?Clock::now():Clock::time_point{};
         for (unsigned retry = 0; retry < 3; ++retry) {
-            record("TX command: " + printable(cmd));
+            if(tracing && traceEvents.size()<512)record("TX command: " + printable(cmd));
             if (!stream.sendAll(frame(cmd))) return fail("Cannot send RSP resume request");
             char ack = 0;
             bool nak = false;
             if (!waitForAck(ack, nak)) return false;
-            if (!nak) return true;
+            if (!nak) {
+                if(measure)timing->continueAck.add(Clock::now()-started);
+                return true;
+            }
         }
         return fail("Repeated resume request NAK");
     }
@@ -979,6 +1025,13 @@ public:
         return true;
     }
 
+    // A combined print read can include padding or unrelated stack bytes.
+    // Keep the request diagnostics but never log its response payload.
+    bool readPrint(uint64_t address, size_t length, std::vector<uint8_t>& bytes) {
+        struct Restore { bool& flag; ~Restore(){flag=false;} } restore{printRead};
+        printRead=true;
+        return read(address,length,bytes);
+    }
     bool read(uint64_t address, size_t length, std::vector<uint8_t>& bytes) {
         bytes.clear();
         if (!length || length > 16 * 1024 * 1024 || address > UINT64_MAX - (length - 1)) return false;
@@ -1006,7 +1059,7 @@ public:
                 detail << "RSP memory read failed: address=0x" << std::hex
                        << (address + bytes.size()) << " length=0x" << take
                        << " replyLength=0x" << reply.size()
-                       << " reply=\"" << reply.substr(0, 80) << "\"";
+                       << " reply=\"" << (printRead?"<print data>":reply.substr(0, 80)) << "\"";
                 error = detail.str();
                 bytes.clear();
                 return false;

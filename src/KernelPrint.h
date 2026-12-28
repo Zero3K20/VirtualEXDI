@@ -144,6 +144,17 @@ struct PrintFields {
                 std::memcpy(&c.wraps,span+(wraps-first),4);
                 return c.valid();
             }
+            // ReactOS keeps the write pointer, base and size together
+            // while the rollover count lives on a different page.
+            if(uint64_t(write)+4==base && uint64_t(write)+8==size &&
+               (write&4095u)<=4096u-12){
+                uint32_t trio[3]{};
+                if(!read(write,trio,12) || !read(wraps,&c.wraps,4))return false;
+                c.write=trio[0];
+                c.base=trio[1];
+                c.size=trio[2];
+                return c.valid();
+            }
         }
         if (base && (!read(base,&c.base,4) || !read(size,&c.size,4))) return false;
         // Read the cursor pair together when both variables share a small span.
@@ -299,15 +310,31 @@ struct PrintPoller {
     unsigned delay=1;
     bool kernelMissing=false;
     unsigned missingProbes=0;
+    uint64_t lastUptime=0;
+    uint32_t lastWriteField=0;
     enum class Result { Retry, Idle, Publish };
     template<class Reader>
-    Result poll(Reader read,PrintCursor& cursor,std::string& data,bool& lost) {
+    Result poll(Reader read,PrintCursor& cursor,std::string& data,bool& lost,uint64_t uptime=0) {
         bool versionFound=true;
         PrintCursor initial=ahead;
         ahead={};
         const bool discoveryFailed=!fields.write &&
             discoverPrint(read,initial,&fields,&versionFound,pcr);
-        PrintCursor next=kernelMissing?PrintCursor{}:cursor;
+        // Win7 can temporarily lose the KPCR mapping while the same ring
+        // keeps advancing. Check a fresh interrupt clock only on recovery.
+        // A reset, stale clock, new mapping or ambiguous cursor still replays.
+        bool continuous=false;
+        if(kernelMissing && !discoveryFailed && lastUptime && uptime>=lastUptime &&
+           lastWriteField && fields.write==lastWriteField && initial.valid() &&
+           cursor.valid() && initial.base==cursor.base && initial.size==cursor.size &&
+           cursor.wraps && cursor.wraps==initial.wraps && initial.write>cursor.write){
+            uint32_t tick[3]{};
+            if(read(0xffdf0008u,tick,12) && tick[1]==tick[2]){
+                const uint64_t now=(uint64_t(tick[1])<<32)|tick[0];
+                continuous=now>=uptime && now>lastUptime && now-lastUptime<=100000000ULL;
+            }
+        }
+        PrintCursor next=kernelMissing && !continuous?PrintCursor{}:cursor;
         if (discoveryFailed || !samplePrint(fields,read,next,data,lost,initial,&ahead)) {
             if(ahead.valid()){
                 // Writer lapped us. Discard the torn copy, retain the field
@@ -323,6 +350,8 @@ struct PrintPoller {
             return Result::Retry;
         }
         missingProbes=0;
+        lastUptime=uptime;
+        lastWriteField=fields.write;
         cursor=next;
         const bool publish=kernelMissing || !data.empty() || lost;
         kernelMissing=false;
@@ -347,14 +376,17 @@ bool emitPrint(std::string& data,size_t& pos,Emit emit) {
     while (pos<data.size()) {
         char chunk[513];
         size_t n=(std::min)(data.size()-pos,sizeof(chunk)-1);
-        // Forward complete lines immediately and preserve partial lines
-        // verbatim, including prints without a terminating newline.
+        // Group lines already in this batch. Never wait for more data.
+        // Prefer the last full line at a chunk boundary.
         const auto start=data.data()+pos;
-        const auto lf=static_cast<const char*>(std::memchr(start,'\n',n));
-        if (lf) n=static_cast<size_t>(lf-start)+1;
+        if(pos+n<data.size()){
+            auto end=n;
+            while(end && start[end-1]!='\n')--end;
+            if(end)n=end;
+        }
         std::memcpy(chunk,data.data()+pos,n);
         chunk[n]=0;
-        if (!emit(chunk,lf || pos+n==data.size())) return false;
+        if (!emit(chunk,start[n-1]=='\n' || pos+n==data.size())) return false;
         pos+=n;
     }
     return true;

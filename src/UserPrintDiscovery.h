@@ -43,7 +43,7 @@ struct UserPrintDiscovery {
             if(size<65536 || size>0x400000 || a+size>0x7ffe0000 || systemCall-a>=size ||
                !dir || dir>=size || len<40 || len>size-dir ||
                !sections || sections>32 || opt<104 || opt>512)continue;
-            std::vector<uint8_t> table(40),headers(sections*40);
+            std::vector<uint8_t> table(40),headers(size_t(sections)*40);
             if(!read(a+dir,table.data(),40) || !read(a+off+24+opt,headers.data(),sections*40))continue;
             char name[10]{};
             auto id=kd::read32(table,12);
@@ -67,7 +67,7 @@ struct UserPrintDiscovery {
                 if(!read(a+ords+2*mid,&ordinal,2) || ordinal>=nf ||
                    !read(a+funcs+4u*ordinal,&rva,4) || rva>=size ||
                    (rva>=dir && rva-dir<len))return false;
-                for(uint32_t i=0;i<sections*40;i+=40){
+                for(size_t i=0;i<headers.size();i+=40){
                     auto first=kd::read32(headers,i+12),span=kd::read32(headers,i+8);
                     if(first>=size || span>size-first || rva<first || rva-first>=span ||
                        (kd::read32(headers,i+36)&0xa0000000u)!=0x20000000u)continue;
@@ -90,10 +90,10 @@ struct UserPrintDiscovery {
             if(!executable(wrapper,64))return reject();
             if(!read(wrapper,code.data(),64))return 0;
             // push INFO / push DEFAULT / push prefix / call rel32 / pop ebp / ret
-            for(unsigned i=0;i+16<=64;++i){
+            for(size_t i=0;i+16<=64;++i){
                 if(!match(code,i,{0x6a,3,0x6a,0x65,0x68}) || code[i+9]!=0xe8 ||
                    !match(code,i+14,{0x5d,0xc3}))continue;
-                body=wrapper+i+14+kd::read32(code,i+10);
+                body=wrapper+static_cast<uint32_t>(i)+14+kd::read32(code,i+10);
                 break;
             }
             if(!executable(body,96))return reject();
@@ -101,9 +101,9 @@ struct UserPrintDiscovery {
         if(!cold){
             if(!read(body,code.data(),96))return 0;
             // Follow the sentinel-component branch into the formatting path.
-            for(unsigned i=0;i+10<=96;++i){
+            for(size_t i=0;i+10<=96;++i){
                 if(!match(code,i,{0x83,0x7d,0x0c,0xff,0x0f,0x84}))continue;
-                cold=body+i+10+kd::read32(code,i+6);
+                cold=body+static_cast<uint32_t>(i)+10+kd::read32(code,i+6);
                 break;
             }
             if(!executable(cold,512))return reject();
@@ -111,12 +111,12 @@ struct UserPrintDiscovery {
         code.resize(512);
         if(!read(cold,code.data(),512))return 0;
         uint32_t found=0;
-        for(unsigned i=0;i+82<=512;++i){
+        for(size_t i=0;i+82<=512;++i){
             if(!match(code,i,{0xc7,0x85,0x74,0xfd,0xff,0xff,6,0,1,0x40}) ||
                !match(code,i+67,{0x8d,0x85,0x74,0xfd,0xff,0xff,0x50,0xe8}) ||
                !match(code,i+79,{0x89,0x75,0xfc}))continue;
-            if(found || !executable(cold+i+79+kd::read32(code,i+75),1))return reject();
-            found=cold+i+73;
+            if(found || !executable(cold+static_cast<uint32_t>(i)+79+kd::read32(code,i+75),1))return reject();
+            found=cold+static_cast<uint32_t>(i)+73;
         }
         if(!found)return reject();
         site=found;

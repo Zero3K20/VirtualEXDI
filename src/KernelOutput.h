@@ -113,12 +113,14 @@ class KernelOutput {
                          size_t* offset=nullptr) {
         size_t local=0;
         HRESULT hr=S_OK;
-        emitPrint(data,offset?*offset:local,[&](const char* chunk,bool flush) {
+        auto& pos=offset?*offset:local;
+        const auto begin=pos;
+        emitPrint(data,pos,[&](const char* chunk,bool) {
             hr=ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"%s",chunk);
-            if (FAILED(hr)) return false;
-            if (client && flush) client->FlushCallbacks();
-            return true;
+            return !FAILED(hr);
         });
+        // Flush accepted output once, even if a later chunk was rejected.
+        if(client && pos!=begin)client->FlushCallbacks();
         return hr;
     }
     void warning(IDebugControl* ctl,const char* message) {
@@ -258,6 +260,11 @@ public:
     uint32_t pendingBugCheck() const { return channel.pendingBugCheck(); }
     void acknowledgeBugCheck() { channel.signalBugCheck(0); }
     bool polling() const { return streaming; }
+    ULONG dispatchTimeout() const {
+        // Missing event handles retain the original DbgEng wait. Always
+        // dispatch callbacks, including under continuous output.
+        return channel.waitForOutput(2)==WAIT_FAILED?2u:0u;
+    }
     void pump(IDebugControl* ctl,IDebugClient* client=nullptr) {
         if (!live()) { drain(ctl,client); return; }
         if (GetTickCount64()<retryAt) return;

@@ -34,8 +34,8 @@ bool dedicatedSurrogate(unsigned slot) {
 
 struct DebuggerWait {
     std::shared_ptr<SurrogateLifetime::Client> client;
-    HANDLE debugger;
-    HMODULE module;
+    HANDLE debugger=nullptr;
+    HMODULE module=nullptr;
     PrintChannel channel;
     std::weak_ptr<GdbBackend> backend;
 };
@@ -159,9 +159,19 @@ public:
             if (process) CloseHandle(process);
             return;
         }
-        auto wait=new(std::nothrow) DebuggerWait{client,process,self,{},backend};
-        if (wait && !process) {
-            if (!channel->shareWith(wait->channel)) {
+        auto wait=new(std::nothrow) DebuggerWait;
+        if (!wait) {
+            FreeLibrary(self);
+            if (process) CloseHandle(process);
+            trace(L"Could not allocate WinDbg exit watcher");
+            return;
+        }
+        wait->client=client;
+        wait->debugger=process;
+        wait->module=self;
+        wait->backend=backend;
+        if (!process) {
+            if (!channel || !channel->shareWith(wait->channel)) {
                 trace(L"WinDbg exit watcher cannot access session channel");
                 delete wait;
                 FreeLibrary(self);
@@ -169,7 +179,7 @@ public:
             }
             trace(L"RPC caller unavailable, awaiting WinDbg PID from EXDI proxy");
         }
-        HANDLE thread=wait?CreateThread(nullptr,0,waitForDebugger,wait,0,nullptr):nullptr;
+        HANDLE thread=CreateThread(nullptr,0,waitForDebugger,wait,0,nullptr);
         if (!thread) {
             delete wait;
             FreeLibrary(self);
