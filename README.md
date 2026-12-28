@@ -149,7 +149,7 @@ The proxy groups available lines into calls of up to 512 bytes and flushes callb
 
 When DbgEng rejects a batch, the proxy retains the unsent portion and retries it before reading another batch. Automatic launch diagnostics record the first successful sample per run and after recovery, the first nonempty publication per run, and the first batch accepted by DbgEng per session or after an output error. These entries contain counts and addresses only. A sample with zero new bytes can be normal when drivers are quiet.
 
-**Guest restart.** Leave WinDbg running and restart ReactOS from inside the VM. While kernel memory is unavailable the worker retries discovery with delays capped at 250 ms. The worker keeps its cursor through one or two failed kernel discovery probes. After three consecutive failed probes it treats recovery as a possible reboot and reads the retained ring again, even if the kernel reuses the same addresses. A prolonged read outage can therefore replay old messages. Verify new boot messages appear before Ctrl+Break. The EXDI log can show `KdPrint waiting for guest kernel initialization` and `KdPrint guest kernel rediscovered`. This recovers print capture while the GDB connection stays open. Reattach if the VM process exits or the transport disconnects.
+**Guest restart.** Leave WinDbg running and restart ReactOS from inside the VM. While kernel memory is unavailable the worker retries discovery with delays capped at 250 ms. The worker keeps its cursor through one or two failed kernel discovery probes. After three consecutive failed probes it treats recovery as a possible reboot. On Windows 7 SP1 x86 it preserves the last cursor if the same wrapped ring advances within the same turn, the write-pointer field is unchanged and the guest interrupt clock confirms progress within ten seconds. Otherwise it reads the retained ring again, even if the kernel reuses the same addresses. A prolonged read outage can therefore replay old messages. Verify new boot messages appear before Ctrl+Break. The EXDI log can show `KdPrint waiting for guest kernel initialization` and `KdPrint guest kernel rediscovered`. This recovers print capture while the GDB connection stays open. Reattach if the VM process exits or the transport disconnects.
 
 At stops the proxy also tries debugger data and matching nt symbols. A stub that ignores memory requests entirely can time out the debug connection. Use `--debug-output off` to disable polling. Each batch is limited to the newest 64 KiB. A busy guest can overwrite messages between polls. Filtered messages and output that the guest never writes to KdPrint cannot be recovered.
 
@@ -228,16 +228,71 @@ message runs. Compare numbered messages before and after the switch.
 If a guest logs only some types of print, subsequent unlogged messages
 will be absent. Reboot or a change of ring can trigger new discovery.
 
-Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` once per run with enough direct messages. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
+With an active NT 5.x breakpoint, a failed four-message buffer trial
+no longer restarts while the ring cursor stays unchanged. The worker
+samples the cursor during live discovery and refreshes the mapping at
+least every eighth eligible check. A changed position, wrap count or
+mapping triggers fresh verification. Direct output continues throughout.
+On Windows 7 SP1 x86, a 512-byte memory reply can carry the exception
+record and up to 400 bytes of inline text when they fit on one page.
 
-Without a usable ring, NT 5.x direct capture still stops once per print.
+Short direct prints can share a single GDB read with their stack record when both fit on the same page. The server logs `DbgPrint direct: first 64 prints, mean stop-to-resume us=` after 64 direct messages and reports the first message separately. This measures server time from receiving a trap through resume acknowledgement, excluding guest execution between prints and WinDbg rendering.
+
+For NT 5.x x86 kernel prints with verified RF, the worker can reuse the
+entry and caller instruction checks for up to 15 further messages or two
+seconds, whichever comes first. Each stop still reads the registers, stack
+frame and text. A different caller, failed decode, ring probe, loss of fast
+resume or new run requires fresh checks. User-mode code is always checked.
+If you modify kernel code while running, a change at the same address may
+go unnoticed within that window. Set `EXDIVBOX_STRICT_PRINT_CODE` to `1`
+(REG_SZ under `HKLM\SOFTWARE\ExdiVBox` for the COM surrogate) before
+attaching to check instructions on every stop.
+
+**Direct print registers on VirtualBox 6.1.97.** After RF verification,
+x86 CPU 0 print traps (`T05thread:01;`) can use the host COM debugger's
+`info cpumguest terse` snapshot. The worker checks two distinct snapshots
+against GDB, rechecks repeated states and audits after 16 skipped reads.
+It releases the shared VM lock before using the debugger reference and
+releases the reference when the run worker exits. A rejected CPU dump
+uses fresh GDB registers for that stop and resets the two-snapshot check.
+The log distinguishes missing RF, invalid flags, EIP or CS mismatch and
+format errors. `com-rejected` counts these rejected dumps. Three consecutive
+rejections, a failed connection or call, a register disagreement during
+comparison or a read taking at least 16 ms switches back to GDB for that run. The 16 ms test is applied after a call returns and is
+not a timeout. This leaves all memory reads, stepping and resume on GDB.
+Guest settings, kernel buffer polling and WinDbg register requests are
+unchanged. The VM still stops for prints that bypass the buffer.
+
+Look for `verified COM CPU 0 snapshots against GDB` or a `DbgPrint COM:`
+fallback reason. In the 64-print sample, `com-read` gives the call count
+and mean microseconds including parsing, excluding connection setup.
+`g-skipped` counts GDB register requests replaced by COM. Compare numbered
+output, mean stop-to-resume time, Ctrl+Break and resume with the same
+workload. Set `EXDIVBOX_PRINT_COM` to `0` before attaching to disable the
+experiment (REG_SZ under `HKLM\SOFTWARE\ExdiVBox` for the surrogate).
+No new setting is required to try it.
+
+In the EXDI log, `RSP direct` covers internal print stops up to the first
+and 64th messages. `RSP live reads` separately samples background polling
+and discovery. Each count/mean-us pair reports completed commands and
+average microseconds per command. For example, `m-ack=76/32000` means
+76 memory commands averaging 32 ms from send through acknowledgement.
+`m-reply` measures from acknowledgement through receipt and validation
+of the reply, including the outgoing ACK. The g fields cover registers
+and c-ack covers continue. Retries count toward elapsed time.
+Compare `code-reuses`, memory command count and message order across
+the same workload with strict checking enabled and disabled.
+
+NT 5.x direct capture and Windows 7 SP1 x86 user-mode capture still stop once per print.
+Windows 7 kernel messages use the independent ring reader.
 If the stub supplies the x86 resume flag (RF), the worker first checks a
 normal step, then checks a step with the execution breakpoint armed.
 Both must advance the expected instruction and stack and clear RF.
-The log entry `Legacy DbgPrint: verified RF resume with Z1 armed` means
+The log entry `verified RF resume with Z1 armed` under Legacy or User DbgPrint means
 subsequent eligible prints can continue directly. No register writes are
-required. An immediate repeat of the same register snapshot disables the
-shortcut for that run. The timing line includes the number of RF continues.
+required. An immediate repeat forces disarmed steps until a distinct
+snapshot can be tested. A retrap during an armed step disables the shortcut
+for the rest of that run. The timing line includes the number of RF continues.
 Compare the mean and check for missing or repeated numbered messages,
 then interrupt and resume. Direct capture can slow a busy VM and drop output if
 WinDbg is busy. It yields to data watchpoints. An unsupported entry or

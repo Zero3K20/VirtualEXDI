@@ -310,15 +310,31 @@ struct PrintPoller {
     unsigned delay=1;
     bool kernelMissing=false;
     unsigned missingProbes=0;
+    uint64_t lastUptime=0;
+    uint32_t lastWriteField=0;
     enum class Result { Retry, Idle, Publish };
     template<class Reader>
-    Result poll(Reader read,PrintCursor& cursor,std::string& data,bool& lost) {
+    Result poll(Reader read,PrintCursor& cursor,std::string& data,bool& lost,uint64_t uptime=0) {
         bool versionFound=true;
         PrintCursor initial=ahead;
         ahead={};
         const bool discoveryFailed=!fields.write &&
             discoverPrint(read,initial,&fields,&versionFound,pcr);
-        PrintCursor next=kernelMissing?PrintCursor{}:cursor;
+        // Win7 can temporarily lose the KPCR mapping while the same ring
+        // keeps advancing. Check a fresh interrupt clock only on recovery.
+        // A reset, stale clock, new mapping or ambiguous cursor still replays.
+        bool continuous=false;
+        if(kernelMissing && !discoveryFailed && lastUptime && uptime>=lastUptime &&
+           lastWriteField && fields.write==lastWriteField && initial.valid() &&
+           cursor.valid() && initial.base==cursor.base && initial.size==cursor.size &&
+           cursor.wraps && cursor.wraps==initial.wraps && initial.write>cursor.write){
+            uint32_t tick[3]{};
+            if(read(0xffdf0008u,tick,12) && tick[1]==tick[2]){
+                const uint64_t now=(uint64_t(tick[1])<<32)|tick[0];
+                continuous=now>=uptime && now>lastUptime && now-lastUptime<=100000000ULL;
+            }
+        }
+        PrintCursor next=kernelMissing && !continuous?PrintCursor{}:cursor;
         if (discoveryFailed || !samplePrint(fields,read,next,data,lost,initial,&ahead)) {
             if(ahead.valid()){
                 // Writer lapped us. Discard the torn copy, retain the field
@@ -334,6 +350,8 @@ struct PrintPoller {
             return Result::Retry;
         }
         missingProbes=0;
+        lastUptime=uptime;
+        lastWriteField=fields.write;
         cursor=next;
         const bool publish=kernelMissing || !data.empty() || lost;
         kernelMissing=false;
