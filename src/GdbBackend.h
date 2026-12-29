@@ -971,7 +971,7 @@ public:
         HRESULT hr=ensure();if(FAILED(hr))return hr;
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
-        bool read=client.read(address,length,data);
+        bool read=x64?client.readDiscovery(address,length,data):client.read(address,length,data);
         traceRspLog();
         if(!read){
             traceAscii("RSP raw memory read failed at 0x"+rsp::hex(address)+

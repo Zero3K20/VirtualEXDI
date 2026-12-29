@@ -176,6 +176,51 @@ static void testKd64(){
     CHECK(locateVersion(base+0x8000,scan)==base+0x4000);
     put(image,60,0xffffffff);
     CHECK(locateVersion(base+0x8000,scan)==0);
+    put(image,60,0x80);
+    // Windows 11: an interrupt handler several MiB into a large-page image.
+    // Keep the record across a page boundary to verify the carried bytes.
+    constexpr uint64_t aligned=0xfffff80218600000ULL;
+    const uint64_t handler=aligned+0x8229fc;
+    put(gate,0,handler,2);
+    put(gate,6,handler>>16,2);
+    put(gate,8,handler>>32);
+    put(image,0xd0,0x1000000);
+    put(image,0x190,8192);
+    Bytes section(8192);
+    auto record=version;
+    put(record,16,aligned,8);
+    std::copy(record.begin(),record.end(),section.begin()+4080);
+    unsigned calls=0;
+    auto large=[&](uint64_t addr,size_t n,Bytes& data){
+        ++calls;
+        if(addr==aligned+0x8000)data=gate;
+        else if(addr==aligned)data.assign(image.begin(),image.begin()+n);
+        else if((addr==aligned+0x4000 || addr==aligned+0x5000) && n==4096){
+            const auto from=section.begin()+(addr-aligned-0x4000);
+            data.assign(from,from+n);
+        }else return false;
+        return data.size()==n;
+    };
+    CHECK(locateVersion(aligned+0x8000,large)==aligned+0x4000+4080);
+    CHECK(calls==9);
+
+    for(int mode=0;mode<3;++mode){
+        Fake wire;
+        rsp::Client probe(wire);
+        std::string features,stop;
+        wire.input="+"+rsp::frame(mode==2?"PacketSize=400":"qXfer:features:read+")+
+                   "+"+rsp::frame("T05thread:01;");
+        CHECK(probe.initialize(features,stop,"amd64"));
+        if(mode==1)wire.input+="+"+rsp::frame("E1F");
+        const int parts=mode?8:1;
+        for(int part=0;part<parts;++part)
+            wire.input+="+"+rsp::frame(std::string(8192/parts,'a'));
+        Bytes received;
+        CHECK(probe.readDiscovery(aligned,4096,received));
+        CHECK(received==Bytes(4096,0xaa));
+        CHECK((wire.output.find("mfffff80218600000,1000")!=std::string::npos)==(mode!=2));
+        CHECK((wire.output.find("mfffff80218600000,200")!=std::string::npos)==(mode!=0));
+    }
     put(version,8,0x14c,2);
     CHECK(!state.discover(base,read));
     CHECK(!state.discover(0xffdff000,read));

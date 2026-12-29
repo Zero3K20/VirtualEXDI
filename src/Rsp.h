@@ -486,6 +486,7 @@ class Client {
     bool awaitingGreeting = false;
     std::string greeting;
     size_t packetSize = 1024;
+    bool discoveryPageReads=false;
     std::string error;
     std::string stopNotification;
     bool tracing = false, printRead = false;
@@ -782,6 +783,7 @@ public:
         negotiating=false;
         if (!supported) return false;
         auto p = features.find("PacketSize=");
+        discoveryPageReads=registerXml=="amd64" && p==std::string::npos;
         if (p != std::string::npos) {
             p += 11;
             auto e = features.find(';', p);
@@ -1045,11 +1047,21 @@ public:
         printRead=true;
         return read(address,length,bytes);
     }
-    bool read(uint64_t address, size_t length, std::vector<uint8_t>& bytes) {
+    // VBox can omit PacketSize. Try a single page only for stopped AMD64
+    // discovery, and fall back to the conservative size on a clean rejection.
+    bool readDiscovery(uint64_t address,size_t length,std::vector<uint8_t>& bytes){
+        if(discoveryPageReads && length>512 && length<=4096){
+            if(read(address,length,bytes,true))return true;
+            if(!healthy || !stopNotification.empty())return false;
+            discoveryPageReads=false;
+        }
+        return read(address,length,bytes);
+    }
+    bool read(uint64_t address, size_t length, std::vector<uint8_t>& bytes,bool pageRead=false) {
         bytes.clear();
         if (!length || length > 16 * 1024 * 1024 || address > UINT64_MAX - (length - 1)) return false;
         bytes.reserve(length);
-        size_t maxRead = (std::min)(size_t(4096), packetSize / 2);
+        size_t maxRead = pageRead?4096:(std::min)(size_t(4096), packetSize / 2);
         while (bytes.size() < length) {
             size_t take = (std::min)(length - bytes.size(), maxRead);
             std::string reply;

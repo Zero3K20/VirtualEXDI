@@ -471,10 +471,30 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     }
 }
 
+// AMD64 sessions have no x86 KdPrint/attach channel. Subscribing an
+// extra dbgeng client here can strand a callback when its timeout expires
+// during kernel discovery. Keep the MIDL proxy active without that client.
+bool amd64Session(unsigned slot){
+    if(!slot)return false;
+    HANDLE mapping=OpenFileMappingW(FILE_MAP_READ,FALSE,exdi::routeName(slot).c_str());
+    if(!mapping)return false;
+    auto info=static_cast<const exdi::LaunchInfo*>(
+        MapViewOfFile(mapping,FILE_MAP_READ,0,0,sizeof(exdi::LaunchInfo)));
+    CloseHandle(mapping);
+    if(!info)return false;
+    const bool amd64=info->amd64==1 && info->route.matches(info->route.pid,info->route.birth);
+    UnmapViewOfFile(info);
+    return amd64;
+}
+
 DWORD WINAPI worker(void* context) {
     const ULONGLONG start=GetTickCount64();
     unsigned slot=0;
     if(eligibleHost(true,&slot))exdi::autoLog.select(slot);
+    if(amd64Session(slot)){
+        logResult("AMD64 EXDI session: skipping x86 startup and print callbacks");
+        FreeLibraryAndExitThread(static_cast<HMODULE>(context),0);
+    }
     HMODULE engine=nullptr;
     if (GetModuleHandleExW(0,L"dbgeng.dll",&engine)) {
         auto create=reinterpret_cast<decltype(&DebugCreate)>(GetProcAddress(engine,"DebugCreate"));

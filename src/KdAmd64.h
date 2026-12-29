@@ -24,9 +24,13 @@ uint64_t locateVersion(uint64_t idt,Read read){
     const uint64_t handler=kd::read16(gate,0) | (uint64_t(kd::read16(gate,6))<<16) |
                            (uint64_t(kd::read32(gate,8))<<32);
     if(!kernel(handler))return 0;
-    for(uint64_t delta=0;delta<0x1000000;delta+=0x1000){
+    // Try large-page boundaries first. Keep the full 4 KiB search for
+    // older kernels and avoid probing the same address twice.
+    for(unsigned pass=0;pass<2;++pass){
+      for(uint64_t delta=0;delta<0x1000000;delta+=0x1000){
         const uint64_t base=(handler&~uint64_t(4095))-delta;
         if(!kernel(base))break;
+        if(((base&0x1fffff)==0)!=(pass==0))continue;
         if(!read(base,2,image) || image.size()!=2 || kd::read16(image,0)!=0x5a4d)continue;
         if(!read(base,4096,image) || image.size()!=4096)continue;
         const size_t nt=kd::read32(image,60);
@@ -39,17 +43,27 @@ uint64_t locateVersion(uint64_t idt,Read read){
             if(kd::read32(image,section)!=0x7461642e || kd::read16(image,section+4)!=0x61)continue;
             const auto length=kd::read32(image,section+8),rva=kd::read32(image,section+12);
             if(rva>=size || length>size-rva || length>0x400000)continue;
+            // Carry the tail locally for a version record crossing a page.
+            // A hole in the section must not hide the preceding readable page.
+            Bytes tail;
             for(uint32_t pos=0;pos<length;pos+=4096){
                 const auto addr=base+rva+pos;
-                const auto n=(std::min)(length-pos,4096u+32);
-                if(!read(addr,n,page) || page.size()!=n)continue;
-                for(size_t j=0;j+40<=n;j+=8){
-                    if(kd::read64(page,j+16)==base &&
-                       validVersion(Bytes(page.begin()+j,page.begin()+j+40)))return addr+j;
+                const auto n=(std::min)(length-pos,4096u);
+                if(!read(addr,n,page) || page.size()!=n){
+                    tail.clear();
+                    continue;
                 }
+                const auto first=addr-tail.size();
+                page.insert(page.begin(),tail.begin(),tail.end());
+                for(size_t j=0;j+40<=page.size();j+=8){
+                    if(kd::read64(page,j+16)==base &&
+                       validVersion(Bytes(page.begin()+j,page.begin()+j+40)))return first+j;
+                }
+                if(page.size()>=32)tail.assign(page.end()-32,page.end());
             }
         }
-        break;
+        // Only an image containing the handler and a valid record can win.
+      }
     }
     return 0;
 }

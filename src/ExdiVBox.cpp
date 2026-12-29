@@ -401,9 +401,12 @@ public:
         if(inSize==sizeof(DWORD) && request==kd::EXDI_IOCTL_GET_KD_VERSION){
             if(outCapacity<kd::KD_VERSION_BLOCK_SIZE)
                 return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+            const auto started=GetTickCount64();
+            unsigned reads=0;
             HRESULT readHr=S_OK;
-            auto reader=[this,&readHr](uint64_t address,size_t length,
+            auto reader=[this,&readHr,&reads](uint64_t address,size_t length,
                                        std::vector<uint8_t>& bytes){
+                ++reads;
                 readHr=vbox.readRaw(address,length,bytes);
                 return SUCCEEDED(readHr);
             };
@@ -417,6 +420,8 @@ public:
                     auto it=regs.find(key);
                     if(it!=regs.end())found=amd64Kernel.discover(it->second,reader);
                 }
+                traceAscii("AMD64 discovery: reads="+std::to_string(reads)+
+                           " elapsedMs="+std::to_string(GetTickCount64()-started));
                 if(!found){
                     trace(L"No validated AMD64 KPCR and KdVersionBlock",E_FAIL);
                     return FAILED(readHr)?readHr:HRESULT_FROM_WIN32(ERROR_INVALID_DATA);

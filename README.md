@@ -40,6 +40,8 @@ For manual launch, boot Windows and run `launch.cmd "C:\Debuggers\windbg.exe" x6
 
 For automatic launch, refresh the installed watcher with `configure.cmd --auto-launch "C:\Debuggers\windbg.exe"`. Start the VM normally. Each VM gets its own architecture selection. The watcher recognizes AMD64 kernel and user selectors, including WOW64, with a high kernel address. If the CPU snapshot is incomplete, try manual launch after boot.
 
+On AMD64, the proxy skips the x86 print and automatic-resume callbacks. Expect an initial debugger stop. Use `g` to continue when ready. The log reports `AMD64 discovery` with elapsed milliseconds and logical read count. One logical read may require several GDB requests.
+
 **Verification.** Check the session log for a successful QueryInterface for `4795B125-6CDE-4E76-B8D3-D5ED69ECE739`, `IeXdiX86_64Context::GetContext` and `AMD64 VDKG`. In WinDbg check `vertarget`, `r rip`, `dq @rsp L4`, `u @rip` and `lm m nt`. Try a single instruction step, continue and interrupt. A failed attach can leave the guest paused.
 
 The AMD64 path supports CPU 0 general registers, control and segment groups, virtual memory reads and writes, and the existing run controls. Register writes require a halted guest and a matching target XML description. The server verifies changes individually. An error can leave earlier changes applied. System register reads depend on VirtualBox availability. Kernel discovery needs a readable kernel GS base and valid KPCR. A missing version pointer triggers a bounded search of the kernel image. AMD64 debug registers, breakpoints, SIMD, print forwarding, crash capture and multi-CPU selection remain unsupported. The detailed capture and watchpoint instructions below apply to x86.
