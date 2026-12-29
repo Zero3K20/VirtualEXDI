@@ -1,5 +1,7 @@
 #include "Rsp.h"
 #include "../src/KdAmd64.h"
+#include "../src/Amd64Print.h"
+#include <map>
 #include "../src/Amd64Context.h"
 #include "../src/UserPrint.h"
 #include "../src/LegacyPrint.h"
@@ -47,6 +49,51 @@ static std::string littleHex(uint64_t value, size_t bytes) {
         out.push_back(digits[b & 15]);
     }
     return out;
+}
+
+static void testAmd64Print(){
+    constexpr uint64_t nt=0xfffff80766600000ULL,list=nt+4096,kdbg=nt+8192,
+        write=nt+12288,wraps=write+8,base=write+16,size=write+24,
+        buf=0xffffa351be008000ULL,other=buf+0x100000000ULL;
+    std::map<uint64_t,uint8_t> mem;
+    auto put=[&](uint64_t a,uint64_t value,unsigned n=8){
+        for(unsigned i=0;i<n;++i)mem[a+i]=static_cast<uint8_t>(value>>(8*i));
+    };
+    bool torn=false;
+    auto read=[&](uint64_t a,void* dest,uint32_t n){
+        for(uint32_t i=0;i<n;++i){
+            if(!mem.count(a+i))return false;
+            static_cast<uint8_t*>(dest)[i]=mem.at(a+i);
+        }
+        if(torn && a==other)put(base,buf);
+        return true;
+    };
+    for(unsigned i=0;i<728;++i)mem[kdbg+i]=0;
+    put(list,kdbg); put(kdbg+16,0x4742444b,4); put(kdbg+20,832,4); put(kdbg+24,nt);
+    put(kdbg+496,write); put(kdbg+504,wraps); put(kdbg+712,base); put(kdbg+720,size);
+    put(base,buf); put(size,8,4); put(write,buf+3); put(wraps,0,4);
+    for(unsigned i=0;i<8;++i)mem[buf+i]="abcDEFGH"[i];
+    exdi::Amd64Print ring;
+    exdi::PrintCursor cursor;
+    std::string data;
+    bool lost=false;
+    auto poll=[&](){return ring.poll(read,cursor,data,lost);};
+    CHECK(!ring.discover(list,nt+1,read));
+    CHECK(ring.discover(list,nt,read));
+    CHECK(poll() && data=="abc" && !lost);
+    CHECK(poll() && data.empty());
+    mem[buf]='I'; mem[buf+1]='J'; put(write,buf+2); put(wraps,1,4);
+    CHECK(poll() && data=="DEFGHIJ" && !lost);
+    put(base,other); put(write,other+2); put(wraps,0,4);
+    mem[other]='K'; mem[other+1]='L';
+    torn=true;
+    CHECK(!poll() && cursor.wraps==1 && ring.buffer==buf);
+    torn=false; put(base,other);
+    CHECK(poll() && data=="KL" && !lost);
+    put(write,buf+2);
+    CHECK(!poll());
+    put(kdbg+20,512,4); put(kdbg+480,buf); put(kdbg+488,buf+8);
+    CHECK(ring.discover(list,nt,read) && poll() && data=="IJ");
 }
 
 static void testKd64(){
@@ -246,6 +293,7 @@ static void testKd64(){
 
 int main() {
     try {
+        testAmd64Print();
         testKd64();
         {
             Fake stream;

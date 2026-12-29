@@ -269,8 +269,8 @@ bool collectPrint(PrintCursor& last, const PrintCursor& now, Reader read,
 }
 
 // Recheck after copying. Appends are safe until they overwrite our oldest byte.
-template<class Reader>
-bool samplePrint(const PrintFields& fields,Reader read,PrintCursor& cursor,
+template<class Reader,class Fields>
+bool samplePrint(const Fields& fields,Reader read,PrintCursor& cursor,
                  std::string& data,bool& lost,PrintCursor now={},PrintCursor* ahead=nullptr) {
     if(ahead)*ahead={};
     if (!now.valid() && !fields.sample(read,now)) return false;

@@ -426,6 +426,7 @@ public:
                     trace(L"No validated AMD64 KPCR and KdVersionBlock",E_FAIL);
                     return FAILED(readHr)?readHr:HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
                 }
+                vbox.publishAmd64(kd::read64(amd64Kernel.version,32),kd::read64(amd64Kernel.version,16));
                 memcpy(outBuffer,amd64Kernel.version.data(),kd::KD_VERSION_BLOCK_SIZE);
                 *outActual=static_cast<DWORD>(kd::KD_VERSION_BLOCK_SIZE);
                 traceAscii("AMD64 VDKG: KPCR=0x"+rsp::hex(amd64Kernel.pcr)+

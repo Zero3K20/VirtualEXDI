@@ -18,6 +18,7 @@
 #include "AutoLog.h"
 #include "Watchpoints.h"
 #include "Amd64Context.h"
+#include "Amd64Print.h"
 #include "UserPrint.h"
 #include "LegacyPrint.h"
 #include "UserPrintDiscovery.h"
@@ -293,6 +294,72 @@ class GdbBackend {
     // Internal print stops stay in the same Run. Keep the scheduling
     // deadlines so a burst cannot cause one COM/KPCR scan per message.
     std::chrono::steady_clock::time_point nextCheck{},nextDescriptor{};
+    exdi::Amd64Print ring64;
+    exdi::PrintCursor cursor64;
+    uint64_t dataList64=0,kernel64=0;
+    bool reported64=false,failed64=false;
+
+    // Only the stopped server or the run worker owns RSP reads. Yield between
+    // chunks so a manual interrupt never waits for a whole ring transfer.
+    unsigned pollAmd64Print(){
+        if(!prints.ready())return 25;
+        auto read=[this](uint64_t address,void* dest,uint32_t size){
+            std::vector<uint8_t> data;
+            while(size){
+                std::lock_guard<std::mutex> guard(liveRead);
+                if(interruptPending || !client.lastStopNotification().empty())return false;
+                const uint32_t n=(std::min)(size,512u);
+                if(!client.readPrint(address,n,data) || data.size()!=n ||
+                   !client.lastStopNotification().empty())return false;
+                std::memcpy(dest,data.data(),n);
+                address+=n;
+                dest=static_cast<char*>(dest)+n;
+                size-=n;
+            }
+            return true;
+        };
+        if(!ring64.write){
+            if(!ring64.discover(dataList64,kernel64,read)){
+                if(!failed64)trace(L"AMD64 KdPrint: KDBG fields unavailable, retrying");
+                failed64=true;
+                return 1000;
+            }
+            traceAscii("AMD64 KdPrint: write field=0x"+rsp::hex(ring64.write));
+            failed64=false;
+        }
+        auto& cursor=cursor64;
+        std::string text;
+        bool lost=false;
+        if(!ring64.poll(read,cursor,text,lost)){
+            if(!failed64)trace(L"AMD64 KdPrint: unstable or unreadable ring, retrying");
+            failed64=true;
+            return 250;
+        }
+        if(failed64 || !cursorLogged64){
+            traceAscii("AMD64 KdPrint: base=0x"+rsp::hex(ring64.buffer)+
+                " size="+std::to_string(cursor.size)+" offset="+std::to_string(cursor.write-cursor.base)+
+                " wraps="+std::to_string(cursor.wraps));
+            cursorLogged64=true;
+        }
+        failed64=false;
+        if(text.empty() && !lost)return 50;
+        prints.send(cursor,text,lost);
+        if(!reported64 && !text.empty()){
+            traceAscii("AMD64 KdPrint published bytes="+std::to_string(text.size()));
+            reported64=true;
+        }
+        return 10;
+    }
+    bool cursorLogged64=false;
+    bool waitAmd64(std::string& stop){
+        unsigned delay=1;
+        while(dataList64 && !interruptPending && client.ok() &&
+              client.lastStopNotification().empty() && stream.idle(delay)){
+            try {delay=pollAmd64Print();}
+            catch(...){trace(L"AMD64 KdPrint polling stopped");break;}
+        }
+        return client.waitStop(stop);
+    }
     bool waitWithOutput(std::string& stop,exdi::PrintPoller& poller,rsp::PrintTiming& polling) {
         std::vector<uint8_t> scratch;
         auto read=[this,&scratch,&polling](uint32_t addr,void* dest,uint32_t n) {
@@ -623,6 +690,26 @@ public:
             prints.deferDiscovery();
     }
     void beginDiscovery(){prints.beginDiscovery();}
+    void publishAmd64(uint64_t list,uint64_t base){
+        if(!slot || !list || !base || !x64)return;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running || dataList64)return;
+        const auto setting=env(L"EXDIVBOX_DEBUG_OUTPUT");
+        if(!_wcsicmp(setting.c_str(),L"off"))return;
+        if(!prints.connect(exdi::channelKey(slot,0),true)){
+            trace(L"Cannot create AMD64 KdPrint channel",HRESULT_FROM_WIN32(GetLastError()));
+            return;
+        }
+        dataList64=list;
+        kernel64=base;
+        prints.retireAttach();
+        prints.start({});
+        // Preserve boot output even if the first GO comes before the proxy
+        // has connected. The consumer joins without resetting this queue.
+        try {pollAmd64Print();}
+        catch(...){trace(L"AMD64 KdPrint initial sample unavailable");}
+        prints.beginDiscovery();
+    }
     void publishKernel(uint32_t base,uint32_t pcr){
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return;
@@ -1104,6 +1191,7 @@ public:
     // Only the run worker handles internal stops. Drop the execute breakpoint
     // before exposing any stop to WinDbg, including Ctrl+Break and failed steps.
     bool waitForDebuggerStop(std::string& stop){
+        if(x64)return waitAmd64(stop);
         exdi::PrintPoller poller;
         poller.pcr=guestPcr;
         using Clock=std::chrono::steady_clock;
