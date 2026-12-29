@@ -68,6 +68,35 @@ static void testKd64(){
     c.RegGroupSelection.fSegmentRegs=1;
     CHECK(exdi::readCore(c,regs));
     CHECK(c.Rip==pc && c.Rsp==base+7 && c.R15==base+15 && c.ModeFlags==6);
+    // Win7 SP1 x64: dbgeng previously narrowed this address to 0010:80e2.
+    constexpr uint64_t kernelRip=0xfffff800028e80e2ULL;
+    CHECK(exdi::narrowedKernelRip(kernelRip,0x80e2));
+    CHECK(exdi::narrowedKernelRip(kernelRip,0x028e80e2));
+    CHECK(!exdi::narrowedKernelRip(kernelRip,kernelRip+1));
+    CHECK(!exdi::narrowedKernelRip(0x80e2,0x80e2));
+    regs["rip"]=kernelRip;
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.DescriptorCs.SegFlags==0xa09b && c.ModeFlags==6);
+    CHECK(!c.RegGroupSelection.fSegmentDescriptors);
+    for(std::string name:{"cs","ss","ds","es","fs","gs","ldtr","tr","gdtr","idtr"}){
+        regs[name+"_base"]=name=="gs"?base:0;
+        regs[name+"_lim"]=0xffffffff;
+        regs[name+"_attr"]=name=="cs"?0xa09b:0xc093;
+    }
+    regs["gdtr_base"]=base+0x1000;
+    regs["ldtr"]=0;
+    regs["tr"]=0x40;
+    CHECK(exdi::readCore(c,regs));
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.RegGroupSelection.fSegmentDescriptors && c.DescriptorGs.SegBase==base);
+    CHECK(c.GDTBase==base+0x1000 && c.Rip==kernelRip);
+    CHECK(((c.DescriptorCs.SegFlags>>4)&0x300)==0x200);
+    auto echo=c;
+    CHECK(exdi::sameDescriptors(c,echo));
+    echo.DescriptorCs.SegFlags=0;
+    CHECK(!exdi::sameDescriptors(c,echo));
+    regs.erase("cs_attr");
+    c.Rip=pc;
     c.Rax=UINT64_MAX;
     rsp::Registers changed;
     CHECK(exdi::visitCore(c,[&](const char* key,uint64_t value){
@@ -80,6 +109,13 @@ static void testKd64(){
     c.RegGroupSelection.fControlRegs=0;
     regs["cs"]=0x23;
     CHECK(exdi::readCore(c,regs) && c.ModeFlags==5);
+    regs["cs_attr"]=0xfb; // Access byte alone lacks the D/L bits.
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.DescriptorCs.SegFlags==0xc0fb && c.ModeFlags==5);
+    regs["cs"]=0x33;
+    regs["cs_attr"]=0xa0fb;
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.DescriptorCs.SegFlags==0xa0fb && c.ModeFlags==6);
     uint64_t va=0;
     CHECK(exdi::guestRange(true,pc,8,va) && va==pc);
     CHECK(exdi::guestRange(true,0x7fff00123456ULL,4,va) && va==0x7fff00123456ULL);

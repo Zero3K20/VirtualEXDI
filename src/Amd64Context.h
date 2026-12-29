@@ -1,5 +1,6 @@
 #pragma once
 #include <type_traits>
+#include <string>
 #include <cstdint>
 #include <cstddef>
 #pragma pack(push,8)
@@ -71,5 +72,70 @@ bool readCore(CONTEXT_X86_64& c,const Registers& registers){
     const bool compat=attr==registers.end()?(cs!=registers.end() && cs->second==0x23):(attr->second&0x2000)==0;
     c.ModeFlags=4u|(compat?1u:2u);
     return true;
+}
+
+// Legacy dbgeng derives address width from DescriptorCs.SegFlags, even
+// when ModeFlags supplies the CPU mode. VBox attributes use the same bits.
+template<class Registers>
+void readDescriptors(CONTEXT_X86_64& c,const Registers& regs,bool requested){
+    auto field=[&](const std::string& key,auto& dest){
+        auto it=regs.find(key);
+        if(it==regs.end() || (sizeof(dest)==4 && it->second>UINT32_MAX))return false;
+        dest=static_cast<std::remove_reference_t<decltype(dest)>>(it->second);
+        return true;
+    };
+    auto segment=[&](const std::string& key,EXDI_SEG64& desc){
+        bool ok=field(key+"_base",desc.SegBase);
+        ok=field(key+"_lim",desc.SegLimit) && ok;
+        return field(key+"_attr",desc.SegFlags) && ok;
+    };
+    c.DescriptorCs={};
+    bool complete=segment("cs",c.DescriptorCs);
+    uint32_t cs=c.SegCs;
+    field("cs",cs);
+    auto& flags=c.DescriptorCs.SegFlags;
+    if((flags&0x98)!=0x98 || !(flags&0x6000) || (flags&0x6000)==0x6000){
+        // Windows x64 flat code selectors, including WOW64. Never infer
+        // compatibility mode from the low bits of the instruction pointer.
+        if(cs==0x10 || cs==0x33 || cs==0x23){
+            c.DescriptorCs={0,UINT32_MAX,cs==0x10?0xa09bu:cs==0x33?0xa0fbu:0xc0fbu};
+            complete=true;
+        }
+    }
+    if(flags&0x2000)c.ModeFlags=6;
+    else if(flags&0x4000)c.ModeFlags=5;
+    if(!requested)return;
+    complete=segment("ss",c.DescriptorSs) && complete;
+    complete=segment("gs",c.DescriptorGs) && complete;
+    complete=segment("fs",c.DescriptorFs) && complete;
+    complete=segment("es",c.DescriptorEs) && complete;
+    complete=segment("ds",c.DescriptorDs) && complete;
+    complete=field("idtr_base",c.IDTBase) && complete;
+    complete=field("idtr_lim",c.IDTLimit) && complete;
+    complete=field("gdtr_base",c.GDTBase) && complete;
+    complete=field("gdtr_lim",c.GDTLimit) && complete;
+    complete=field("ldtr",c.SelLDT) && complete;
+    complete=segment("ldtr",c.SegLDT) && complete;
+    complete=field("tr",c.SelTSS) && complete;
+    complete=segment("tr",c.SegTSS) && complete;
+    c.RegGroupSelection.fSegmentDescriptors=complete;
+}
+
+inline bool sameDescriptors(const CONTEXT_X86_64& a,const CONTEXT_X86_64& b){
+    auto same=[](const EXDI_SEG64& x,const EXDI_SEG64& y){
+        return x.SegBase==y.SegBase && x.SegLimit==y.SegLimit && x.SegFlags==y.SegFlags;
+    };
+    return same(a.DescriptorCs,b.DescriptorCs) && same(a.DescriptorSs,b.DescriptorSs) &&
+        same(a.DescriptorDs,b.DescriptorDs) && same(a.DescriptorEs,b.DescriptorEs) &&
+        same(a.DescriptorFs,b.DescriptorFs) && same(a.DescriptorGs,b.DescriptorGs) &&
+        a.GDTBase==b.GDTBase && a.GDTLimit==b.GDTLimit &&
+        a.IDTBase==b.IDTBase && a.IDTLimit==b.IDTLimit &&
+        a.SelLDT==b.SelLDT && same(a.SegLDT,b.SegLDT) &&
+        a.SelTSS==b.SelTSS && same(a.SegTSS,b.SegTSS);
+}
+
+inline bool narrowedKernelRip(uint64_t before,uint64_t after){
+    return before>=0xffff800000000000ULL &&
+           (after==uint16_t(before) || after==uint32_t(before));
 }
 }

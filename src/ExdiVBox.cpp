@@ -515,13 +515,16 @@ public:
         const auto wanted=p->RegGroupSelection;
         *p={};
         rsp::Registers registers;
-        HRESULT hr=vbox.amd64Registers(registers,wanted.fSystemRegisters!=0);
+        HRESULT hr=vbox.amd64Registers(registers,wanted.fSystemRegisters || wanted.fSegmentDescriptors);
         if(FAILED(hr))return hr;
         auto& group=p->RegGroupSelection;
         group.fControlRegs=wanted.fControlRegs;
         group.fSegmentRegs=wanted.fSegmentRegs;
         group.fIntegerRegs=wanted.fIntegerRegs;
         if(!exdi::readCore(*p,registers))return EXDI_E_NOTIMPL;
+        exdi::readDescriptors(*p,registers,wanted.fSegmentDescriptors!=0);
+        traceAscii("AMD64 context RIP=0x"+rsp::hex(p->Rip)+" CS=0x"+rsp::hex(p->SegCs)+
+                   " CS.attr=0x"+rsp::hex(p->DescriptorCs.SegFlags)+" mode=0x"+rsp::hex(p->ModeFlags));
         if(wanted.fSystemRegisters && registers.count("cr0") && registers.count("cr2") &&
            registers.count("cr3") && registers.count("cr4") && registers.count("cr8")){
             p->RegCr0=registers.at("cr0");p->RegCr2=registers.at("cr2");
@@ -534,15 +537,17 @@ public:
     API SetContext(CONTEXT_X86_64 context) override {GUARDED(
         if(!x64)return EXDI_E_NOTIMPL;
         const auto& group=context.RegGroupSelection;
-        if(group.fDebugRegs || group.fFloatingPointRegs || group.fSegmentDescriptors ||
-           group.fSSERegisters)return EXDI_E_NOTIMPL;
-        if(group.fSystemRegisters){
+        if(group.fDebugRegs || group.fFloatingPointRegs || group.fSSERegisters)return EXDI_E_NOTIMPL;
+        if(group.fSystemRegisters || group.fSegmentDescriptors){
             CONTEXT_X86_64 current{};
-            current.RegGroupSelection.fSystemRegisters=TRUE;
+            current.RegGroupSelection.fSegmentDescriptors=group.fSegmentDescriptors;
+            current.RegGroupSelection.fSystemRegisters=group.fSystemRegisters;
             HRESULT hr=GetContext(&current);
             if(FAILED(hr))return hr;
-            if(!current.RegGroupSelection.fSystemRegisters ||
-               memcmp(&current.RegCr0,&context.RegCr0,5*sizeof(uint64_t)))return EXDI_E_NOTIMPL;
+            if(group.fSegmentDescriptors && (!current.RegGroupSelection.fSegmentDescriptors ||
+               !exdi::sameDescriptors(current,context)))return EXDI_E_NOTIMPL;
+            if(group.fSystemRegisters && (!current.RegGroupSelection.fSystemRegisters ||
+               memcmp(&current.RegCr0,&context.RegCr0,5*sizeof(uint64_t))))return EXDI_E_NOTIMPL;
         }
         if(group.fControlRegs && (!kd64::canonical(context.Rip) ||
            !kd64::canonical(context.Rsp) || !rsp::validX86Flags(context.EFlags)))return E_INVALIDARG;

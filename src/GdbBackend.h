@@ -17,6 +17,7 @@
 #include "PrintChannel.h"
 #include "AutoLog.h"
 #include "Watchpoints.h"
+#include "Amd64Context.h"
 #include "UserPrint.h"
 #include "LegacyPrint.h"
 #include "UserPrintDiscovery.h"
@@ -496,7 +497,8 @@ class GdbBackend {
             debuggerRegisters.clear();
             if(!x64)return readX86Snapshot(debugger,debuggerRegisters,&lastPc);
             const HRESULT hr=vboxapi::getRegisters(debugger,0,debuggerRegisters);
-            if(!debuggerRegisters.count("gs_base")){
+            if(!debuggerRegisters.count("gs_base") || !debuggerRegisters.count("cs_attr") ||
+               !debuggerRegisters.count("tr_attr")){
                 std::string dump;
                 rsp::MonitorRegisters guest;
                 if(vboxapi::guestInfo(debugger,dump) &&
@@ -784,10 +786,17 @@ public:
             "rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15",
             "eflags","rflags","cs","ss","gs","fs","ds","es"};
         for(const auto& info:targetRegisters){
-            if(info.bitsize>64 || result.count(info.name))continue;
+            if(info.bitsize>64)continue;
             const auto& key=info.name;
             if(std::find(std::begin(core),std::end(core),key)==std::end(core) &&
                !(extended && (key=="gs_base" || key=="kernel_gs_base")))continue;
+            // Include the halted COM snapshot in the unchanged-write filter.
+            // VBox can end the g packet at SS and omit DS, ES, FS and GS.
+            auto observed=result.find(key);
+            if(observed!=result.end()){
+                regs.emplace(key,observed->second);
+                continue;
+            }
             uint64_t value=0;
             if(client.readRegister(info.regnum,info.bitsize,value))
                 regs[key]=result[key]=value;
@@ -862,6 +871,11 @@ public:
         // than from an assumed i386 register ordering.
         for(size_t i=0;i<count;i++){
             if(!keys[i]||!*keys[i])return E_INVALIDARG;
+            if(x64 && std::strcmp(keys[i],"rip")==0 && exdi::narrowedKernelRip(lastPc,values[i])){
+                traceAscii("Rejected truncated AMD64 RIP 0x"+rsp::hex(lastPc)+" -> 0x"+
+                           rsp::hex(values[i]),E_INVALIDARG);
+                return E_INVALIDARG;
+            }
             auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
                 [keys,i](const rsp::RegisterInfo& item){return item.name==keys[i];});
             if(x64 && info==targetRegisters.end() && !std::strcmp(keys[i],"eflags"))
