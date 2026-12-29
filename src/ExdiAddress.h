@@ -24,4 +24,16 @@ inline bool normalizeX86Address(uint64_t rawAddress,
     return false;
 }
 
+inline bool guestRange(bool amd64,uint64_t raw,uint64_t length,uint64_t& address){
+    if(!length)return false;
+    if(amd64){
+        if(raw>UINT64_MAX-(length-1))return false;
+        address=raw;
+        return raw>=0xffff800000000000ULL || raw+length-1<0x800000000000ULL;
+    }
+    uint32_t low=0;
+    if(!normalizeX86Address(raw,low) || length-1>UINT32_MAX-low)return false;
+    address=low;
+    return true;
+}
 } // namespace exdi

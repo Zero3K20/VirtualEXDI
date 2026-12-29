@@ -224,6 +224,15 @@ public:
         return channel.discoveryDeferred() && channel.debuggerPid()==GetCurrentProcessId()
             && channel.attachStop()==AttachStop::Initial && !channel.kernelBase();
     }
+    // The AMD64 producer initializes its own queue while halted.
+    bool joinAmd64(){
+        if(!active() || live() || !identifyDebugger())return false;
+        streaming=true;
+        return true;
+    }
+    void waitAmd64(){
+        if(channel.waitForOutput(50)==WAIT_FAILED)Sleep(50);
+    }
     void prepareRunning() {
         // Start with an empty cursor so the run worker collects the retained
         // ring even if WinDbg never enters the stopped inspection path.

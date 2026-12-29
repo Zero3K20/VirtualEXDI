@@ -1,4 +1,8 @@
 #include "Rsp.h"
+#include "../src/KdAmd64.h"
+#include "../src/Amd64Print.h"
+#include <map>
+#include "../src/Amd64Context.h"
 #include "../src/UserPrint.h"
 #include "../src/LegacyPrint.h"
 #include "../src/UserPrintDiscovery.h"
@@ -47,8 +51,250 @@ static std::string littleHex(uint64_t value, size_t bytes) {
     return out;
 }
 
+static void testAmd64Print(){
+    constexpr uint64_t nt=0xfffff80766600000ULL,list=nt+4096,kdbg=nt+8192,
+        write=nt+12288,wraps=write+8,base=write+16,size=write+24,
+        buf=0xffffa351be008000ULL,other=buf+0x100000000ULL;
+    std::map<uint64_t,uint8_t> mem;
+    auto put=[&](uint64_t a,uint64_t value,unsigned n=8){
+        for(unsigned i=0;i<n;++i)mem[a+i]=static_cast<uint8_t>(value>>(8*i));
+    };
+    bool torn=false;
+    auto read=[&](uint64_t a,void* dest,uint32_t n){
+        for(uint32_t i=0;i<n;++i){
+            if(!mem.count(a+i))return false;
+            static_cast<uint8_t*>(dest)[i]=mem.at(a+i);
+        }
+        if(torn && a==other)put(base,buf);
+        return true;
+    };
+    for(unsigned i=0;i<728;++i)mem[kdbg+i]=0;
+    put(list,kdbg); put(kdbg+16,0x4742444b,4); put(kdbg+20,832,4); put(kdbg+24,nt);
+    put(kdbg+496,write); put(kdbg+504,wraps); put(kdbg+712,base); put(kdbg+720,size);
+    put(base,buf); put(size,8,4); put(write,buf+3); put(wraps,0,4);
+    for(unsigned i=0;i<8;++i)mem[buf+i]="abcDEFGH"[i];
+    exdi::Amd64Print ring;
+    exdi::PrintCursor cursor;
+    std::string data;
+    bool lost=false;
+    auto poll=[&](){return ring.poll(read,cursor,data,lost);};
+    CHECK(!ring.discover(list,nt+1,read));
+    CHECK(ring.discover(list,nt,read));
+    CHECK(poll() && data=="abc" && !lost);
+    CHECK(poll() && data.empty());
+    mem[buf]='I'; mem[buf+1]='J'; put(write,buf+2); put(wraps,1,4);
+    CHECK(poll() && data=="DEFGHIJ" && !lost);
+    put(base,other); put(write,other+2); put(wraps,0,4);
+    mem[other]='K'; mem[other+1]='L';
+    torn=true;
+    CHECK(!poll() && cursor.wraps==1 && ring.buffer==buf);
+    torn=false; put(base,other);
+    CHECK(poll() && data=="KL" && !lost);
+    put(write,buf+2);
+    CHECK(!poll());
+    put(kdbg+20,512,4); put(kdbg+480,buf); put(kdbg+488,buf+8);
+    CHECK(ring.discover(list,nt,read) && poll() && data=="IJ");
+}
+
+static void testKd64(){
+    using namespace kd64;
+    constexpr uint64_t base=0xfffff80001234000ull,pc=base+0x5678;
+    Snapshot state;
+    Fake stream;
+    rsp::Client client(stream);
+    std::string g;
+    for(unsigned i=0;i<16;++i)g+=littleHex(base+i,8);
+    g+=littleHex(pc,8)+littleHex(0x202,4)+littleHex(0x10,4);
+    for(int i=0;i<5;++i)g+=littleHex(0x18,4);
+    stream.input="+"+rsp::frame(g);
+    rsp::Registers regs;
+    CHECK(client.stoppedRegisters({},true,true,regs)==rsp::Client::StopRead::Bulk);
+    CONTEXT_X86_64 c{};
+    c.RegGroupSelection.fControlRegs=1;
+    c.RegGroupSelection.fIntegerRegs=1;
+    c.RegGroupSelection.fSegmentRegs=1;
+    CHECK(exdi::readCore(c,regs));
+    CHECK(c.Rip==pc && c.Rsp==base+7 && c.R15==base+15 && c.ModeFlags==6);
+    // Win7 SP1 x64: dbgeng previously narrowed this address to 0010:80e2.
+    constexpr uint64_t kernelRip=0xfffff800028e80e2ULL;
+    CHECK(exdi::narrowedKernelRip(kernelRip,0x80e2));
+    CHECK(exdi::narrowedKernelRip(kernelRip,0x028e80e2));
+    CHECK(!exdi::narrowedKernelRip(kernelRip,kernelRip+1));
+    CHECK(!exdi::narrowedKernelRip(0x80e2,0x80e2));
+    regs["rip"]=kernelRip;
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.DescriptorCs.SegFlags==0xa09b && c.ModeFlags==6);
+    CHECK(!c.RegGroupSelection.fSegmentDescriptors);
+    for(std::string name:{"cs","ss","ds","es","fs","gs","ldtr","tr","gdtr","idtr"}){
+        regs[name+"_base"]=name=="gs"?base:0;
+        regs[name+"_lim"]=0xffffffff;
+        regs[name+"_attr"]=name=="cs"?0xa09b:0xc093;
+    }
+    regs["gdtr_base"]=base+0x1000;
+    regs["ldtr"]=0;
+    regs["tr"]=0x40;
+    CHECK(exdi::readCore(c,regs));
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.RegGroupSelection.fSegmentDescriptors && c.DescriptorGs.SegBase==base);
+    CHECK(c.GDTBase==base+0x1000 && c.Rip==kernelRip);
+    CHECK(((c.DescriptorCs.SegFlags>>4)&0x300)==0x200);
+    auto echo=c;
+    CHECK(exdi::sameDescriptors(c,echo));
+    echo.DescriptorCs.SegFlags=0;
+    CHECK(!exdi::sameDescriptors(c,echo));
+    regs.erase("cs_attr");
+    c.Rip=pc;
+    c.Rax=UINT64_MAX;
+    rsp::Registers changed;
+    CHECK(exdi::visitCore(c,[&](const char* key,uint64_t value){
+        changed[key]=value;
+        return true;
+    }));
+    CHECK(changed.size()==24 && changed.at("rax")==UINT64_MAX && changed.at("rip")==pc);
+    regs.erase("rip");
+    CHECK(!exdi::readCore(c,regs));
+    c.RegGroupSelection.fControlRegs=0;
+    regs["cs"]=0x23;
+    CHECK(exdi::readCore(c,regs) && c.ModeFlags==5);
+    regs["cs_attr"]=0xfb; // Access byte alone lacks the D/L bits.
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.DescriptorCs.SegFlags==0xc0fb && c.ModeFlags==5);
+    regs["cs"]=0x33;
+    regs["cs_attr"]=0xa0fb;
+    exdi::readDescriptors(c,regs,true);
+    CHECK(c.DescriptorCs.SegFlags==0xa0fb && c.ModeFlags==6);
+    uint64_t va=0;
+    CHECK(exdi::guestRange(true,pc,8,va) && va==pc);
+    CHECK(exdi::guestRange(true,0x7fff00123456ULL,4,va) && va==0x7fff00123456ULL);
+    CHECK(!exdi::guestRange(true,UINT64_MAX,2,va));
+    CHECK(!exdi::guestRange(true,0x7fffffffffffULL,2,va));
+    CHECK(!exdi::guestRange(false,pc,8,va));
+    CHECK(exdi::guestRange(false,0xffffffff80600000ULL,8,va) && va==0x80600000);
+    stream.input+="+"+rsp::frame("90cc");
+    Bytes memory;
+    CHECK(client.read(pc,2,memory) && stream.output.find("mfffff80001239678,2")!=std::string::npos);
+    stream.input+="+"+rsp::frame("OK");
+    size_t done=0;
+    CHECK(client.writeWithByteFallback(pc,memory.data(),memory.size(),done,false));
+    CHECK(done==2 && stream.output.find("Mfffff80001239678,2:90cc")!=std::string::npos);
+    auto put=[](Bytes& b,size_t offset,uint64_t value,size_t width=4){
+        for(size_t i=0;i<width;++i)b.at(offset+i)=uint8_t(value>>(8*i));
+    };
+    Bytes pcr(0x110),version(40),thread(8);
+    put(pcr,0x18,base,8);
+    put(pcr,0x20,base+0x180,8);
+    put(pcr,0x108,base+0x4000,8);
+    put(thread,0,base+0x9000,8);
+    put(version,6,6,2);
+    put(version,8,0x8664,2);
+    for(unsigned i=16;i<40;i+=8)put(version,i,base+i*4096,8);
+    auto read=[&](uint64_t addr,size_t n,Bytes& data){
+        if(addr==base)data=pcr;
+        else if(addr==base+0x4000)data=version;
+        else if(addr==base+0x188)data=thread;
+        else return client.read(addr,n,data);
+        return data.size()==n;
+    };
+    CHECK(state.discover(base,read));
+    Bytes gate(16),image(4096);
+    put(gate,0,base+4096,2);
+    put(gate,5,0x8e,1);
+    put(gate,6,(base+4096)>>16,2);
+    put(gate,8,base>>32);
+    put(image,0,0x5a4d,2);
+    put(image,60,0x80);
+    put(image,0x80,0x4550);
+    put(image,0x84,0x8664,2);
+    put(image,0x86,1,2);
+    put(image,0x94,0xf0,2);
+    put(image,0x98,0x20b,2);
+    put(image,0xd0,0x10000);
+    put(image,0x188,0x7461642e);
+    put(image,0x18c,0x61,2);
+    put(image,0x190,40);
+    put(image,0x194,0x4000);
+    auto scan=[&](uint64_t addr,size_t n,Bytes& data){
+        if(addr==base+0x8000)data=gate;
+        else if(addr==base)data=Bytes(image.begin(),image.begin()+n);
+        else if(addr==base+0x4000){data=version;put(data,16,base,8);}
+        else return false;
+        return data.size()==n;
+    };
+    CHECK(locateVersion(base+0x8000,scan)==base+0x4000);
+    put(image,60,0xffffffff);
+    CHECK(locateVersion(base+0x8000,scan)==0);
+    put(image,60,0x80);
+    // Windows 11: an interrupt handler several MiB into a large-page image.
+    // Keep the record across a page boundary to verify the carried bytes.
+    constexpr uint64_t aligned=0xfffff80218600000ULL;
+    const uint64_t handler=aligned+0x8229fc;
+    put(gate,0,handler,2);
+    put(gate,6,handler>>16,2);
+    put(gate,8,handler>>32);
+    put(image,0xd0,0x1000000);
+    put(image,0x190,8192);
+    Bytes section(8192);
+    auto record=version;
+    put(record,16,aligned,8);
+    std::copy(record.begin(),record.end(),section.begin()+4080);
+    unsigned calls=0;
+    auto large=[&](uint64_t addr,size_t n,Bytes& data){
+        ++calls;
+        if(addr==aligned+0x8000)data=gate;
+        else if(addr==aligned)data.assign(image.begin(),image.begin()+n);
+        else if((addr==aligned+0x4000 || addr==aligned+0x5000) && n==4096){
+            const auto from=section.begin()+(addr-aligned-0x4000);
+            data.assign(from,from+n);
+        }else return false;
+        return data.size()==n;
+    };
+    CHECK(locateVersion(aligned+0x8000,large)==aligned+0x4000+4080);
+    CHECK(calls==9);
+
+    for(int mode=0;mode<3;++mode){
+        Fake wire;
+        rsp::Client probe(wire);
+        std::string features,stop;
+        wire.input="+"+rsp::frame(mode==2?"PacketSize=400":"qXfer:features:read+")+
+                   "+"+rsp::frame("T05thread:01;");
+        CHECK(probe.initialize(features,stop,"amd64"));
+        if(mode==1)wire.input+="+"+rsp::frame("E1F");
+        const int parts=mode?8:1;
+        for(int part=0;part<parts;++part)
+            wire.input+="+"+rsp::frame(std::string(8192/parts,'a'));
+        Bytes received;
+        CHECK(probe.readDiscovery(aligned,4096,received));
+        CHECK(received==Bytes(4096,0xaa));
+        CHECK((wire.output.find("mfffff80218600000,1000")!=std::string::npos)==(mode!=2));
+        CHECK((wire.output.find("mfffff80218600000,200")!=std::string::npos)==(mode!=0));
+    }
+    put(version,8,0x14c,2);
+    CHECK(!state.discover(base,read));
+    CHECK(!state.discover(0xffdff000,read));
+    CHECK(state.versionAddress==base+0x4000);
+    using namespace autolaunch;
+    rsp::MonitorRegisters cpu={{"cs","10"},{"cr0","80050033"},{"cs_attr","a09b"},
+                               {"gdtr_base","fffff80012345000"},{"efer","d01"}};
+    Readiness readiness;
+    CHECK(inspectCpu(cpu)==CpuState::Ready64);
+    CHECK(!readiness.sample(1234,CpuState::Ready));
+    CHECK(!readiness.sample(1234,inspectCpu(cpu)));
+    cpu["cs"]="33";
+    CHECK(readiness.sample(1234,inspectCpu(cpu)));
+    cpu["cs"]="23";
+    cpu["cs_attr"]="c0fb";
+    CHECK(inspectCpu(cpu)==CpuState::Ready64);
+    cpu["efer"]="0";
+    CHECK(inspectCpu(cpu)==CpuState::Booting);
+    cpu.erase("efer");
+    cpu["gdtr_base"]="83000000";
+    CHECK(inspectCpu(cpu)==CpuState::Booting);
+}
+
 int main() {
     try {
+        testAmd64Print();
+        testKd64();
         {
             Fake stream;
             rsp::Client client(stream);
@@ -1924,6 +2170,13 @@ int main() {
             std::string response;
             CHECK(cpu.monitorCommand("info cpumguest verbose",response));
             rsp::MonitorRegisters recovered;
+            auto amdDump=response;
+            amdDump.replace(amdDump.find("eip=80364f91"),12,"rip=fffff80080364f91");
+            amdDump.replace(amdDump.find("0000000080a96000"),16,"fffff80080a96000");
+            const uint64_t stopped=0xfffff80080364f91ULL;
+            CHECK(!rsp::parseGuestSnapshot(amdDump,recovered));
+            CHECK(rsp::parseGuestSnapshot(amdDump,recovered,&stopped,true));
+            CHECK(recovered.at("gdtr_base")=="fffff80080a96000");
             CHECK(rsp::parseGuestSnapshot(response,recovered));
             CHECK(rsp::parseGuestContext(response,0x80364f91,recovered));
             CHECK(recovered.at("cs_attr")=="0000c09b" && recovered.at("tr")=="0028");
@@ -2168,7 +2421,7 @@ int main() {
             return true;
         }) && fallback == 2 && data[0] == 7);
 
-        std::cout << "PASS: x86 DR contexts, data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
+        std::cout << "PASS: legacy AMD64 EXDI, x86 DR contexts, data watchpoints, KdPrint capture, EXDI proxy startup control, x86 EXDI address normalization, RSP framing, async stop notifications, continue/interrupt, NUL padding, target.xml/register decoding, p-register fallback, P-register writes and errors, checksum retry, chunked reads, cache, chunked M writes, write errors and partial-write accounting\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

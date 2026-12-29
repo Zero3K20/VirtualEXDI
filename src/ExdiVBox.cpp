@@ -3,6 +3,7 @@
 #include "SurrogateWatch.h"
 #include "ExdiLegacyAbi.h"
 #include "KdVersion.h"
+#include "KdAmd64.h"
 #include "ExdiAddress.h"
 #include <new>
 #include <cstring>
@@ -47,7 +48,7 @@ static HRESULT exdiReadFailure(HRESULT hr) {
 
 #include "DataBreakpoints.h"
 
-class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86ExContext {
+class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86ExContext, public IeXdiX86_64Context {
     volatile LONG refs=1;
     exdi::ServerLifetime lifetime;
     std::shared_ptr<GdbBackend> transport;
@@ -56,12 +57,12 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
     DataList dataBreakpoints;
     ComRef<IeXdiClientNotifyRunChg> runListener;
     ComRef<IeXdiClientNotifyMemChg> memListener;
-    bool x64;
+    const bool x64;
+    kd64::Snapshot amd64Kernel;
     bool haltNotificationPending=false;
     bool stepTrap=false;
     kd::PcrDescriptor pcrDescriptor{};
     HRESULT ready() {
-        if(x64) return EXDI_E_NOTIMPL; // XP SP1 legacy IDL has no AMD64 context interface.
         return vbox.ensure();
     }
     HRESULT writeContextRegisters(const std::vector<std::pair<const char*,uint64_t>>& requested,
@@ -95,8 +96,8 @@ class Server final : public IeXdiServer, public IeXdiX86Context, public IeXdiX86
         return mapped;
     }
 public:
-    Server(bool a,unsigned slot):lifetime(slot),transport(std::make_shared<GdbBackend>(slot)),
-        vbox(*transport),x64(a){
+    Server(unsigned slot):lifetime(slot),transport(std::make_shared<GdbBackend>(slot)),
+        vbox(*transport),x64(vbox.is64()){
         lifetime.track(transport);
         InterlockedIncrement(&objects);
     }
@@ -106,6 +107,7 @@ public:
         if(iid==IID_IUnknown || iid==__uuidof(IeXdiServer)) *out=static_cast<IeXdiServer*>(this);
         else if(iid==__uuidof(IeXdiX86Context) && !x64) *out=static_cast<IeXdiX86Context*>(this);
         else if(iid==__uuidof(IeXdiX86ExContext) && !x64) *out=static_cast<IeXdiX86ExContext*>(this);
+        else if(iid==__uuidof(IeXdiX86_64Context) && x64) *out=static_cast<IeXdiX86_64Context*>(this);
         HRESULT hr=*out?S_OK:E_NOINTERFACE;
         wchar_t g[64]{},msg[128]{};
         if(StringFromGUID2(iid,g,_countof(g))){
@@ -124,18 +126,18 @@ public:
         lifetime.observe();
         p->TargetProcessorFamily=0; // PROCESSOR_FAMILY_X86 in the XP SP1 IDL.
         // The adapter supports resume/interrupt, but no access while running or BP resources.
-        p->szTargetName=taskString(L"VirtualBox x86 guest");
+        p->szTargetName=taskString(x64?L"VirtualBox AMD64 guest":L"VirtualBox x86 guest");
         p->szProbeName=taskString(L"ExdiVBox 0.3.61 legacy EXDI / GDB-RSP");
         if(!p->szTargetName||!p->szProbeName){CoTaskMemFree(p->szTargetName);CoTaskMemFree(p->szProbeName);ZeroMemory(p,sizeof(*p));return E_OUTOFMEMORY;}
         wchar_t info[512];
         _snwprintf_s(info,_countof(info),_TRUNCATE,
-            L"GetTargetInfo values: ProcessorFamily=%lu dbc={%d,%d,%d,%d,%d,%d,%d,%d,%d,%d} TargetName=VirtualBox x86 guest ProbeName=ExdiVBox legacy GDB-RSP",
+            L"GetTargetInfo values: ProcessorFamily=%lu dbc={%d,%d,%d,%d,%d,%d,%d,%d,%d,%d} TargetName=%s ProbeName=ExdiVBox legacy GDB-RSP",
             static_cast<unsigned long>(p->TargetProcessorFamily),
             p->dbc.fWriteCBPWhileRunning,p->dbc.fReadCBPWhileRunning,
             p->dbc.fWriteDBPWhileRunning,p->dbc.fReadDBPWhileRunning,
             p->dbc.fWriteVMWhileRunning,p->dbc.fReadVMWhileRunning,
             p->dbc.fWritePMWhileRunning,p->dbc.fReadPMWhileRunning,
-            p->dbc.fWriteRegWhileRunning,p->dbc.fReadRegWhileRunning);
+            p->dbc.fWriteRegWhileRunning,p->dbc.fReadRegWhileRunning,p->szTargetName);
         trace(info);
         trace(L"IeXdiServer::GetTargetInfo completed");
         return S_OK;
@@ -161,8 +163,8 @@ public:
         if(failed){*status=rsError;*reason=hrUnknown;return S_OK;}
         *status=running?rsRunning:rsHalted;
         *reason=running?hrNone:(userStop?hrUser:(vbox.lastWatchStop()?hrBp:(stepTrap?hrStep:hrException)));
-        *pc=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
-        wchar_t m[160];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::GetRunStatus %s PC=0x%08lX",running?L"running":L"halted",static_cast<unsigned long>(static_cast<DWORD>(ip)));trace(m);return S_OK;
+        *pc=static_cast<ADDRESS_TYPE>(ip);
+        wchar_t m[160];_snwprintf_s(m,_countof(m),_TRUNCATE,L"IeXdiServer::GetRunStatus %s PC=0x%016llX",running?L"running":L"halted",static_cast<unsigned long long>(ip));trace(m);return S_OK;
     )}
     API GetLastException(EXCEPTION_TYPE* p) override {GUARDED(
         if(!p)return E_POINTER;
@@ -170,7 +172,7 @@ public:
         uint64_t ip=0;
         p->dwCode=vbox.lastException(ip);
         if(!p->dwCode)return EXDI_E_NOLASTEXCEPTION;
-        p->Address=static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip));
+        p->Address=static_cast<ADDRESS_TYPE>(ip);
         trace(p->dwCode==EXCEPTION_SINGLE_STEP?L"GetLastException returned data breakpoint":L"GetLastException returned bug-check breakpoint");
         return S_OK;
     )}
@@ -193,7 +195,7 @@ public:
         if(listener){
             listener->AddRef();
             HRESULT notified=listener->NotifyRunStateChange(rsHalted,userStop?hrUser:(vbox.lastWatchStop()?hrBp:hrException),
-                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(ip)),exception);
+                static_cast<ADDRESS_TYPE>(ip),exception);
             listener->Release();
             trace(L"IeXdiClientNotifyRunChg::NotifyRunStateChange halted",notified);
         }else trace(L"Halt completed without a registered run-state listener");
@@ -219,7 +221,7 @@ public:
         if(listener){
             const bool watch=vbox.lastWatchStop();
             HRESULT notified=listener->NotifyRunStateChange(rsHalted,watch?hrBp:(trap?hrStep:hrException),
-                static_cast<ADDRESS_TYPE>(static_cast<DWORD>(pc)),watch?EXCEPTION_SINGLE_STEP:0);
+                static_cast<ADDRESS_TYPE>(pc),watch?EXCEPTION_SINGLE_STEP:0);
             trace(L"Step state notification",notified);
         }
         trace(L"IeXdiServer::DoSingleStep completed");
@@ -314,25 +316,9 @@ public:
         const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
         if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        uint32_t guestAddress=0;
-        const uint64_t rawAddress=static_cast<uint64_t>(address);
-        if(!exdi::normalizeX86Address(rawAddress,guestAddress)){
-            wchar_t invalid[192];
-            _snwprintf_s(invalid,_countof(invalid),_TRUNCATE,
-                L"Rejecting non-x86 virtual address raw=0x%016llX",
-                static_cast<unsigned long long>(rawAddress));
-            trace(invalid,EXDI_E_ACCESSVIOLATION);
+        uint64_t va=0;
+        if(!exdi::guestRange(x64,static_cast<uint64_t>(address),bytes,va))
             return EXDI_E_ACCESSVIOLATION;
-        }
-        const uint64_t va=guestAddress;
-        if(rawAddress!=va){
-            wchar_t normalized[192];
-            _snwprintf_s(normalized,_countof(normalized),_TRUNCATE,
-                L"Normalized sign-extended x86 address raw=0x%016llX guest=0x%08lX",
-                static_cast<unsigned long long>(rawAddress),
-                static_cast<unsigned long>(guestAddress));
-            trace(normalized);
-        }
         SAFEARRAY* arr=nullptr;hr=vbox.read(false,va,static_cast<DWORD>(bytes),&arr);if(FAILED(hr)){
             HRESULT mapped=exdiReadFailure(hr);wchar_t failure[224];
             _snwprintf_s(failure,_countof(failure),_TRUNCATE,L"ReadVirtualMemory failed address=0x%016llX requestedElements=%lu bytes=%llu backendHr=0x%08lX returnedHr=0x%08lX",
@@ -357,25 +343,9 @@ public:
         const uint64_t unit=(width+7u)/8u;const uint64_t bytes=static_cast<uint64_t>(count)*unit;
         if(!count)return S_OK;if(bytes>16u*1024u*1024u || bytes>MAXDWORD)return E_INVALIDARG;
         HRESULT hr=ready();if(FAILED(hr))return hr;
-        uint32_t guestAddress=0;
-        const uint64_t rawAddress=static_cast<uint64_t>(address);
-        if(!exdi::normalizeX86Address(rawAddress,guestAddress)){
-            wchar_t invalid[192];
-            _snwprintf_s(invalid,_countof(invalid),_TRUNCATE,
-                L"Rejecting non-x86 virtual address raw=0x%016llX",
-                static_cast<unsigned long long>(rawAddress));
-            trace(invalid,EXDI_E_ACCESSVIOLATION);
+        uint64_t va=0;
+        if(!exdi::guestRange(x64,static_cast<uint64_t>(address),bytes,va))
             return EXDI_E_ACCESSVIOLATION;
-        }
-        const uint64_t va=guestAddress;
-        if(rawAddress!=va){
-            wchar_t normalized[192];
-            _snwprintf_s(normalized,_countof(normalized),_TRUNCATE,
-                L"Normalized sign-extended x86 address raw=0x%016llX guest=0x%08lX",
-                static_cast<unsigned long long>(rawAddress),
-                static_cast<unsigned long>(guestAddress));
-            trace(normalized);
-        }
         DWORD bytesWritten=0;hr=vbox.write(va,buffer,static_cast<DWORD>(bytes),&bytesWritten);
         *actual=static_cast<DWORD>(bytesWritten/unit);
         if(FAILED(hr)){
@@ -427,17 +397,42 @@ public:
             trace(decoded);
         }
         // XP-era dbgeng's Kd=Ioctl mode sends 'VDKG' and expects the complete
-        // DBGKD_GET_VERSION64 payload. Discover it through the x86 boot KPCR.
+        // DBGKD_GET_VERSION64 payload. Discover it through the guest KPCR.
         if(inSize==sizeof(DWORD) && request==kd::EXDI_IOCTL_GET_KD_VERSION){
-            if(x64)return EXDI_E_NOTIMPL;
             if(outCapacity<kd::KD_VERSION_BLOCK_SIZE)
                 return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+            const auto started=GetTickCount64();
+            unsigned reads=0;
             HRESULT readHr=S_OK;
-            auto reader=[this,&readHr](uint64_t address,size_t length,
+            auto reader=[this,&readHr,&reads](uint64_t address,size_t length,
                                        std::vector<uint8_t>& bytes){
+                ++reads;
                 readHr=vbox.readRaw(address,length,bytes);
                 return SUCCEEDED(readHr);
             };
+            if(x64){
+                rsp::Registers regs;
+                HRESULT hr=vbox.amd64Registers(regs,true);
+                if(FAILED(hr))return hr;
+                bool found=amd64Kernel.discover(amd64Kernel.pcr,reader);
+                for(auto key:{"gs_base","gsbase","kernel_gs_base","kernelgsbase","msr_kernel_gs_base"}){
+                    if(found)break;
+                    auto it=regs.find(key);
+                    if(it!=regs.end())found=amd64Kernel.discover(it->second,reader);
+                }
+                traceAscii("AMD64 discovery: reads="+std::to_string(reads)+
+                           " elapsedMs="+std::to_string(GetTickCount64()-started));
+                if(!found){
+                    trace(L"No validated AMD64 KPCR and KdVersionBlock",E_FAIL);
+                    return FAILED(readHr)?readHr:HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                }
+                vbox.publishAmd64(kd::read64(amd64Kernel.version,32),kd::read64(amd64Kernel.version,16));
+                memcpy(outBuffer,amd64Kernel.version.data(),kd::KD_VERSION_BLOCK_SIZE);
+                *outActual=static_cast<DWORD>(kd::KD_VERSION_BLOCK_SIZE);
+                traceAscii("AMD64 VDKG: KPCR=0x"+rsp::hex(amd64Kernel.pcr)+
+                           " KernBase=0x"+rsp::hex(kd::read64(amd64Kernel.version,16)));
+                return S_OK;
+            }
             kd::VersionBlock version;
             std::vector<uint8_t> versionBytes;
             vbox.beginDiscovery();
@@ -519,6 +514,56 @@ public:
         }
         return S_OK;
     }
+    API GetContext(CONTEXT_X86_64* p) override {GUARDED(
+        if(!p)return E_POINTER;
+        if(!x64)return EXDI_E_NOTIMPL;
+        trace(L"IeXdiX86_64Context::GetContext");
+        const auto wanted=p->RegGroupSelection;
+        *p={};
+        rsp::Registers registers;
+        HRESULT hr=vbox.amd64Registers(registers,wanted.fSystemRegisters || wanted.fSegmentDescriptors);
+        if(FAILED(hr))return hr;
+        auto& group=p->RegGroupSelection;
+        group.fControlRegs=wanted.fControlRegs;
+        group.fSegmentRegs=wanted.fSegmentRegs;
+        group.fIntegerRegs=wanted.fIntegerRegs;
+        if(!exdi::readCore(*p,registers))return EXDI_E_NOTIMPL;
+        exdi::readDescriptors(*p,registers,wanted.fSegmentDescriptors!=0);
+        traceAscii("AMD64 context RIP=0x"+rsp::hex(p->Rip)+" CS=0x"+rsp::hex(p->SegCs)+
+                   " CS.attr=0x"+rsp::hex(p->DescriptorCs.SegFlags)+" mode=0x"+rsp::hex(p->ModeFlags));
+        if(wanted.fSystemRegisters && registers.count("cr0") && registers.count("cr2") &&
+           registers.count("cr3") && registers.count("cr4") && registers.count("cr8")){
+            p->RegCr0=registers.at("cr0");p->RegCr2=registers.at("cr2");
+            p->RegCr3=registers.at("cr3");p->RegCr4=registers.at("cr4");
+            p->RegCr8=registers.at("cr8");
+            group.fSystemRegisters=TRUE;
+        }
+        return S_OK;
+    )}
+    API SetContext(CONTEXT_X86_64 context) override {GUARDED(
+        if(!x64)return EXDI_E_NOTIMPL;
+        const auto& group=context.RegGroupSelection;
+        if(group.fDebugRegs || group.fFloatingPointRegs || group.fSSERegisters)return EXDI_E_NOTIMPL;
+        if(group.fSystemRegisters || group.fSegmentDescriptors){
+            CONTEXT_X86_64 current{};
+            current.RegGroupSelection.fSegmentDescriptors=group.fSegmentDescriptors;
+            current.RegGroupSelection.fSystemRegisters=group.fSystemRegisters;
+            HRESULT hr=GetContext(&current);
+            if(FAILED(hr))return hr;
+            if(group.fSegmentDescriptors && (!current.RegGroupSelection.fSegmentDescriptors ||
+               !exdi::sameDescriptors(current,context)))return EXDI_E_NOTIMPL;
+            if(group.fSystemRegisters && (!current.RegGroupSelection.fSystemRegisters ||
+               memcmp(&current.RegCr0,&context.RegCr0,5*sizeof(uint64_t))))return EXDI_E_NOTIMPL;
+        }
+        if(group.fControlRegs && (!kd64::canonical(context.Rip) ||
+           !kd64::canonical(context.Rsp) || !rsp::validX86Flags(context.EFlags)))return E_INVALIDARG;
+        std::vector<std::pair<const char*,uint64_t>> requested;
+        exdi::visitCore(context,[&](const char* key,uint64_t value){
+            requested.emplace_back(key,value);
+            return true;
+        });
+        return writeContextRegisters(requested,L"IeXdiX86_64Context::SetContext");
+    )}
     API GetContext(PCONTEXT_X86 p) override {GUARDED(
         trace(L"IeXdiX86Context::GetContext entered");
         if(!p)return E_POINTER;if(x64)return EXDI_E_NOTIMPL;
@@ -784,7 +829,7 @@ public:
     API CreateInstance(IUnknown* outer,REFIID iid,void** out) override {GUARDED(
         if(!out)return E_POINTER;*out=nullptr;if(outer)return CLASS_E_NOAGGREGATION;
         exdi::autoLog.select(slot);
-        auto s=new(std::nothrow) Server(env(L"EXDIVBOX_ARCH")==L"x64",slot);if(!s)return E_OUTOFMEMORY;
+        auto s=new(std::nothrow) Server(slot);if(!s)return E_OUTOFMEMORY;
         if(!s->accepted()){s->Release();return CO_E_SERVER_STOPPING;}
         HRESULT hr=s->QueryInterface(iid,out);s->Release();return hr;
     )}
