@@ -1196,7 +1196,7 @@ public:
         poller.pcr=guestPcr;
         using Clock=std::chrono::steady_clock;
         Clock::duration captureTime{},registerTime{},decodeTime{},stepTime{},resumeTime{};
-        bool reportedVerification=false;
+        bool reportedVerification=false,irqRecovered=false;
         unsigned captures=0,fast=0;
         exdi::LegacyResume resume;
         // Keep the COM reference in this worker's apartment. The temporary
@@ -1351,6 +1351,7 @@ public:
             }else{
                 rsp::Registers after;
                 for(;;){
+                    const bool cpuZero=stop=="T05thread:01;";
                     if(!client.request("s",stop))return false;
                     if(!exdi::UserPrint::trap(stop) || FAILED(refreshStoppedRegisters(after)) ||
                        !client.lastStopNotification().empty() || interruptPending)return expose();
@@ -1366,11 +1367,34 @@ public:
                     }
                     if(!(direct?legacy.stepped(snapshot.at("esp"),after):
                                 exdi::UserPrint::stepped(address,snapshot.at("esp"),stop,after))){
+                        auto idtr=[&](uint32_t& base,uint32_t& limit){
+                            rsp::MonitorRegisters current;
+                            if(interruptPending || !client.lastStopNotification().empty())return false;
+                            const auto hr=withVmDebugger([&](IDispatch* dbg){
+                                return readX86Snapshot(dbg,current);
+                            },true);
+                            return SUCCEEDED(hr) && rsp::parseMonitorDword(current,"idtr_base",base) &&
+                                   rsp::parseMonitorDword(current,"idtr_lim",limit);
+                        };
+                        // Only one recovery until a push actually completes.
+                        // Resume at the IRQ entry through the usual guarded
+                        // rearm path. Windows owns the interrupt and IRET.
+                        if(!direct && cpuZero && !irqRecovered &&
+                           exdi::UserPrint::interruptedStep(address,snapshot,stop,after,read,idtr) &&
+                           !interruptPending && client.lastStopNotification().empty() &&
+                           !crash.latched && !prints.pendingBugCheck()){
+                            irqRecovered=true;
+                            resume.verified=false;
+                            resume.site=0;
+                            trace(L"User DbgPrint: verified interrupt entry during push, resuming guest handler");
+                            break;
+                        }
                         trace(L"User DbgPrint: unexpected step, returning control to WinDbg");
                         return expose();
                     }
                     // Each decoder above validates its own instruction and
                     // stack transition before sharing the RF state machine.
+                    irqRecovered=false;
                     resume.observe(address,snapshot,after,armed);
                     if(resume.verified && !reportedVerification){
                         reportedVerification=true;
