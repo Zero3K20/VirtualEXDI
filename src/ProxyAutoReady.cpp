@@ -471,10 +471,57 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
     }
 }
 
+// AMD64 uses an output-only client. No event subscription, startup
+// callbacks, symbol probes or execution-status changes during discovery.
+void pumpAmd64(unsigned slot,IDebugClient* client,IDebugControl* control){
+    exdi::KernelOutput output(slot,logResult);
+    if(!output.active()){
+        logResult("AMD64 KdPrint disabled by configuration");
+        return;
+    }
+    const auto start=GetTickCount64();
+    while(!output.joinAmd64()){
+        if(GetTickCount64()-start>=120000){
+            logResult("AMD64 KdPrint channel unavailable");
+            return;
+        }
+        Sleep(50);
+    }
+    logResult("AMD64 KdPrint channel connected");
+    auto lastActive=GetTickCount64();
+    while(output.polling()){
+        ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
+        if(control->GetExecutionStatus(&status)==S_OK && status!=DEBUG_STATUS_NO_DEBUGGEE){
+            lastActive=GetTickCount64();
+            output.pump(control,client);
+        }else{
+            if(GetTickCount64()-lastActive>=120000)break;
+            Sleep(50);
+            continue;
+        }
+        output.waitAmd64();
+    }
+    logResult("AMD64 KdPrint channel closed");
+}
+
+bool amd64Session(unsigned slot){
+    if(!slot)return false;
+    HANDLE mapping=OpenFileMappingW(FILE_MAP_READ,FALSE,exdi::routeName(slot).c_str());
+    if(!mapping)return false;
+    auto info=static_cast<const exdi::LaunchInfo*>(
+        MapViewOfFile(mapping,FILE_MAP_READ,0,0,sizeof(exdi::LaunchInfo)));
+    CloseHandle(mapping);
+    if(!info)return false;
+    const bool amd64=info->amd64==1 && info->route.matches(info->route.pid,info->route.birth);
+    UnmapViewOfFile(info);
+    return amd64;
+}
+
 DWORD WINAPI worker(void* context) {
     const ULONGLONG start=GetTickCount64();
     unsigned slot=0;
     if(eligibleHost(true,&slot))exdi::autoLog.select(slot);
+    const bool amd64=amd64Session(slot);
     HMODULE engine=nullptr;
     if (GetModuleHandleExW(0,L"dbgeng.dll",&engine)) {
         auto create=reinterpret_cast<decltype(&DebugCreate)>(GetProcAddress(engine,"DebugCreate"));
@@ -485,7 +532,8 @@ DWORD WINAPI worker(void* context) {
             IDebugControl* control=nullptr;
             hr=client->QueryInterface(__uuidof(IDebugControl),reinterpret_cast<void**>(&control));
             if (hr==S_OK && control) {
-                watch(client,control,start);
+                if(amd64)pumpAmd64(slot,client,control);
+                else watch(client,control,start);
                 control->Release();
             } else logResult("IDebugControl unavailable",hr);
             client->Release();

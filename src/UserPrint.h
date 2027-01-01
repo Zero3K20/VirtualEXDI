@@ -124,6 +124,47 @@ struct UserPrint {
         if(line.back()!='\n')line+='\n';
         return true;
     }
+    // A pending external interrupt can win the race with the single step
+    // of push eax. Accept only the untouched entry frame at the actual IDT
+    // target. Never infer an IRQ from a T05 or a kernel PC alone.
+    template<class Read,class Idtr>
+    static bool interruptedStep(uint32_t pc,const rsp::Registers& before,
+                                const std::string& stop,const rsp::Registers& after,
+                                Read read,Idtr idtr){
+        if(stop!="T05thread:01;" || pc<0x10000 || pc>=0x80000000u)return false;
+        for(auto key:{"eip","esp","cs","ss","eflags","eax","ebx","ecx","edx","esi","edi","ebp"})
+            if(!before.count(key) || !after.count(key) ||
+               before.at(key)>UINT32_MAX || after.at(key)>UINT32_MAX)return false;
+        for(auto key:{"eax","ebx","ecx","edx","esi","edi","ebp"})
+            if(before.at(key)!=after.at(key))return false;
+        const auto flags=static_cast<uint32_t>(before.at("eflags"));
+        const auto ip=static_cast<uint32_t>(after.at("eip"));
+        const auto sp=static_cast<uint32_t>(after.at("esp"));
+        // RF must survive in the return frame to avoid hitting Z1 twice.
+        // An interrupt gate clears IF and RF on entry. Reject TF, NT and VM.
+        constexpr uint32_t required=0x200u|0x10000u, forbidden=0x100u|0x4000u|0x20000u;
+        if(before.at("eip")!=pc || before.at("cs")!=0x1b || before.at("ss")!=0x23 ||
+           before.at("esp")<0x10004 || before.at("esp")>=0x80000000u ||
+           !rsp::validX86Flags(flags) || (flags&required)!=required || (flags&forbidden) ||
+           after.at("cs")!=8 || after.at("ss")!=0x10 ||
+           after.at("eflags")!=(flags&~required) ||
+           ip<0x80000000u || ip>UINT32_MAX-4 ||
+           sp<0x80000000u || sp>UINT32_MAX-19 || (sp&3))return false;
+        std::vector<uint8_t> bytes;
+        if(!read(sp,20,bytes) || bytes.size()!=20 || kd::read32(bytes,0)!=pc ||
+           kd::read32(bytes,4)!=0x1b || kd::read32(bytes,8)!=flags ||
+           kd::read32(bytes,12)!=before.at("esp") || kd::read32(bytes,16)!=0x23)return false;
+        // Win7 x86 KiUnexpectedInterrupt*Shadow starts with push imm32.
+        if(!read(ip,5,bytes) || bytes.size()!=5 || bytes[0]!=0x68)return false;
+        const auto vector=kd::read32(bytes,1);
+        if(vector<0x30 || vector>0xff)return false;
+        uint32_t base=0,limit=0;
+        if(!idtr(base,limit) || base<0x80000000u || limit>0xffff ||
+           limit<vector*8+7 || base>UINT32_MAX-limit)return false;
+        if(!read(base+vector*8,8,bytes) || bytes.size()!=8)return false;
+        return kd::read16(bytes,2)==8 && kd::read16(bytes,4)==0x8e00 &&
+               (kd::read16(bytes,0)|(uint32_t(kd::read16(bytes,6))<<16))==ip;
+    }
     static bool stepped(uint32_t pc,uint64_t sp,const std::string& stop,const rsp::Registers& r){
         return trap(stop) && r.count("eip") && r.at("eip")==uint64_t(pc)+1 &&
                r.count("esp") && r.at("esp")==sp-4;

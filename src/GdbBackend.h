@@ -13,9 +13,12 @@
 #include <thread>
 #include <chrono>
 #include <utility>
+#include <iterator>
 #include "PrintChannel.h"
 #include "AutoLog.h"
 #include "Watchpoints.h"
+#include "Amd64Context.h"
+#include "Amd64Print.h"
 #include "UserPrint.h"
 #include "LegacyPrint.h"
 #include "UserPrintDiscovery.h"
@@ -66,14 +69,18 @@ class GdbBackend {
     const unsigned slot;
     HANDLE routeHandle=nullptr;
     exdi::SessionRoute route{};
+    bool routeValid=false;
     bool loadRoute(){
         routeHandle=OpenFileMappingW(FILE_MAP_READ,FALSE,exdi::routeName(slot).c_str());
         if(!routeHandle)return false;
-        auto view=MapViewOfFile(routeHandle,FILE_MAP_READ,0,0,sizeof(route));
+        auto view=MapViewOfFile(routeHandle,FILE_MAP_READ,0,0,sizeof(exdi::LaunchInfo));
         if(!view)return false;
-        std::memcpy(&route,view,sizeof(route));
+        exdi::LaunchInfo info{};
+        std::memcpy(&info,view,sizeof(info));
+        route=info.route;
+        x64=info.amd64==1;
         UnmapViewOfFile(view);
-        return route.matches(route.pid,route.birth);
+        return info.amd64<=1 && route.matches(route.pid,route.birth);
     }
     bool routedPeer(DWORD pid) const {
         if(!slot)return true;
@@ -287,6 +294,72 @@ class GdbBackend {
     // Internal print stops stay in the same Run. Keep the scheduling
     // deadlines so a burst cannot cause one COM/KPCR scan per message.
     std::chrono::steady_clock::time_point nextCheck{},nextDescriptor{};
+    exdi::Amd64Print ring64;
+    exdi::PrintCursor cursor64;
+    uint64_t dataList64=0,kernel64=0;
+    bool reported64=false,failed64=false;
+
+    // Only the stopped server or the run worker owns RSP reads. Yield between
+    // chunks so a manual interrupt never waits for a whole ring transfer.
+    unsigned pollAmd64Print(){
+        if(!prints.ready())return 25;
+        auto read=[this](uint64_t address,void* dest,uint32_t size){
+            std::vector<uint8_t> data;
+            while(size){
+                std::lock_guard<std::mutex> guard(liveRead);
+                if(interruptPending || !client.lastStopNotification().empty())return false;
+                const uint32_t n=(std::min)(size,512u);
+                if(!client.readPrint(address,n,data) || data.size()!=n ||
+                   !client.lastStopNotification().empty())return false;
+                std::memcpy(dest,data.data(),n);
+                address+=n;
+                dest=static_cast<char*>(dest)+n;
+                size-=n;
+            }
+            return true;
+        };
+        if(!ring64.write){
+            if(!ring64.discover(dataList64,kernel64,read)){
+                if(!failed64)trace(L"AMD64 KdPrint: KDBG fields unavailable, retrying");
+                failed64=true;
+                return 1000;
+            }
+            traceAscii("AMD64 KdPrint: write field=0x"+rsp::hex(ring64.write));
+            failed64=false;
+        }
+        auto& cursor=cursor64;
+        std::string text;
+        bool lost=false;
+        if(!ring64.poll(read,cursor,text,lost)){
+            if(!failed64)trace(L"AMD64 KdPrint: unstable or unreadable ring, retrying");
+            failed64=true;
+            return 250;
+        }
+        if(failed64 || !cursorLogged64){
+            traceAscii("AMD64 KdPrint: base=0x"+rsp::hex(ring64.buffer)+
+                " size="+std::to_string(cursor.size)+" offset="+std::to_string(cursor.write-cursor.base)+
+                " wraps="+std::to_string(cursor.wraps));
+            cursorLogged64=true;
+        }
+        failed64=false;
+        if(text.empty() && !lost)return 50;
+        prints.send(cursor,text,lost);
+        if(!reported64 && !text.empty()){
+            traceAscii("AMD64 KdPrint published bytes="+std::to_string(text.size()));
+            reported64=true;
+        }
+        return 10;
+    }
+    bool cursorLogged64=false;
+    bool waitAmd64(std::string& stop){
+        unsigned delay=1;
+        while(dataList64 && !interruptPending && client.ok() &&
+              client.lastStopNotification().empty() && stream.idle(delay)){
+            try {delay=pollAmd64Print();}
+            catch(...){trace(L"AMD64 KdPrint polling stopped");break;}
+        }
+        return client.waitStop(stop);
+    }
     bool waitWithOutput(std::string& stop,exdi::PrintPoller& poller,rsp::PrintTiming& polling) {
         std::vector<uint8_t> scratch;
         auto read=[this,&scratch,&polling](uint32_t addr,void* dest,uint32_t n) {
@@ -489,8 +562,19 @@ class GdbBackend {
         std::map<std::string,std::string> debuggerRegisters;
         const HRESULT debuggerHr=withVmDebugger([&](IDispatch* debugger){
             debuggerRegisters.clear();
-            return x64?vboxapi::getRegisters(debugger,0,debuggerRegisters)
-                      :readX86Snapshot(debugger,debuggerRegisters,&lastPc);
+            if(!x64)return readX86Snapshot(debugger,debuggerRegisters,&lastPc);
+            const HRESULT hr=vboxapi::getRegisters(debugger,0,debuggerRegisters);
+            if(!debuggerRegisters.count("gs_base") || !debuggerRegisters.count("cs_attr") ||
+               !debuggerRegisters.count("tr_attr")){
+                std::string dump;
+                rsp::MonitorRegisters guest;
+                if(vboxapi::guestInfo(debugger,dump) &&
+                   rsp::parseGuestSnapshot(std::move(dump),guest,&lastPc,true)){
+                    debuggerRegisters.insert(guest.begin(),guest.end());
+                    return static_cast<HRESULT>(S_OK);
+                }
+            }
+            return hr;
         },true);
         if(SUCCEEDED(debuggerHr)){
             cachedMonitorRegisters.insert(debuggerRegisters.begin(),debuggerRegisters.end());
@@ -524,7 +608,10 @@ public:
         rsp::parseMonitorDword(regs,"gdtr_lim",limit);
         return kd::discoverRelocatedX86(read,version,bytes,pcr,fs,gdt,limit);
     }
-    explicit GdbBackend(unsigned id=0):slot(id){}
+    explicit GdbBackend(unsigned id=0):slot(id){
+        if(slot)routeValid=loadRoute();
+        else x64=env(L"EXDIVBOX_ARCH")==L"x64";
+    }
     HRESULT debugContext(exdi::DebugContext& context,bool write){
         HRESULT hr=ensure();
         if(FAILED(hr))return hr;
@@ -603,6 +690,26 @@ public:
             prints.deferDiscovery();
     }
     void beginDiscovery(){prints.beginDiscovery();}
+    void publishAmd64(uint64_t list,uint64_t base){
+        if(!slot || !list || !base || !x64)return;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running || dataList64)return;
+        const auto setting=env(L"EXDIVBOX_DEBUG_OUTPUT");
+        if(!_wcsicmp(setting.c_str(),L"off"))return;
+        if(!prints.connect(exdi::channelKey(slot,0),true)){
+            trace(L"Cannot create AMD64 KdPrint channel",HRESULT_FROM_WIN32(GetLastError()));
+            return;
+        }
+        dataList64=list;
+        kernel64=base;
+        prints.retireAttach();
+        prints.start({});
+        // Preserve boot output even if the first GO comes before the proxy
+        // has connected. The consumer joins without resetting this queue.
+        try {pollAmd64Print();}
+        catch(...){trace(L"AMD64 KdPrint initial sample unavailable");}
+        prints.beginDiscovery();
+    }
     void publishKernel(uint32_t base,uint32_t pcr){
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return;
@@ -624,17 +731,23 @@ public:
         if(attempted)return E_ABORT;attempted=true;
         auto arch=env(L"EXDIVBOX_ARCH"),layout=env(L"EXDIVBOX_REG_LAYOUT"),port=env(L"EXDIVBOX_PORT");
         if(slot){
-            if(!loadRoute() || !routedPeer(route.pid)){
+            if(!routeValid || !routedPeer(route.pid)){
                 trace(L"Missing or stale automatic VM route",E_ACCESSDENIED);
                 return E_ACCESSDENIED;
             }
+            arch=x64?L"x64":L"x86";
+            if(x64)layout=arch;
             port=std::to_wstring(route.port);
             traceAscii("Auto session "+std::to_string(slot)+" port="+std::to_string(route.port)+
                        " VM PID="+std::to_string(route.pid));
         }
         if(arch.empty())arch=L"x86";
         if(arch!=L"x86"&&arch!=L"x64"){trace(L"Set EXDIVBOX_ARCH=x86 or x64",E_INVALIDARG);return E_INVALIDARG;}
-        x64=arch==L"x64";if(layout.empty())layout=arch;if(layout!=L"x86"&&layout!=L"x64")return E_INVALIDARG;wire64=layout==L"x64";if(x64&&!wire64)return E_INVALIDARG;
+        if((arch==L"x64")!=x64)return E_INVALIDARG; // QI already selected the context ABI.
+        if(layout.empty())layout=arch;
+        if(layout!=L"x86"&&layout!=L"x64")return E_INVALIDARG;
+        wire64=layout==L"x64";
+        if(x64&&!wire64)return E_INVALIDARG;
         unsigned long p=1234;if(!port.empty()){wchar_t* end=nullptr;p=wcstoul(port.c_str(),&end,10);if(!end||*end||!p||p>65535)return E_INVALIDARG;}
         cacheEnabled=env(L"EXDIVBOX_CACHE")==L"1";
         client.enableTrace(env(L"EXDIVBOX_RSP_TRACE")==L"1");
@@ -696,6 +809,11 @@ public:
             traceAscii("Cannot decode g packet; hex digits="+std::to_string(g.size()));
             traceAscii(client.lastError());traceRspLog();stream.close();return E_FAIL;
         }
+        if(x64 && haveTargetDescription && std::none_of(targetRegisters.begin(),targetRegisters.end(),
+            [](const auto& info){return info.name=="rip" && info.bitsize==64;})){
+            trace(L"AMD64 attachment requires a 64-bit RIP",E_FAIL);
+            stream.close();return E_FAIL;
+        }
         if(regs.find("eflags")!=regs.end())regs["rflags"]=regs["eflags"];
         if(regs.find(x64?"rip":"eip")==regs.end()){
             trace(L"Instruction pointer missing from GDB register packet",E_FAIL);
@@ -733,6 +851,45 @@ public:
         }
         if(it==regs.end())return E_NOTIMPL;
         v=it->second;return S_OK;
+    }
+    HRESULT amd64Registers(rsp::Registers& result,bool extended){
+        HRESULT hr=ensure();
+        if(FAILED(hr))return hr;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if(!x64)return E_NOTIMPL;
+        result=regs;
+        if(extended || !regs.count("ss") || !regs.count("gs") || !regs.count("rax") || !regs.count("r15")){
+            loadMonitorRegistersLocked();
+            for(const auto& field:cachedMonitorRegisters){
+                uint64_t value=0;
+                if(rsp::parseMonitorQword(cachedMonitorRegisters,field.first,value))
+                    result.emplace(field.first,value);
+            }
+        }
+        // Partial g replies may contain only RIP. Recover missing scalar
+        // registers by their advertised numbers, never by a guessed order.
+        static constexpr const char* core[]={"rip","rsp","rbp","rax","rbx","rcx","rdx",
+            "rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15",
+            "eflags","rflags","cs","ss","gs","fs","ds","es"};
+        for(const auto& info:targetRegisters){
+            if(info.bitsize>64)continue;
+            const auto& key=info.name;
+            if(std::find(std::begin(core),std::end(core),key)==std::end(core) &&
+               !(extended && (key=="gs_base" || key=="kernel_gs_base")))continue;
+            // Include the halted COM snapshot in the unchanged-write filter.
+            // VBox can end the g packet at SS and omit DS, ES, FS and GS.
+            auto observed=result.find(key);
+            if(observed!=result.end()){
+                regs.emplace(key,observed->second);
+                continue;
+            }
+            uint64_t value=0;
+            if(client.readRegister(info.regnum,info.bitsize,value))
+                regs[key]=result[key]=value;
+        }
+        if(!result.count("eflags") && result.count("rflags"))result["eflags"]=result.at("rflags");
+        return S_OK;
     }
     HRESULT regGroup(const char* const* keys,size_t count,DWORD* values){
         if(!keys||!count||!values)return E_INVALIDARG;
@@ -801,8 +958,16 @@ public:
         // than from an assumed i386 register ordering.
         for(size_t i=0;i<count;i++){
             if(!keys[i]||!*keys[i])return E_INVALIDARG;
-            const auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
+            if(x64 && std::strcmp(keys[i],"rip")==0 && exdi::narrowedKernelRip(lastPc,values[i])){
+                traceAscii("Rejected truncated AMD64 RIP 0x"+rsp::hex(lastPc)+" -> 0x"+
+                           rsp::hex(values[i]),E_INVALIDARG);
+                return E_INVALIDARG;
+            }
+            auto info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
                 [keys,i](const rsp::RegisterInfo& item){return item.name==keys[i];});
+            if(x64 && info==targetRegisters.end() && !std::strcmp(keys[i],"eflags"))
+                info=std::find_if(targetRegisters.begin(),targetRegisters.end(),
+                    [](const auto& item){return item.name=="rflags";});
             if(info==targetRegisters.end()){
                 traceAscii(std::string("RSP register write is unsupported: target.xml does not advertise ")+keys[i],E_NOTIMPL);
                 return E_NOTIMPL;
@@ -815,7 +980,7 @@ public:
                 return E_INVALIDARG;
             for(const auto& previous:pending)
                 if(previous.info->regnum==info->regnum)return E_INVALIDARG;
-            pending.push_back({&*info,keys[i],values[i]});
+            pending.push_back({&*info,info->name.c_str(),values[i]});
         }
 
         *registersWritten=rsp::discardUnchanged(pending,regs);
@@ -845,7 +1010,7 @@ public:
                 [&](const rsp::PendingRegister& item,uint64_t& observed){
                     const bool read=client.readRegister(item.info->regnum,item.info->bitsize,observed);
                     traceRspLog();
-                    if(read && item.info->name=="eip")lastPc=observed;
+                    if(read && (item.info->name=="eip" || item.info->name=="rip"))lastPc=observed;
                     if(!read || observed!=item.value)
                         traceAscii("Register verification failed: "+item.info->name,
                                    HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
@@ -893,7 +1058,7 @@ public:
         HRESULT hr=ensure();if(FAILED(hr))return hr;
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
-        bool read=client.read(address,length,data);
+        bool read=x64?client.readDiscovery(address,length,data):client.read(address,length,data);
         traceRspLog();
         if(!read){
             traceAscii("RSP raw memory read failed at 0x"+rsp::hex(address)+
@@ -1026,11 +1191,12 @@ public:
     // Only the run worker handles internal stops. Drop the execute breakpoint
     // before exposing any stop to WinDbg, including Ctrl+Break and failed steps.
     bool waitForDebuggerStop(std::string& stop){
+        if(x64)return waitAmd64(stop);
         exdi::PrintPoller poller;
         poller.pcr=guestPcr;
         using Clock=std::chrono::steady_clock;
         Clock::duration captureTime{},registerTime{},decodeTime{},stepTime{},resumeTime{};
-        bool reportedVerification=false;
+        bool reportedVerification=false,irqRecovered=false;
         unsigned captures=0,fast=0;
         exdi::LegacyResume resume;
         // Keep the COM reference in this worker's apartment. The temporary
@@ -1185,6 +1351,7 @@ public:
             }else{
                 rsp::Registers after;
                 for(;;){
+                    const bool cpuZero=stop=="T05thread:01;";
                     if(!client.request("s",stop))return false;
                     if(!exdi::UserPrint::trap(stop) || FAILED(refreshStoppedRegisters(after)) ||
                        !client.lastStopNotification().empty() || interruptPending)return expose();
@@ -1200,11 +1367,34 @@ public:
                     }
                     if(!(direct?legacy.stepped(snapshot.at("esp"),after):
                                 exdi::UserPrint::stepped(address,snapshot.at("esp"),stop,after))){
+                        auto idtr=[&](uint32_t& base,uint32_t& limit){
+                            rsp::MonitorRegisters current;
+                            if(interruptPending || !client.lastStopNotification().empty())return false;
+                            const auto hr=withVmDebugger([&](IDispatch* dbg){
+                                return readX86Snapshot(dbg,current);
+                            },true);
+                            return SUCCEEDED(hr) && rsp::parseMonitorDword(current,"idtr_base",base) &&
+                                   rsp::parseMonitorDword(current,"idtr_lim",limit);
+                        };
+                        // Only one recovery until a push actually completes.
+                        // Resume at the IRQ entry through the usual guarded
+                        // rearm path. Windows owns the interrupt and IRET.
+                        if(!direct && cpuZero && !irqRecovered &&
+                           exdi::UserPrint::interruptedStep(address,snapshot,stop,after,read,idtr) &&
+                           !interruptPending && client.lastStopNotification().empty() &&
+                           !crash.latched && !prints.pendingBugCheck()){
+                            irqRecovered=true;
+                            resume.verified=false;
+                            resume.site=0;
+                            trace(L"User DbgPrint: verified interrupt entry during push, resuming guest handler");
+                            break;
+                        }
                         trace(L"User DbgPrint: unexpected step, returning control to WinDbg");
                         return expose();
                     }
                     // Each decoder above validates its own instruction and
                     // stack transition before sharing the RF state machine.
+                    irqRecovered=false;
                     resume.observe(address,snapshot,after,armed);
                     if(resume.verified && !reportedVerification){
                         reportedVerification=true;
