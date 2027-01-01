@@ -51,6 +51,46 @@ static std::string littleHex(uint64_t value, size_t bytes) {
     return out;
 }
 
+static void testPrintInterrupt(){
+    // ROSBE trace: return to the unexecuted ntdll push via vector A2.
+    constexpr uint32_t pc=0x76e14dc6,handler=0x83544bc0,sp=0x80b95fec,idt=0x81234000;
+    rsp::Registers before={{"eip",pc},{"esp",0x2bd8a4},{"cs",0x1b},{"ss",0x23},
+        {"eflags",0x210206},{"eax",1},{"ebx",2},{"ecx",3},{"edx",4},{"esi",5},{"edi",6},{"ebp",7}};
+    auto after=before;
+    after["eip"]=handler; after["esp"]=sp; after["cs"]=8; after["ss"]=16;
+    after["eflags"]=0x200006;
+    std::vector<uint8_t> frame={0xc6,0x4d,0xe1,0x76,0x1b,0,0,0,6,2,0x21,0,
+                                0xa4,0xd8,0x2b,0,0x23,0,0,0};
+    std::vector<uint8_t> code={0x68,0xa2,0,0,0},gate={0xc0,0x4b,8,0,0,0x8e,0x54,0x83};
+    auto read=[&](uint32_t address,uint32_t n,std::vector<uint8_t>& out){
+        if(address==sp)out=frame;
+        else if(address==handler)out=code;
+        else if(address==idt+8*0xa2)out=gate;
+        else return false;
+        return out.size()<=n;
+    };
+    bool available=true;
+    uint32_t limit=0x7ff;
+    auto idtr=[&](uint32_t& base,uint32_t& bound){base=idt; bound=limit; return available;};
+    auto recover=[&](const std::string& stop="T05thread:01;"){
+        return exdi::UserPrint::interruptedStep(pc,before,stop,after,read,idtr);
+    };
+    CHECK(recover());
+    for(auto stop:{"S02","T05","T05thread:02;","T05thread:01;swbreak:;","T05thread:01;watch:1;"})
+        CHECK(!recover(stop));
+    for(auto& reg:after){reg.second^=1; CHECK(!recover()); reg.second^=1;}
+    for(auto bytes:{&frame,&gate,&code}){
+        for(auto& b:*bytes){b^=1; CHECK(!recover()); b^=1;}
+        auto last=bytes->back(); bytes->pop_back(); CHECK(!recover()); bytes->push_back(last);
+    }
+    available=false; CHECK(!recover()); available=true;
+    limit=0x50f; CHECK(!recover()); limit=0x7ff;
+    code[0]=0xcc; CHECK(!recover()); code[0]=0x68;
+    before["eflags"]^=0x10000; frame[10]^=1; CHECK(!recover());
+    before["eflags"]^=0x10000; frame[10]^=1;
+    after.erase("esp"); CHECK(!recover());
+}
+
 static void testAmd64Print(){
     constexpr uint64_t nt=0xfffff80766600000ULL,list=nt+4096,kdbg=nt+8192,
         write=nt+12288,wraps=write+8,base=write+16,size=write+24,
@@ -293,6 +333,7 @@ static void testKd64(){
 
 int main() {
     try {
+        testPrintInterrupt();
         testAmd64Print();
         testKd64();
         {

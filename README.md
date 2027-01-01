@@ -354,8 +354,13 @@ This is specific to the observed build 7601 x86 code pattern. It requires
 a working VirtualBox Z1 execute breakpoint and instruction step. Each hit
 pauses the VM, validates the instruction and stack record, forwards up to
 511 message bytes and steps the push before continuing. A busy proxy can
-drop a message, reported in the server log. An unexpected stop or failed
-step is handed to WinDbg. A rejected Z1 while stopped disables capture
+drop a message, reported in the server log. An external interrupt may arrive before the push executes.
+For CPU 0, the server checks the saved user frame, flags, unchanged registers
+and the interrupt vector against the current IDT. A verified interrupt logs
+`User DbgPrint: verified interrupt entry during push` and continues at the
+guest handler. Windows returns to the push with RF set. A second interrupted
+step before a successful push, an unverified stop or a manual break returns
+control to WinDbg. A rejected Z1 while stopped disables capture
 for that address until rediscovery after a reboot or a new session.
 The probe stays inactive while EXDI data watchpoints are armed. This does
 not capture every OutputDebugString implementation, stdout or application
