@@ -267,17 +267,28 @@ public:
     LONG pendingWatch() const { return channel.pendingWatch(); }
     void acknowledgeWatch() { channel.signalWatch(false); }
     bool pendingKernelStop() const {return channel.pendingKernelStop();}
+    bool kernelNeedsInterrupt() const {return needsInterrupt(channel.kernelNotice());}
     void reportKernelStop(IDebugControl* control){
-        const auto text=channel.kernelStopText();
+        const auto notice=channel.kernelNotice();
+        auto text=channel.kernelStopText();
         if(text.empty())return;
+        // A generic DbgBreakPoint can be part of a bugcheck. Query only
+        // after WinDbg has stopped, including on AMD64 guests.
+        if(notice==StopNotice::Kernel){
+            ULONG code=0;
+            ULONG64 args[4]{};
+            if(control->ReadBugCheckData(&code,&args[0],&args[1],&args[2],&args[3])==S_OK && code)
+                text=bugCheckBanner(code,args,control->IsPointer64Bit()==S_OK)+"\n"+text;
+        }
         if(FAILED(control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
                                            "%s\n",text.c_str())))return;
         channel.signalKernelStop({});
+        if(notice==StopNotice::Manual)return;
         // Use only a fixed command, never interpret text from guest memory.
         ULONG status=0;
         if(control->GetExecutionStatus(&status)==S_OK && status==DEBUG_STATUS_BREAK)
         {
-            if(text.find("[ExdiVBox] Kernel assertion (INT 2C) at ")==0){
+            if(notice==StopNotice::InlineAssert){
                 control->Execute(DEBUG_OUTCTL_ALL_CLIENTS,"ln @$ip",DEBUG_EXECUTE_NOT_LOGGED);
                 if(control->GetExecutionStatus(&status)!=S_OK || status!=DEBUG_STATUS_BREAK)return;
             }

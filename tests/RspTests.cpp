@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/StopMessages.h"
 #include "../src/KernelStops.h"
 #include "../src/KdAmd64.h"
 #include "../src/Amd64Print.h"
@@ -50,6 +51,21 @@ static std::string littleHex(uint64_t value, size_t bytes) {
         out.push_back(digits[b & 15]);
     }
     return out;
+}
+
+static void testStopMessages(){
+    using namespace exdi;
+    CHECK(!needsInterrupt(StopNotice::Manual) && !needsInterrupt(StopNotice::BugCheck));
+    CHECK(!needsInterrupt(StopNotice::None) && needsInterrupt(StopNotice::Kernel));
+    CHECK(needsInterrupt(StopNotice::Assert) && needsInterrupt(StopNotice::InlineAssert));
+    const std::string manual=manualBreakBanner;
+    CHECK(manual.size()<1200 && manual.find("THIS IS NOT A BUG OR A SYSTEM CRASH")!=std::string::npos);
+    CHECK(manual.find("CTRL+BREAK")!=std::string::npos && manual.find("type g")!=std::string::npos);
+    const uint32_t words[]={0x7e,0xc0000005,0x80401234,0,1};
+    CHECK(bugCheckBanner(words)=="\n*** Fatal System Error: 0x0000007E\n"
+          "                       (0xC0000005, 0x80401234, 0x00000000, 0x00000001)");
+    const uint64_t args[]={0xfffff80218600000ULL,0,1,2};
+    CHECK(bugCheckBanner(1,args,true).find("0xFFFFF80218600000")!=std::string::npos);
 }
 
 static void testInlineAssertion(){
@@ -475,6 +491,7 @@ static void testKd64(){
 
 int main() {
     try {
+        testStopMessages();
         testInlineAssertion();
         testKernelStops();
         testPrintInterrupt();
@@ -1238,6 +1255,11 @@ int main() {
             CHECK(!proxy.takeSymbols());
             server.requestSymbols(true);
             CHECK(proxy.takeSymbols());
+            server.signalKernelStop(exdi::manualBreakBanner,exdi::StopNotice::Manual);
+            CHECK(proxy.kernelNotice()==exdi::StopNotice::Manual);
+            CHECK(proxy.kernelStopText()==exdi::manualBreakBanner);
+            proxy.signalKernelStop({});
+            CHECK(server.kernelNotice()==exdi::StopNotice::None);
             server.signalKernelStop("nt!RtlAssert %s");
             CHECK(proxy.pendingKernelStop() && proxy.kernelStopText()=="nt!RtlAssert %s");
             proxy.signalKernelStop({});

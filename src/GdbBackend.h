@@ -785,6 +785,7 @@ public:
             if(crashStop.valid()){
                 prints.retireAttach();
                 prints.publishContext(crashStop.context,crashStop.contextIp);
+                prints.signalKernelStop(exdi::bugCheckBanner(crashStop.words),exdi::StopNotice::BugCheck);
             }
         }
         // .reload itself can issue VDKG. Only arm on first discovery.
@@ -895,7 +896,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.63: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.64: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -1607,6 +1608,7 @@ public:
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
                 std::string kernelMessage;
+                auto notice=exdi::StopNotice::Kernel;
                 exdi::AssertionFrame assertion;
                 uint64_t handlerPc=0;
                 if(stopped && kernelStops.active()){
@@ -1620,18 +1622,20 @@ public:
                             if(which==exdi::KernelStops::assertion){
                                 assertion=exdi::AssertionFrame::recover(x64,freshRegisters,read);
                                 if(assertion.pc){
-                                    kernelMessage="[ExdiVBox] Kernel assertion (INT 2C) at 0x"+
+                                    kernelMessage="*** Assertion failed (INT 2C) at 0x"+
                                         rsp::hex(assertion.pc)+" saved SP=0x"+rsp::hex(assertion.sp)+
                                         " handler=0x"+rsp::hex(ip->second);
                                     auto view=freshRegisters;
                                     assertion.apply(x64,view);
                                     handlerPc=ip->second;
                                     freshRegisters.swap(view);
+                                    notice=exdi::StopNotice::InlineAssert;
                                 }else{
                                     kernelMessage="[ExdiVBox] INT 2C entry, unverified kernel frame. Showing live handler.";
                                 }
                             }else{
                                 kernelMessage=exdi::KernelStops::describe(which,x64,freshRegisters,read);
+                                if(which==0)notice=exdi::StopNotice::Assert;
                             }
                             traceAscii(kernelMessage);
                         }catch(...){kernelMessage="[ExdiVBox] Kernel breakpoint (details unavailable)";}
@@ -1694,7 +1698,12 @@ public:
                     if(stopped){
                         prints.publishContext(record.context,record.contextIp);
                         prints.requestSymbols(reloadReady);
-                        if(kernelBreak)prints.signalKernelStop(kernelMessage);
+                        if(record.valid())
+                            prints.signalKernelStop(exdi::bugCheckBanner(record.words),exdi::StopNotice::BugCheck);
+                        else if(kernelBreak)
+                            prints.signalKernelStop(kernelMessage,notice);
+                        else if(userStopRequested && !watchStop && !closingPrint && !crash.latched)
+                            prints.signalKernelStop(exdi::manualBreakBanner,exdi::StopNotice::Manual);
                     }
                 }
                 stateChanged.notify_all();

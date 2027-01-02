@@ -1,5 +1,6 @@
 #pragma once
 #include "KernelPrint.h"
+#include "StopMessages.h"
 #include "ProxyStartup.h"
 #include <windows.h>
 #include <cwchar>
@@ -169,19 +170,20 @@ public:
             &box->savedContext,0,static_cast<LONG>(address)))==address;
     }
     // Separate from both print queues. Publish only after the CPU stops.
-    void signalKernelStop(const std::string& text){
+    void signalKernelStop(const std::string& text,StopNotice notice=StopNotice::Kernel){
         if(!box)return;
         InterlockedExchange(&box->kernelStop,0);
         if(text.empty())return;
         const size_t n=(std::min)(text.size(),sizeof(box->stopText)-1);
         std::memcpy(box->stopText,text.data(),n);
         box->stopText[n]=0;
-        InterlockedExchange(&box->kernelStop,1);
+        InterlockedExchange(&box->kernelStop,static_cast<LONG>(notice));
         notify();
     }
-    bool pendingKernelStop() const {
-        return box && InterlockedCompareExchange(&box->kernelStop,0,0)==1;
+    StopNotice kernelNotice() const {
+        return box?static_cast<StopNotice>(InterlockedCompareExchange(&box->kernelStop,0,0)):StopNotice::None;
     }
+    bool pendingKernelStop() const {return kernelNotice()!=StopNotice::None;}
     std::string kernelStopText() const {
         if(!pendingKernelStop())return {};
         return std::string(box->stopText,strnlen_s(box->stopText,sizeof(box->stopText)));

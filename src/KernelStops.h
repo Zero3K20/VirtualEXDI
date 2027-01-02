@@ -199,7 +199,7 @@ struct KernelStops {
             }
             return value.empty()?std::string("<unavailable>"):value+"...";
         };
-        text+="\nAssertion failed: "+stringAt(expression)+"\nFile: "+stringAt(file);
+        text+="\n*** Assertion failed: "+stringAt(expression)+"\nFile: "+stringAt(file);
         if(args)text+="  Line: "+std::to_string(static_cast<uint32_t>(line));
         return text;
     }

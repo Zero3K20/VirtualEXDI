@@ -375,7 +375,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             identified=output.identifyDebugger();
             if (!identified && elapsed>=exdi::ProxyStartup::timeoutMs) identified=true;
         }
-        const bool kernelHit=output.pendingKernelStop();
+        const bool kernelHit=output.kernelNeedsInterrupt();
         const auto watchHit=output.pendingWatch();
         if (!watchHit && !kernelHit)watchRetry=0;
         if (watchHit && status==DEBUG_STATUS_BREAK) {
@@ -497,7 +497,7 @@ void pumpAmd64(unsigned slot,IDebugClient* client,IDebugControl* control){
                 if(status==DEBUG_STATUS_BREAK){
                     output.reportKernelStop(control);
                     nextBreak=0;
-                }else if((status==DEBUG_STATUS_GO || status==DEBUG_STATUS_GO_HANDLED ||
+                }else if(output.kernelNeedsInterrupt() && (status==DEBUG_STATUS_GO || status==DEBUG_STATUS_GO_HANDLED ||
                           status==DEBUG_STATUS_GO_NOT_HANDLED) && lastActive>=nextBreak){
                     logResult("AMD64 kernel breakpoint requested WinDbg break",
                               control->SetInterrupt(DEBUG_INTERRUPT_ACTIVE));
