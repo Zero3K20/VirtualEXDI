@@ -1,4 +1,5 @@
 #include "Rsp.h"
+#include "../src/KernelStops.h"
 #include "../src/KdAmd64.h"
 #include "../src/Amd64Print.h"
 #include <map>
@@ -49,6 +50,82 @@ static std::string littleHex(uint64_t value, size_t bytes) {
         out.push_back(digits[b & 15]);
     }
     return out;
+}
+
+static void testKernelStops(){
+    using K=exdi::KernelStops;
+    using Bytes=K::Bytes;
+    for(bool wide:{false,true}){
+        const uint64_t base=wide?0xfffff80180000000ULL:0x83451000u;
+        Bytes image(0x5000);
+        auto put=[&](size_t off,uint64_t value,unsigned n=4){
+            for(unsigned i=0;i<n;++i)image.at(off+i)=static_cast<uint8_t>(value>>(8*i));
+        };
+        auto str=[&](size_t off,const char* s){std::memcpy(image.data()+off,s,std::strlen(s)+1);};
+        auto read=[&](uint64_t addr,uint32_t n,Bytes& out){
+            if(addr<base || addr-base>image.size() || n>image.size()-(addr-base))return false;
+            const auto k=static_cast<size_t>(addr-base);
+            out.assign(image.data()+k,image.data()+k+n);
+            return true;
+        };
+        constexpr unsigned pe=0x100;
+        const unsigned opt=wide?240:224,section=pe+24+opt,dir=pe+(wide?136:120);
+        put(0,0x5a4d,2);put(60,pe);put(pe,0x4550);put(pe+4,wide?0x8664:0x14c,2);
+        put(pe+6,1,2);put(pe+20,opt,2);put(pe+24,wide?0x20b:0x10b,2);
+        put(pe+80,image.size());put(dir-4,16);put(dir,0x1000);put(dir+4,0x500);
+        put(section+8,0x1000);put(section+12,0x2000);put(section+36,0x60000020);
+        put(0x1014,3);put(0x1018,3);put(0x101c,0x1100);put(0x1020,0x1120);put(0x1024,0x1140);
+        for(unsigned i=0;i<3;++i){
+            put(0x1100+4*i,0x2000+16*i);
+            put(0x1120+4*i,0x1200+32*i);put(0x1140+2*i,(i+1)%3,2);
+            str(0x1200+32*i,K::names[(i+1)%3]);
+        }
+        K k;
+        CHECK(!k.discover(base,!wide,read));
+        put(0x1018,UINT32_MAX);CHECK(!k.discover(base,wide,read));put(0x1018,3);
+        put(section+36,0x40000040);CHECK(!k.discover(base,wide,read));put(section+36,0x60000020);
+        put(0x1100,0x1234);CHECK(k.discover(base,wide,read) && !k.sites[0].pc);
+        put(0x1100,0x2000);CHECK(k.discover(base,wide,read));
+        struct Stub {
+            std::string stop,reject;
+            std::vector<std::string> sent;
+            const std::string& lastStopNotification()const{return stop;}
+            bool request(const std::string& cmd,std::string& result){
+                sent.push_back(cmd);result=cmd==reject?"E01":"OK";return true;
+            }
+        } stub;
+        CHECK(k.change(stub,true) && k.active() && stub.sent.size()==3);
+        for(unsigned i=0;i<3;++i){
+            const auto pc=base+0x2000+16*i;
+            CHECK(k.hit(pc)==static_cast<int>(i) && k.hit(pc+1)==-1);
+            CHECK(stub.sent[i]=="Z1,"+rsp::hex(pc)+",1");
+        }
+        stub.reject="z1,"+rsp::hex(base+0x2000)+",1";
+        CHECK(!k.change(stub,false) && k.active() && k.hit(base+0x2000)==0);
+        stub.reject.clear(); CHECK(k.change(stub,false) && !k.active());
+        CHECK(k.change(stub,true,base+0x2000) && k.hit(base+0x2000)<0);
+        CHECK(k.change(stub,false));
+        stub.reject="Z1,"+rsp::hex(base+0x2010)+",1";
+        CHECK(!k.change(stub,true) && k.hit(base+0x2010)<0 && k.hit(base+0x2000)==0);
+        CHECK(k.change(stub,false));
+        stub.stop="S02";CHECK(!k.change(stub,true) && !k.active());
+        str(0x3200,"Extent != NULL %s");str(0x3400,"udfs\\cow.c");
+        put(0x3000,base+0x2600,wide?8:4);
+        rsp::Registers regs;
+        if(wide){
+            regs={{"rsp",base+0x3000},{"rcx",base+0x3200},{"rdx",base+0x3400},{"r8",425}};
+        }else{
+            regs={{"esp",base+0x3000}};
+            put(0x3004,base+0x3200);put(0x3008,base+0x3400);put(0x300c,425);
+        }
+        auto message=K::describe(0,wide,regs,read);
+        CHECK(message.find("Extent != NULL %s")!=std::string::npos);
+        CHECK(message.find("udfs\\cow.c  Line: 425")!=std::string::npos);
+        CHECK(message.find("caller=0x"+rsp::hex(base+0x2600))!=std::string::npos);
+        CHECK(K::describe(1,wide,regs,read).find("nt!DbgBreakPoint ")!=std::string::npos);
+        CHECK(K::describe(2,wide,regs,read).find("nt!DbgBreakPointWithStatus ")!=std::string::npos);
+        CHECK(K::describe(0,wide,{},read).find("<unavailable>")!=std::string::npos);
+    }
 }
 
 static void testPrintInterrupt(){
@@ -333,6 +410,7 @@ static void testKd64(){
 
 int main() {
     try {
+        testKernelStops();
         testPrintInterrupt();
         testAmd64Print();
         testKd64();
@@ -1094,6 +1172,10 @@ int main() {
             CHECK(!proxy.takeSymbols());
             server.requestSymbols(true);
             CHECK(proxy.takeSymbols());
+            server.signalKernelStop("nt!RtlAssert %s");
+            CHECK(proxy.pendingKernelStop() && proxy.kernelStopText()=="nt!RtlAssert %s");
+            proxy.signalKernelStop({});
+            CHECK(!server.pendingKernelStop());
             server.signalWatch(true);
             CHECK(proxy.pendingWatch()==1 && !proxy.pendingBugCheck());
             server.signalWatch(true,true);

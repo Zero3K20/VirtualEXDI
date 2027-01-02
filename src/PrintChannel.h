@@ -23,6 +23,8 @@ class PrintChannel {
         volatile LONG resumePath; // diagnostic only, never controls execution
         volatile LONG debuggerPid; // WinDbg claims this connection once
         volatile LONG bugCheck,watchStop;
+        volatile LONG kernelStop;
+        char stopText[1200];
         volatile LONG reloadSymbols;
         volatile LONG savedContext, savedIp;
         volatile LONG discovery;
@@ -60,7 +62,7 @@ public:
     bool connect(unsigned port,bool server) {
         if (box) return true;
         wchar_t name[80];
-        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v16.%u",port);
+        swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v17.%u",port);
         if (server) {
             handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Box),name);
             if (handle && GetLastError()==ERROR_ALREADY_EXISTS) {
@@ -75,7 +77,7 @@ public:
         if(box){
             // The mapping is authoritative. This auto-reset event is only a
             // wakeup hint and can coalesce multiple publications.
-            swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v16.Data.%u",port);
+            swprintf_s(name,L"Local\\ExdiVBox.KdPrint.v17.Data.%u",port);
             published=CreateEventW(nullptr,FALSE,FALSE,name);
         }
         return box!=nullptr;
@@ -165,6 +167,24 @@ public:
     bool claimContext(uint32_t address) {
         return box && address && static_cast<uint32_t>(InterlockedCompareExchange(
             &box->savedContext,0,static_cast<LONG>(address)))==address;
+    }
+    // Separate from both print queues. Publish only after the CPU stops.
+    void signalKernelStop(const std::string& text){
+        if(!box)return;
+        InterlockedExchange(&box->kernelStop,0);
+        if(text.empty())return;
+        const size_t n=(std::min)(text.size(),sizeof(box->stopText)-1);
+        std::memcpy(box->stopText,text.data(),n);
+        box->stopText[n]=0;
+        InterlockedExchange(&box->kernelStop,1);
+        notify();
+    }
+    bool pendingKernelStop() const {
+        return box && InterlockedCompareExchange(&box->kernelStop,0,0)==1;
+    }
+    std::string kernelStopText() const {
+        if(!pendingKernelStop())return {};
+        return std::string(box->stopText,strnlen_s(box->stopText,sizeof(box->stopText)));
     }
     void signalWatch(bool hit,bool inferred=false) {
         if(box)InterlockedExchange(&box->watchStop,hit?(inferred?2:1):0);

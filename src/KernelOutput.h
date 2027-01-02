@@ -226,7 +226,7 @@ public:
     }
     // The AMD64 producer initializes its own queue while halted.
     bool joinAmd64(){
-        if(!active() || live() || !identifyDebugger())return false;
+        if(!identifyDebugger())return false;
         streaming=true;
         return true;
     }
@@ -266,6 +266,21 @@ public:
     bool claimContext(uint32_t address) { return channel.claimContext(address); }
     LONG pendingWatch() const { return channel.pendingWatch(); }
     void acknowledgeWatch() { channel.signalWatch(false); }
+    bool pendingKernelStop() const {return channel.pendingKernelStop();}
+    void reportKernelStop(IDebugControl* control){
+        const auto text=channel.kernelStopText();
+        if(text.empty())return;
+        if(FAILED(control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
+                                           "%s\n",text.c_str())))return;
+        channel.signalKernelStop({});
+        // Use only a fixed command, never interpret text from guest memory.
+        ULONG status=0;
+        if(control->GetExecutionStatus(&status)==S_OK && status==DEBUG_STATUS_BREAK)
+        {
+            const HRESULT hr=control->Execute(DEBUG_OUTCTL_ALL_CLIENTS,"kv",DEBUG_EXECUTE_NOT_LOGGED);
+            if(diagnostic)diagnostic("Kernel breakpoint stack trace",hr);
+        }
+    }
     uint32_t pendingBugCheck() const { return channel.pendingBugCheck(); }
     void acknowledgeBugCheck() { channel.signalBugCheck(0); }
     bool polling() const { return streaming; }

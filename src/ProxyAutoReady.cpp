@@ -375,8 +375,9 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             identified=output.identifyDebugger();
             if (!identified && elapsed>=exdi::ProxyStartup::timeoutMs) identified=true;
         }
+        const bool kernelHit=output.pendingKernelStop();
         const auto watchHit=output.pendingWatch();
-        if (!watchHit)watchRetry=0;
+        if (!watchHit && !kernelHit)watchRetry=0;
         if (watchHit && status==DEBUG_STATUS_BREAK) {
             const char* message=watchHit==2?
                 "[ExdiVBox] Possible data breakpoint (generic VirtualBox trap). Check DR6 and ub @eip.\n":
@@ -384,12 +385,12 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             if(control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"%s",message)==S_OK)
                 output.acknowledgeWatch();
         }
-        if (((watchHit && elapsed>=watchRetry) || output.pendingBugCheck()) && (status==DEBUG_STATUS_GO ||
+        if ((((watchHit || kernelHit) && elapsed>=watchRetry) || output.pendingBugCheck()) && (status==DEBUG_STATUS_GO ||
             status==DEBUG_STATUS_GO_HANDLED || status==DEBUG_STATUS_GO_NOT_HANDLED)) {
             const HRESULT interrupt=control->SetInterrupt(DEBUG_INTERRUPT_ACTIVE);
-            logResult(watchHit?"Data breakpoint requested WinDbg break":"KiBugCheckData requested WinDbg break",interrupt);
+            logResult(kernelHit?"Kernel breakpoint requested WinDbg break":watchHit?"Data breakpoint requested WinDbg break":"KiBugCheckData requested WinDbg break",interrupt);
             // SetInterrupt accepts a request. Wait for an actual break before acknowledgement.
-            if(watchHit)watchRetry=elapsed+1000;
+            if(watchHit || kernelHit)watchRetry=elapsed+1000;
             else if(interrupt==S_OK)output.acknowledgeBugCheck();
         }
         output.pump(control,client);
@@ -428,6 +429,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
             if(events->ended || control->GetExecutionStatus(&status)!=S_OK ||
                status!=DEBUG_STATUS_BREAK)continue;
         }
+        if(stopped && !startup && output.pendingKernelStop())output.reportKernelStop(control);
         if(stopped && !startup && output.kernelBase() && output.pendingContext() &&
            matchingTarget(client,control))announceCrashContext(control,output);
         const bool inspect=stopped && (events->pendingBreak || !wasStopped);
@@ -475,10 +477,7 @@ void watch(IDebugClient* client, IDebugControl* control, ULONGLONG start) {
 // callbacks, symbol probes or execution-status changes during discovery.
 void pumpAmd64(unsigned slot,IDebugClient* client,IDebugControl* control){
     exdi::KernelOutput output(slot,logResult);
-    if(!output.active()){
-        logResult("AMD64 KdPrint disabled by configuration");
-        return;
-    }
+    if(!output.active())logResult("AMD64 KdPrint disabled, monitoring kernel stops only");
     const auto start=GetTickCount64();
     while(!output.joinAmd64()){
         if(GetTickCount64()-start>=120000){
@@ -489,11 +488,23 @@ void pumpAmd64(unsigned slot,IDebugClient* client,IDebugControl* control){
     }
     logResult("AMD64 KdPrint channel connected");
     auto lastActive=GetTickCount64();
+    ULONGLONG nextBreak=0;
     while(output.polling()){
         ULONG status=DEBUG_STATUS_NO_DEBUGGEE;
         if(control->GetExecutionStatus(&status)==S_OK && status!=DEBUG_STATUS_NO_DEBUGGEE){
             lastActive=GetTickCount64();
-            output.pump(control,client);
+            if(output.pendingKernelStop()){
+                if(status==DEBUG_STATUS_BREAK){
+                    output.reportKernelStop(control);
+                    nextBreak=0;
+                }else if((status==DEBUG_STATUS_GO || status==DEBUG_STATUS_GO_HANDLED ||
+                          status==DEBUG_STATUS_GO_NOT_HANDLED) && lastActive>=nextBreak){
+                    logResult("AMD64 kernel breakpoint requested WinDbg break",
+                              control->SetInterrupt(DEBUG_INTERRUPT_ACTIVE));
+                    nextBreak=lastActive+1000;
+                }
+            }
+            if(output.active())output.pump(control,client);
         }else{
             if(GetTickCount64()-lastActive>=120000)break;
             Sleep(50);
