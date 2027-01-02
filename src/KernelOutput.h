@@ -141,18 +141,25 @@ class KernelOutput {
         auto reader=[this,mem](uint32_t address,void* dest,uint32_t length){
             return read(mem,address,dest,length);
         };
-        const char* api=lookup(mem,symbols,now,false);
+        const bool initial=!cursor.valid() && channel.attachStop()==AttachStop::Initial;
+        // Match the running reader's KDBG layout before trying DbgEng or
+        // symbols. A different view can invalidate a perfectly good cursor.
+        const char* raw=discoverPrint(reader,now,nullptr,nullptr,channel.pcrBase());
+        const char* api=raw?lookup(mem,symbols,now,false):nullptr;
         const char* pdb=api?lookup(mem,symbols,now,true):nullptr;
-        const char* raw=pdb?discoverPrint(reader,now,nullptr,nullptr,channel.pcrBase()):nullptr;
-        const bool first=!cursor.valid();
+        // A fallback lookup must not replace the live mapping with a
+        // different ring and trigger a fresh history read on the next GO.
+        if(raw && !pdb && streaming && cursor.valid() &&
+           (cursor.base!=now.base || cursor.size!=now.size))return;
         // WinDbg can resume during symbol lookup or a memory read. Keep
         // the shared live cursor authoritative when the stop has expired.
         PrintCursor next=cursor;
-        const bool collected=!raw && collectPrint(next,now,reader,data,lost);
+        const bool collected=!pdb && collectPrint(next,now,reader,data,lost,
+            initial?PrintHistory::Retained:PrintHistory::DeltaOnly);
         if (!stillStopped(ctl)) return;
         if (!collected) {
             char detail[320];
-            if (raw)
+            if (pdb)
                 std::snprintf(detail,sizeof(detail),"KdPrint lookup failed (DbgEng: %s, PDB: %s, direct: %s).",api,pdb,raw);
             else
                 std::snprintf(detail,sizeof(detail),"KdPrint data read failed (base=%08X size=%X write=%08X).",
@@ -169,12 +176,12 @@ class KernelOutput {
         }
         cursor=next;
         warned=false;
-        if (first && data.empty())
+        if (initial && data.empty())
             ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
                                   "[ExdiVBox] KdPrint buffer located, currently empty.\n");
         if (lost) warning(ctl,"KdPrint buffer reset or earlier messages overwritten/truncated.");
         if (!data.empty()) {
-            ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"[ExdiVBox] KdPrint\n");
+            if(initial)ctl->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,"[ExdiVBox] KdPrint\n");
             pending.swap(data);
             const bool newline=pending.back()!='\n';
             if (deliver(ctl,nullptr) && newline)
@@ -226,7 +233,7 @@ public:
     }
     // The AMD64 producer initializes its own queue while halted.
     bool joinAmd64(){
-        if(!active() || live() || !identifyDebugger())return false;
+        if(!identifyDebugger())return false;
         streaming=true;
         return true;
     }
@@ -266,6 +273,36 @@ public:
     bool claimContext(uint32_t address) { return channel.claimContext(address); }
     LONG pendingWatch() const { return channel.pendingWatch(); }
     void acknowledgeWatch() { channel.signalWatch(false); }
+    bool pendingKernelStop() const {return channel.pendingKernelStop();}
+    bool kernelNeedsInterrupt() const {return needsInterrupt(channel.kernelNotice());}
+    void reportKernelStop(IDebugControl* control){
+        const auto notice=channel.kernelNotice();
+        auto text=channel.kernelStopText();
+        if(text.empty())return;
+        // A generic DbgBreakPoint can be part of a bugcheck. Query only
+        // after WinDbg has stopped, including on AMD64 guests.
+        if(notice==StopNotice::Kernel){
+            ULONG code=0;
+            ULONG64 args[4]{};
+            if(control->ReadBugCheckData(&code,&args[0],&args[1],&args[2],&args[3])==S_OK && code)
+                text=bugCheckBanner(code,args,control->IsPointer64Bit()==S_OK)+"\n"+text;
+        }
+        if(FAILED(control->ControlledOutput(DEBUG_OUTCTL_ALL_CLIENTS,DEBUG_OUTPUT_NORMAL,
+                                           "%s\n",text.c_str())))return;
+        channel.signalKernelStop({});
+        if(notice==StopNotice::Manual)return;
+        // Use only a fixed command, never interpret text from guest memory.
+        ULONG status=0;
+        if(control->GetExecutionStatus(&status)==S_OK && status==DEBUG_STATUS_BREAK)
+        {
+            if(notice==StopNotice::InlineAssert){
+                control->Execute(DEBUG_OUTCTL_ALL_CLIENTS,"ln @$ip",DEBUG_EXECUTE_NOT_LOGGED);
+                if(control->GetExecutionStatus(&status)!=S_OK || status!=DEBUG_STATUS_BREAK)return;
+            }
+            const HRESULT hr=control->Execute(DEBUG_OUTCTL_ALL_CLIENTS,"kv",DEBUG_EXECUTE_NOT_LOGGED);
+            if(diagnostic)diagnostic("Kernel breakpoint stack trace",hr);
+        }
+    }
     uint32_t pendingBugCheck() const { return channel.pendingBugCheck(); }
     void acknowledgeBugCheck() { channel.signalBugCheck(0); }
     bool polling() const { return streaming; }

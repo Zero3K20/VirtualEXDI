@@ -232,22 +232,27 @@ const char* discoverPrint(Reader read, PrintCursor& result, PrintFields* fields=
     return nullptr;
 }
 
+enum class PrintHistory { Retained, DeltaOnly };
+
 // Read at most 64 KiB per stop. Advance only after both spans were read.
 template<class Reader>
 bool collectPrint(PrintCursor& last, const PrintCursor& now, Reader read,
-                  std::string& bytes, bool& lost) {
+                  std::string& bytes, bool& lost, PrintHistory history=PrintHistory::Retained) {
     bytes.clear();
     lost=false;
     if (!now.valid()) return false;
     const uint32_t offset=now.write-now.base;
-    uint64_t count=now.wraps ? now.size : offset;
+    // At a debugger stop an unknown or reset cursor establishes a baseline.
+    // Never interpret missing continuity as a request for retained history.
+    const bool retained=history==PrintHistory::Retained;
+    uint64_t count=retained?(now.wraps?now.size:offset):0;
     if (last.valid() && last.base==now.base && last.size==now.size) {
         const uint32_t prior=last.write-last.base;
         if (now.wraps==last.wraps && offset>=prior) count=offset-prior;
         else if (now.wraps>last.wraps || (last.wraps==UINT32_MAX && now.wraps==1)) {
             const uint64_t turns=now.wraps>last.wraps ? now.wraps-last.wraps : 1u;
             count=turns*now.size+offset-prior;
-        } else lost=true; // counter reset
+        } else lost=retained; // counter reset
     }
     const uint32_t limit=(std::min)(now.size,65536u);
     if (count>limit) { count=limit; lost=true; }
@@ -352,8 +357,10 @@ struct PrintPoller {
         missingProbes=0;
         lastUptime=uptime;
         lastWriteField=fields.write;
+        // Publish even an empty first position so a break before the second
+        // poll can still recover the first newly written message.
+        const bool publish=!cursor.valid() || kernelMissing || !data.empty() || lost;
         cursor=next;
-        const bool publish=kernelMissing || !data.empty() || lost;
         kernelMissing=false;
         delay=data.empty()?(std::min)(delay+1,10u):0u;
         return publish?Result::Publish:Result::Idle;

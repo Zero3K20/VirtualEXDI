@@ -17,6 +17,7 @@
 #include "PrintChannel.h"
 #include "AutoLog.h"
 #include "Watchpoints.h"
+#include "KernelStops.h"
 #include "Amd64Context.h"
 #include "Amd64Print.h"
 #include "UserPrint.h"
@@ -132,7 +133,7 @@ class GdbBackend {
     std::atomic<bool> userCapture{false};
     uint32_t blockedSite=0;
     bool lostUser=false,liveRejected=false,refreshPrintPcr=false;
-    bool closingPrint=false; // protected by liveRead
+    std::atomic<bool> closingPrint{false};
     std::chrono::steady_clock::time_point nextDiscovery{};
     template<class Read>
     void armLegacyPrint(Read read,bool live,uint16_t build,bool ringAvailable){
@@ -274,6 +275,67 @@ class GdbBackend {
         }
         userCapture=false;
         return true;
+    }
+    exdi::KernelStops kernelStops;
+    std::atomic<bool> kernelArmed{false};
+    bool kernelBreak=false;
+    uint64_t assertionPc=0,kernelPcr64=0;
+    bool clearKernelStops(){
+        const bool ok=kernelStops.change(client,false);
+        kernelArmed=kernelStops.active();
+        if(!ok)trace(L"Kernel breakpoint removal failed");
+        return !kernelArmed;
+    }
+    void armKernelStops(uint64_t base,bool live){
+        if(!base || watches.armed() || closingPrint || interruptPending ||
+           !client.lastStopNotification().empty())return;
+        if(kernelStops.active())return;
+        auto read=[&](uint64_t address,uint32_t n,std::vector<uint8_t>& data){
+            std::unique_lock<std::mutex> guard(liveRead,std::defer_lock);
+            if(live)guard.lock();
+            return !interruptPending && !closingPrint && client.lastStopNotification().empty() &&
+                client.readPrint(address,n,data) && client.lastStopNotification().empty();
+        };
+        if(kernelStops.image!=base){
+            kernelStops={};
+            if(!kernelStops.discover(base,x64,read))
+                trace(L"Kernel stop exports unavailable, checking INT 2C independently");
+        }
+        // Use the stopped processor's IDTR. Early live discovery has only
+        // the validated KPCR, whose IDT pointer is at +0x38 on both targets.
+        uint64_t idt=0,limit=0;
+        if(live || !rsp::parseMonitorQword(cachedMonitorRegisters,"idtr_base",idt) ||
+           !rsp::parseMonitorQword(cachedMonitorRegisters,"idtr_lim",limit)){
+            std::vector<uint8_t> ptr;
+            const uint64_t pcr=x64?kernelPcr64:guestPcr;
+            const uint32_t n=x64?8u:4u;
+            idt=0;
+            if(exdi::AssertionFrame::kernel(pcr,x64) && pcr<=UINT64_MAX-0x40 &&
+               read(pcr+0x38,n,ptr) && ptr.size()==n){
+                idt=x64?kd::read64(ptr,0):kd::read32(ptr,0);
+                limit=256*(x64?16u:8u)-1;
+            }
+        }
+        auto& vector=kernelStops.sites[exdi::KernelStops::assertion];
+        vector.pc=exdi::AssertionFrame::gate(x64,idt,limit,read);
+        if(!vector.pc)trace(L"INT 2C gate unavailable, no inline assertion coverage");
+        std::lock_guard<std::mutex> guard(liveRead);
+        if(interruptPending || closingPrint || !client.lastStopNotification().empty())return;
+        // Continuing from an entry must run the original guest instruction.
+        // Leave that site out until the next Run away from the entry.
+        const bool ok=kernelStops.change(client,true,live?0:lastPc);
+        kernelArmed=kernelStops.active();
+        if(!ok)trace(L"VirtualBox rejected one or more kernel execution breakpoints");
+        for(size_t i=0;i<kernelStops.sites.size();++i){
+            const auto& s=kernelStops.sites[i];
+            if(s.armed && i==exdi::KernelStops::assertion)
+                traceAscii("Kernel stop armed INT 2C at 0x"+rsp::hex(s.pc));
+            else if(s.armed)traceAscii(std::string("Kernel stop armed nt!")+exdi::KernelStops::names[i]+
+                                  " at 0x"+rsp::hex(s.pc));
+            else if(s.pc && !live && s.pc==lastPc)
+                traceAscii(std::string("Continuing from ")+exdi::KernelStops::names[i]+
+                           ", skipping that site until next Run");
+        }
     }
     bool watchStop=false;
     std::mutex breakpointCleanup;
@@ -421,6 +483,7 @@ class GdbBackend {
                         crash.address=0;
                         // Arm the refresh only after checking the stopped mapping.
                         prints.publishKernel(version.kernelBase,guestPcr);
+                        if(early && !kernelStops.active())armKernelStops(version.kernelBase,true);
                         trace(early?L"Early attach: guest KdVersionBlock ready":L"Guest kernel relocated");
                         nextCheck=now;
                     }
@@ -662,12 +725,13 @@ public:
                 std::lock_guard<std::mutex> guard(liveRead);
                 closingPrint=true;
             }
-            if(freeWatchpoints()==4 && !userCapture)return;
+            if(freeWatchpoints()==4 && !userCapture && !kernelArmed)return;
             // Drain the run worker before issuing any teardown RSP requests.
             if(FAILED(halt())){trace(L"EXDI disconnected before breakpoint cleanup");return;}
             std::lock_guard<std::mutex> lock(stateMutex);
             if(running)return;
             disarmUserPrint();
+            clearKernelStops();
             watches.clear(client);
             if(watches.armed())trace(L"Some data breakpoints could not be removed on disconnect");
         } catch(...) {trace(L"EXDI breakpoint cleanup failed");}
@@ -690,19 +754,21 @@ public:
             prints.deferDiscovery();
     }
     void beginDiscovery(){prints.beginDiscovery();}
-    void publishAmd64(uint64_t list,uint64_t base){
+    void publishAmd64(uint64_t list,uint64_t base,uint64_t pcr){
         if(!slot || !list || !base || !x64)return;
         std::lock_guard<std::mutex> lock(stateMutex);
-        if(running || dataList64)return;
+        if(running || kernel64)return;
         const auto setting=env(L"EXDIVBOX_DEBUG_OUTPUT");
-        if(!_wcsicmp(setting.c_str(),L"off"))return;
+        const bool capture=_wcsicmp(setting.c_str(),L"off")!=0;
         if(!prints.connect(exdi::channelKey(slot,0),true)){
             trace(L"Cannot create AMD64 KdPrint channel",HRESULT_FROM_WIN32(GetLastError()));
             return;
         }
-        dataList64=list;
         kernel64=base;
+        kernelPcr64=pcr;
         prints.retireAttach();
+        if(!capture){prints.beginDiscovery();return;}
+        dataList64=list;
         prints.start({});
         // Preserve boot output even if the first GO comes before the proxy
         // has connected. The consumer joins without resetting this queue.
@@ -719,6 +785,7 @@ public:
             if(crashStop.valid()){
                 prints.retireAttach();
                 prints.publishContext(crashStop.context,crashStop.contextIp);
+                prints.signalKernelStop(exdi::bugCheckBanner(crashStop.words),exdi::StopNotice::BugCheck);
             }
         }
         // .reload itself can issue VDKG. Only arm on first discovery.
@@ -829,7 +896,7 @@ public:
                 trace(L"Cannot create EXDI session mapping",HRESULT_FROM_WIN32(GetLastError()));
             else if(!exdi::plainAttachTrap(stop))prints.retireAttach();
         }
-        attached=true;trace(L"ExdiVBox 0.3.61: initial register snapshot ready for WinDbg");return S_OK;
+        attached=true;trace(L"ExdiVBox 0.3.64: initial register snapshot ready for WinDbg");return S_OK;
     }
     HRESULT reg(const wchar_t* key,uint64_t& v){
         HRESULT hr=ensure();if(FAILED(hr))return hr;
@@ -940,6 +1007,13 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex);
         if(running)return HRESULT_FROM_WIN32(ERROR_BUSY);
 
+        if(assertionPc){
+            // DbgEng may echo the displayed context on GO. Never write the
+            // reconstructed driver IP or SP back into the interrupt handler.
+            if(!exdi::AssertionFrame::unchanged(regs,keys,values,count))return E_NOTIMPL;
+            *registersWritten=count;
+            return S_OK;
+        }
         if(crashStop.context){
             // Accept an unchanged SetContext echo without applying a historical
             // EIP/ESP to the halted CPU. Reject edits as an atomic group.
@@ -1130,6 +1204,7 @@ public:
         rsp::Registers fresh;
         std::string stop;
         prints.retireAttach();
+        if(!clearKernelStops())return E_FAIL;
         const auto result=client.singleStep(targetRegisters,wire64,x64,fresh,stop);
         traceRspLog();
         if(result==rsp::Client::StepResult::Rejected){
@@ -1146,6 +1221,9 @@ public:
             traceAscii(client.lastError(),runResult);
             return runResult;
         }
+        assertionPc=0;
+        kernelBreak=false;
+        prints.signalKernelStop({});
         crashStop={};
         prints.requestSymbols(false);
         prints.publishContext(0);
@@ -1456,9 +1534,6 @@ public:
         lock.lock();
         if(running)return S_FALSE;
         cache.clear();
-        regs.clear();
-        cachedMonitorRegisters.clear();
-        monitorRegistersAttempted=false;
         userStopRequested=false;
         if(prints.attachStop()==exdi::AttachStop::Initial) {
             switch(prints.takePath()) {
@@ -1472,10 +1547,11 @@ public:
         pendingRegisters=false;
         prints.signalWatch(false);
         interruptPending=false;
-        if(!disarmUserPrint())return E_FAIL;
+        if(!disarmUserPrint() || !clearKernelStops())return E_FAIL;
         legacy={};
         legacyRejected=false;
         try {
+            armKernelStops(x64?kernel64:prints.kernelBase(),false);
             armUserPrint([this](uint32_t a,void* dest,uint32_t n){
                 std::vector<uint8_t> bytes;
                 if(!client.read(a,n,bytes) || bytes.size()!=n)return false;
@@ -1485,9 +1561,6 @@ public:
         }
         catch(...) { return E_FAIL; }
         prints.retireAttach();
-        crashStop={};
-        prints.requestSymbols(false);
-        prints.publishContext(0);
         prints.signalBugCheck(0);
         crash.address=0;
         nextCheck=nextDescriptor=std::chrono::steady_clock::now();
@@ -1497,6 +1570,15 @@ public:
             runResult=HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
             return runResult;
         }
+        assertionPc=0;
+        kernelBreak=false;
+        prints.signalKernelStop({});
+        crashStop={};
+        prints.requestSymbols(false);
+        prints.publishContext(0);
+        regs.clear();
+        cachedMonitorRegisters.clear();
+        monitorRegistersAttempted=false;
         runError=false;
         runResult=S_OK;
         traceRspLog();
@@ -1525,9 +1607,47 @@ public:
                 }else{
                     result=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 }
+                std::string kernelMessage;
+                auto notice=exdi::StopNotice::Kernel;
+                exdi::AssertionFrame assertion;
+                uint64_t handlerPc=0;
+                if(stopped && kernelStops.active()){
+                    const auto ip=freshRegisters.find(x64?"rip":"eip");
+                    const int which=ip==freshRegisters.end()?-1:kernelStops.hit(ip->second);
+                    if(which>=0 && (stop=="S05" || stop.compare(0,3,"T05")==0)){
+                        try {
+                            auto read=[this](uint64_t a,uint32_t n,std::vector<uint8_t>& bytes){
+                                return client.readPrint(a,n,bytes);
+                            };
+                            if(which==exdi::KernelStops::assertion){
+                                assertion=exdi::AssertionFrame::recover(x64,freshRegisters,read);
+                                if(assertion.pc){
+                                    kernelMessage="*** Assertion failed (INT 2C) at 0x"+
+                                        rsp::hex(assertion.pc)+" saved SP=0x"+rsp::hex(assertion.sp)+
+                                        " handler=0x"+rsp::hex(ip->second);
+                                    auto view=freshRegisters;
+                                    assertion.apply(x64,view);
+                                    handlerPc=ip->second;
+                                    freshRegisters.swap(view);
+                                    notice=exdi::StopNotice::InlineAssert;
+                                }else{
+                                    kernelMessage="[ExdiVBox] INT 2C entry, unverified kernel frame. Showing live handler.";
+                                }
+                            }else{
+                                kernelMessage=exdi::KernelStops::describe(which,x64,freshRegisters,read);
+                                if(which==0)notice=exdi::StopNotice::Assert;
+                            }
+                            traceAscii(kernelMessage);
+                        }catch(...){kernelMessage="[ExdiVBox] Kernel breakpoint (details unavailable)";}
+                    }
+                }
+                if(stopped && kernelArmed){
+                    try {clearKernelStops();}
+                    catch(...){trace(L"Kernel stop cleanup deferred until next Run");}
+                }
                 bool reloadReady=false;
                 if(stopped && prints.kernelBase()){
-                    try { record=captureCrash(freshRegisters); }
+                    try { if(kernelMessage.empty())record=captureCrash(freshRegisters); }
                     catch(...) { trace(L"Could not sample halted KiBugCheckData"); }
                     try {
                         reloadReady=kd::canReloadX86([this](uint64_t addr,size_t n,std::vector<uint8_t>& out){
@@ -1542,6 +1662,7 @@ public:
                 {
                     std::lock_guard<std::mutex> stateLock(stateMutex);
                     crashStop=record;
+                    kernelBreak=!kernelMessage.empty();
                     pendingRegisters=result==HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
                     watchStop=(stopped || pendingRegisters) && !record.valid() && watches.hit(stop,userStopRequested);
                     if(watchStop){
@@ -1563,6 +1684,10 @@ public:
                         regs.swap(freshRegisters);
                         auto ip=regs.find(x64?"rip":"eip");
                         if(ip!=regs.end())lastPc=ip->second;
+                        // Keep lastPc at the real gate for COM snapshots and
+                        // resume. Only the EXDI-visible core registers change.
+                        if(handlerPc)lastPc=handlerPc;
+                        assertionPc=handlerPc?assertion.pc:0;
                         cache.clear();
                         runError=false;
                     }else{
@@ -1573,6 +1698,12 @@ public:
                     if(stopped){
                         prints.publishContext(record.context,record.contextIp);
                         prints.requestSymbols(reloadReady);
+                        if(record.valid())
+                            prints.signalKernelStop(exdi::bugCheckBanner(record.words),exdi::StopNotice::BugCheck);
+                        else if(kernelBreak)
+                            prints.signalKernelStop(kernelMessage,notice);
+                        else if(userStopRequested && !watchStop && !closingPrint && !crash.latched)
+                            prints.signalKernelStop(exdi::manualBreakBanner,exdi::StopNotice::Manual);
                     }
                 }
                 stateChanged.notify_all();
@@ -1633,12 +1764,13 @@ public:
     }
     DWORD exceptionLocked() const {
         if(running || runError)return 0;
-        if(crashStop.valid())return EXCEPTION_BREAKPOINT;
+        if(assertionPc)return 0xc0000420u; // STATUS_ASSERTION_FAILURE
+        if(kernelBreak || crashStop.valid())return EXCEPTION_BREAKPOINT;
         return watchStop?EXCEPTION_SINGLE_STEP:0;
     }
     DWORD lastException(uint64_t& pc) {
         std::lock_guard<std::mutex> lock(stateMutex);
-        pc=crashStop.valid()?crashStop.eventPc(lastPc):lastPc;
+        pc=assertionPc?assertionPc:crashStop.eventPc(lastPc);
         return exceptionLocked();
     }
     HRESULT runStatus(bool& isRunning,bool& failed,bool& userStop,uint64_t& pc,DWORD& exception){
@@ -1650,7 +1782,7 @@ public:
         // DbgEng reads the actual five bug-check words from guest memory.
         exception=exceptionLocked();
         userStop=userStopRequested && !exception;
-        pc=exception==EXCEPTION_BREAKPOINT?crashStop.eventPc(lastPc):lastPc;
+        pc=assertionPc?assertionPc:crashStop.eventPc(lastPc);
         return S_OK;
     }
 };

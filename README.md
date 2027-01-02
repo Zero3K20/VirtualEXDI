@@ -1,4 +1,6 @@
-# ExdiVBox 0.3.61 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+# ExdiVBox 0.3.64 — legacy EXDI / VirtualBox GDB backend (VS 2019)
+
+A manual WinDbg break displays the KD-style “THIS IS NOT A BUG OR A SYSTEM CRASH” banner once at the stopped prompt. Use `g` to resume. The banner does not issue another interrupt, run a stack command, or synthesize a guest exception. Verified assertions show the assertion details and stack. Captured bugchecks show the stop code and four arguments. On AMD64, a kernel breakpoint can report a bugcheck if DbgEng supplies the data at that stop.
 
 > **Compatibility status:** this is a source prototype, not a verified WinDbg 6.12
 > kernel debugger. The supplied release's portable tests exercise synthetic GDB/RSP
@@ -46,7 +48,7 @@ With `configure.cmd --debug-output buffer` (the default), the server reads retai
 
 **Verification.** Check the session log for a successful QueryInterface for `4795B125-6CDE-4E76-B8D3-D5ED69ECE739`, `IeXdiX86_64Context::GetContext` and `AMD64 VDKG`. In WinDbg check `vertarget`, `r rip`, `dq @rsp L4`, `u @rip` and `lm m nt`. Try a single instruction step, continue and interrupt. A failed attach can leave the guest paused.
 
-The AMD64 path supports CPU 0 general registers, control and segment groups, virtual memory reads and writes, and the existing run controls. Register writes require a halted guest and a matching target XML description. The server verifies changes individually. An error can leave earlier changes applied. System register reads depend on VirtualBox availability. Kernel discovery needs a readable kernel GS base and valid KPCR. A missing version pointer triggers a bounded search of the kernel image. AMD64 debug registers, breakpoints, SIMD, direct user-mode print capture, crash capture and multi-CPU selection remain unsupported. The detailed capture and watchpoint instructions below apply to x86.
+The AMD64 path supports CPU 0 general registers, control and segment groups, virtual memory reads and writes, and the existing run controls. Register writes require a halted guest and a matching target XML description. The server verifies changes individually. An error can leave earlier changes applied. System register reads depend on VirtualBox availability. Kernel discovery needs a readable kernel GS base and valid KPCR. A missing version pointer triggers a bounded search of the kernel image. AMD64 debug registers, user-defined breakpoints, SIMD, direct user-mode print capture, crash capture and multi-CPU selection remain unsupported. The detailed capture and watchpoint instructions below apply to x86.
 
 ## Build (Visual Studio 2019)
 
@@ -144,7 +146,7 @@ launch.cmd "C:\\Debuggers\\windbg.exe" x86 x64 1234
 
 After a successful local EXDI connection, the ExdiVBox surrogate watches the calling `windbg.exe` process. No launcher or registry change is needed. The watcher checks the host executable and ExdiVBox AppID and holds a handle to the original debugger process. Detaching while leaving WinDbg open does not trigger the watcher.
 
-Rebuild **both DLLs** for 0.3.61. Earlier KD retry and presence settings are ignored. Start with a fresh guest boot when comparing output with older builds. If RPC cannot identify the client (for example 0x800706BD), the proxy in classic WinDbg publishes its PID through the same session mapping used for attach decisions. This requires the direct ExdiVBox `-kx` invocation and a VDKG request. The exit watcher can start even if kernel discovery fails. The server waits up to 60 seconds for the PID and checks the process image before monitoring it. This works independently of auto-resume and print output.
+Rebuild **both DLLs** for 0.3.64. Earlier KD retry and presence settings are ignored. Start with a fresh guest boot when comparing output with older builds. If RPC cannot identify the client (for example 0x800706BD), the proxy in classic WinDbg publishes its PID through the same session mapping used for attach decisions. This requires the direct ExdiVBox `-kx` invocation and a VDKG request. The exit watcher can start even if kernel discovery fails. The server waits up to 60 seconds for the PID and checks the process image before monitoring it. This works independently of auto-resume and print output.
 
 After WinDbg exits, COM has 1.5 seconds to close the host normally. If the dedicated host is still running and no other ExdiVBox object or server lock needs it, the host terminates itself. This last step bypasses normal DLL cleanup. If busy, the watcher retries for up to five more seconds. If the caller or surrogate cannot be verified, normal COM lifetime rules apply. Keep the registered AppIDs exclusive to ExdiVBox.
 
@@ -174,7 +176,7 @@ When DbgEng rejects a batch, the proxy retains the unsent portion and retries it
 
 **Guest restart.** Leave WinDbg running and restart ReactOS from inside the VM. While kernel memory is unavailable the worker retries discovery with delays capped at 250 ms. The worker keeps its cursor through one or two failed kernel discovery probes. After three consecutive failed probes it treats recovery as a possible reboot. On Windows 7 SP1 x86 it preserves the last cursor if the same wrapped ring advances within the same turn, the write-pointer field is unchanged and the guest interrupt clock confirms progress within ten seconds. Otherwise it reads the retained ring again, even if the kernel reuses the same addresses. A prolonged read outage can therefore replay old messages. Verify new boot messages appear before Ctrl+Break. The EXDI log can show `KdPrint waiting for guest kernel initialization` and `KdPrint guest kernel rediscovered`. This recovers print capture while the GDB connection stays open. Reattach if the VM process exits or the transport disconnects.
 
-At stops the proxy also tries debugger data and matching nt symbols. A stub that ignores memory requests entirely can time out the debug connection. Use `--debug-output off` to disable polling. Each batch is limited to the newest 64 KiB. A busy guest can overwrite messages between polls. Filtered messages and output that the guest never writes to KdPrint cannot be recovered.
+On x86, manual breaks, assertions and bugchecks collect only new bytes since the last known position. If that position is missing, reset or belongs to another buffer, the proxy records the current position without printing history. It checks KDBG first, then debugger data and matching nt symbols. A stub that ignores memory requests entirely can time out the debug connection. Use `--debug-output off` to disable polling. Each batch is limited to the newest 64 KiB. A busy guest can overwrite messages between polls. Filtered messages and output that the guest never writes to KdPrint cannot be recovered.
 
 **Optional serial mode.** With the VM powered off, configure an unused VirtualBox serial port as Host Pipe. Have VirtualBox create the pipe at `\\.\pipe\ReactOSDebug` (leave Connect to existing pipe unchecked). Configure the guest to emit plain-text kernel debug output on that same port. For a ReactOS build with the text serial logger, use the corresponding COM port, for example COM1. Keep the GDB/EXDI connection on its usual TCP port. The proxy connects read-only, retries when disconnected and does not send serial commands. This mode replaces buffer output and does not decode binary KD packets. Do not share the pipe with a serial debugger or another reader.
 
@@ -186,9 +188,19 @@ With the direct WinDbg EXDI launch, the proxy runs the equivalent of `.reload` a
 
 At x86 kernel discovery ExdiVBox cross-checks the KPCR self pointer and the GDT entry for selector 0x30. If VirtualBox omits the FS descriptor while the CPU uses that selector, the server can supply the validated descriptor. See `Validated PCR selector` in the server log. A debugger warning during startup can precede a later successful lookup.
 
+### Catching kernel assertions and debug breaks
+
+Rebuild and register **both** 0.3.64 DLLs together. The v17 session mapping carries a dedicated kernel stop notice, even with `configure.cmd --debug-output off`. After kernel discovery, the server looks up `RtlAssert`, `DbgBreakPoint` and `DbgBreakPointWithStatus` in the x86 or AMD64 guest kernel exports. Check the log for `Kernel stop armed nt!RtlAssert` and the other two names after `g`. Each entry requires VirtualBox to accept a Z1 execution breakpoint. A rejected or missing site has no coverage. User data watchpoints take precedence during that Run.
+
+On an exported function hit the VM stays halted at the function entry. The proxy prints the caller address and, for RtlAssert, the available expression, source file and line. It requests `kv` using the live registers and stack before the guest enters the debugger transport. Load matching driver symbols to see source names. If automatic stack display fails, run `kv` at the prompt. No guest code, return addresses or registers are rewritten.
+
+For inline assertions, look for `Kernel stop armed INT 2C at`. The server resolves vector 0x2C from the guest IDT and requests its Z1 slot first, independently of export lookup. At the handler entry it checks the saved kernel return address and verifies the preceding bytes are `CD 2C`. A verified hit reports `STATUS_ASSERTION_FAILURE` (0xC0000420). WinDbg sees the original instruction, pre-interrupt stack and flags. The proxy requests `ln @$ip` and `kv`. Use a matching driver PDB for function and line information. The inline interrupt does not pass the expression as a string argument. If verification fails, the VM stays stopped at the real handler without a synthesized assertion context.
+
+The reconstructed registers are read-only. Continue or single-step from the actual interrupt handler. Continuing with `g` executes the original guest routine, including any native debugger wait. To avoid immediately retrapping, that entry is omitted for the rest of this Run. To rearm it sooner, single-step away from the entry before continuing. This does not detect inline INT 3 instructions, custom assertion paths that bypass these exports, earlier events or deadlocks. The existing x86 bugcheck monitor remains separate.
+
 ### Breaking on x86 bug checks
 
-Rebuild and register both 0.3.61 DLLs together. The shared channel is now v16. With the direct WinDbg EXDI command line and a validated kernel, the running worker checks the first word of KiBugCheckData about every 40 ms, independently of print capture. It verifies the KDBG pointer and nonzero code a second time before requesting a WinDbg interrupt. A zero sample rearms the monitor. Continuing the same crash does not request another break.
+Rebuild and register both 0.3.64 DLLs together. The shared channel is now v17. With the direct WinDbg EXDI command line and a validated kernel, the running worker checks the first word of KiBugCheckData about every 40 ms, independently of print capture. It verifies the KDBG pointer and nonzero code a second time before requesting a WinDbg interrupt. A zero sample rearms the monitor. Continuing the same crash does not request another break.
 
 Look for `KiBugCheckData detected code=`, `Halt sent RSP interrupt`, `Run worker received stop` and a successful Halt notification. Check `.bugcheck` and `kb` at the prompt. This samples a running VM, so the stop can be later than the call to KeBugCheckEx. It needs a readable KDBG and a responsive VirtualBox stub. A rapid reset can happen between samples.
 
@@ -222,7 +234,7 @@ FreeLoader prints “You need to connect a debugger on port COM1” for a serial
 
 #### ReactOS, Windows XP and Windows Server 2003 x86 without COM1 (experimental)
 
-Rebuild and register both 0.3.61 DLLs. With the VM powered off, disable
+Rebuild and register both 0.3.64 DLLs. With the VM powered off, disable
 VirtualBox Serial Port 1 completely. Keep the existing GDB stub, default
 buffer output and WinDbg launch method. No guest module, script, named pipe
 or new registry settings are required for this experiment.
@@ -370,7 +382,7 @@ log file. Live VirtualBox verification is pending.
 
 #### x86 data breakpoints (experimental)
 
-Rebuild and register the server and proxy together. This version uses shared channel v16. The server advertises up to four naturally aligned virtual-address watchpoints of 1, 2 or 4 bytes. It sends GDB Z2 for writes and Z4 for reads or writes. VirtualBox can reject requests if its hardware slots are occupied. Pure read, data comparison, partial address masks, pass counts, I/O and physical addresses are unsupported. Add, disable, enable or remove watchpoints while stopped. The server attempts removal on disconnect.
+Rebuild and register the server and proxy together. This version uses shared channel v17. The server advertises up to four naturally aligned virtual-address watchpoints of 1, 2 or 4 bytes. It sends GDB Z2 for writes and Z4 for reads or writes. VirtualBox can reject requests if its hardware slots are occupied. Pure read, data comparison, partial address masks, pass counts, I/O and physical addresses are unsupported. Add, disable, enable or remove watchpoints while stopped. The server attempts removal on disconnect.
 
 Classic WinDbg can set a data breakpoint by writing DR0–DR3, DR6 and DR7 through either x86 context interface. These registers now describe the debugger's virtual watchpoints. They do not expose or modify the guest OS's own debug registers. Identical requests through the context and breakpoint APIs share one hardware slot. If the stub reports a generic trap, ExdiVBox sets the corresponding DR6 bit only when one hardware watchpoint is active. Use a single watchpoint for diagnostics.
 
@@ -407,7 +419,7 @@ The proxy also defers to `-d` and the engine's initial break options. This prese
 
 ### Automatic resume in classic WinDbg
 
-Version 0.3.61 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
+Version 0.3.64 keeps the initial EXDI stop visible to WinDbg for kernel discovery. Use the normal launcher or start a fresh WinDbg process directly:
 
 ```bat
 windbg.exe -kx "exdi:clsid={A8DBEF92-8F0A-4A29-87F6-FFAA88A8C821},Kd=Ioctl"
@@ -417,7 +429,7 @@ Automatic resume is enabled by default for this command line. Close WinDbg befor
 
 The proxy starts one worker after its generated class factory succeeds in windbg.exe. It requires the ExdiVBox CLSID in the direct -kx argument. Attaching through the GUI after launching WinDbg, other debuggers, the surrogate and the probe utilities retain manual control. No DbgEng import library is required. Rebuild and register both DLLs together.
 
-**Experimental event handling in 0.3.61.** VirtualBox still halts on GDB attach. The server reports that halt so WinDbg can request VDKG and read the kernel. After VDKG succeeds, the proxy can return DEBUG_STATUS_GO from the first matching kernel image event while WinDbg processes it. This lets the engine issue Run before displaying a prompt. The proxy arms KdPrint collection before returning, including when no stopped inspection occurs. The event must match the validated x86 kernel base and an unused plain attach trap.
+**Experimental event handling in 0.3.64.** VirtualBox still halts on GDB attach. The server reports that halt so WinDbg can request VDKG and read the kernel. After VDKG succeeds, the proxy can return DEBUG_STATUS_GO from the first matching kernel image event while WinDbg processes it. This lets the engine issue Run before displaying a prompt. The proxy arms KdPrint collection before returning, including when no stopped inspection occurs. The event must match the validated x86 kernel base and an unused plain attach trap.
 
 If the image event is missed but WinDbg reports a completed break, the proxy checks the server’s validated kernel base and unused attach stop. It requests GO immediately after dispatch, without the two nt memory probes or a stopped KdPrint read. If the callback is missing after successful discovery, the polling fallback checks nt readability for up to 60 seconds. Once the image callback requests continuation, the fallback is disabled so a debugger stop cannot trigger a second continue. Later Ctrl+Break stops stay under manual control. Start a fresh WinDbg process for a new automatic attach.
 
