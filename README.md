@@ -36,7 +36,7 @@ Use classic AMD64 WinDbg and start with a single-vCPU Windows 7 x64 VM. The serv
 3. With the VM powered off, run `out\x64\Release\VBoxConfig.exe "Windows 7 x64" 1234`. Substitute your VM name and a free port.
 4. Choose one launch method below. Use the same Windows account as VirtualBox.
 
-For manual launch, boot Windows and run `launch.cmd "C:\Debuggers\windbg.exe" x64 x64 1234`. The existing VBoxAutoLaunch helper reserves a session for the VM that owns the specified port. It checks the VirtualBox configuration and passes the architecture to the COM surrogate.
+For manual launch, boot Windows and run `launch.cmd "C:\Debuggers\windbg.exe" x64 x64 1234`. The existing VBoxAutoLaunch helper reserves a session for the VM that owns the specified port. It checks the VirtualBox configuration and passes the architecture to the COM surrogate. The WinDbg title includes the VM name, just as it does for automatic launches.
 
 For automatic launch, refresh the installed watcher with `configure.cmd --auto-launch "C:\Debuggers\windbg.exe"`. Start the VM normally. Each VM gets its own architecture selection. The watcher recognizes AMD64 kernel and user selectors, including WOW64, with a high kernel address. If the CPU snapshot is incomplete, try manual launch after boot.
 
@@ -95,6 +95,8 @@ Each eligible x86 VM needs its own TCP GDB stub port. One installation supports 
 Start either or both VMs normally. Every 250 ms the watcher checks the TCP table without connecting. It matches the process with the VirtualBox COM session and `VBoxInternal/DBGC/gdb` TCP provider, Gdb stub type and port. It skips occupied stubs, ambiguous listeners and bindings that exclude localhost. If all slots are occupied, new eligible VMs wait until a slot is free.
 
 The watcher requires two consecutive CPU 0 snapshots with matching guest architectures, Windows segment selectors and a kernel address. It rejects real mode, disabled paging and 16-bit code when those fields are available. A listening socket or elapsed time alone cannot trigger an attach. If VirtualBox omits registers, the watcher tries its COM `info cpumguest verbose` output. If both are unavailable, automatic launch waits. Use manual launch after Windows boots in that case. No test connection occupies the stub. To update an installed watcher, repeat step 3 after rebuilding.
+
+For both x86 and x64 guests, the watcher sets the WinDbg title with `-T`, for example `WinDbg - Windows 7 x64 Ultimate`. If VirtualBox provides no name, the title uses the VM process ID, for example `WinDbg - VM-1234`.
 
 Each WinDbg gets `-kx "exdi:clsid={session-specific GUID},Kd=Ioctl"`. The watcher passes a private reservation for that VM's PID, creation time and port. The server checks TCP ownership again before GDB negotiation, including after early-boot reconnects. A missing or stale reservation fails the attach. The original CLSID and manual port settings remain available to `launch.cmd`.
 

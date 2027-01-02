@@ -842,14 +842,29 @@ int main() {
             CHECK(exdi::isExdiLaunch(3,command));
             CHECK(target.find(L",Kd=Ioctl")!=std::wstring::npos);
             CHECK(sessionOptions(0)==params);
+            exdi::LaunchInfo vm{};
+            vm.route={77,51,1234};
+            CHECK(debuggerOptions(1,vm)==L"-Q -T \"WinDbg - VM-51\" "+sessionOptions(1));
+            vm.setName(L"\u03a9\" -c \"test\t\\");
+            CHECK(debuggerOptions(1,vm)==L"-Q -T \"WinDbg - \u03a9' -c 'test \\\\\" "+sessionOptions(1));
+            vm.setName(L"Windows Server 2003");
+            exdi::LaunchInfo vm64{};
+            vm64.route={78,52,6011};
+            vm64.amd64=1;
+            CHECK(debuggerOptions(2,vm64)==L"-Q -T \"WinDbg - VM-52\" "+sessionOptions(2));
+            vm64.setName(L"Windows 7 x64 Ultimate");
             for(unsigned slot=1;slot<=exdi::sessionSlots;++slot){
                 const auto guid=exdi::sessionClass(slot);
                 CHECK(exdi::sessionSlot(guid.c_str())==static_cast<int>(slot));
                 const auto arg=sessionOptions(slot);
                 const auto provider=arg.substr(5,arg.size()-6);
-                const wchar_t* argv[]={L"windbg.exe",L"-Q",L"-kx",provider.c_str()};
-                unsigned selected=0;
-                CHECK(exdi::isExdiLaunch(4,argv,false,&selected) && selected==slot);
+                CHECK(debuggerOptions(slot,vm)==L"-Q -T \"WinDbg - Windows Server 2003\" "+arg);
+                CHECK(debuggerOptions(slot,vm64)==L"-Q -T \"WinDbg - Windows 7 x64 Ultimate\" "+arg);
+                for(auto title:{L"WinDbg - Windows Server 2003",L"WinDbg - Windows 7 x64 Ultimate"}){
+                    const wchar_t* argv[]={L"windbg.exe",L"-Q",L"-T",title,L"-kx",provider.c_str()};
+                    unsigned selected=0;
+                    CHECK(exdi::isExdiLaunch(6,argv,false,&selected) && selected==slot);
+                }
                 CHECK(exdi::channelKey(slot,1234)==exdi::channelKey(slot,4567));
                 CHECK(exdi::channelKey(slot,1234)>65535);
                 CHECK(exdi::channelKey(slot,1234)!=exdi::channelKey(slot-1,1234));

@@ -12,6 +12,19 @@ inline std::wstring sessionOptions(unsigned slot){
     return L"-kx \"exdi:clsid="+exdi::sessionClass(slot)+L",Kd=Ioctl\"";
 }
 
+inline std::wstring debuggerOptions(unsigned slot,const exdi::LaunchInfo& target){
+    auto name=target.name();
+    for(auto& ch:name){
+        if(ch==L'"')ch=L'\'';
+        else if(ch<32)ch=L' ';
+    }
+    // Double trailing backslashes so they cannot escape the closing quote.
+    size_t trailing=0;
+    for(auto it=name.rbegin();it!=name.rend() && *it==L'\\';++it)++trailing;
+    name.append(trailing,L'\\');
+    return L"-Q -T \"WinDbg - "+name+L"\" "+sessionOptions(slot);
+}
+
 inline unsigned portNumber(const std::wstring& text) {
     unsigned value=0;
     for(wchar_t ch:text) {
