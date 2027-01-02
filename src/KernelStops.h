@@ -5,13 +5,80 @@
 #include <cstring>
 
 namespace exdi {
+// INT 2C has no error code. Capture the CPU frame before the IDT handler
+// pushes any registers. This view never changes the real guest context.
+struct AssertionFrame {
+    uint64_t pc=0,sp=0,flags=0,cs=0,ss=0;
+    using Bytes=std::vector<uint8_t>;
+    static bool kernel(uint64_t a,bool wide){
+        return wide?a>=0xffff800000000000ULL:(a>=0x80000000u && a<=UINT32_MAX);
+    }
+
+    template<class Read>
+    static uint64_t gate(bool wide,uint64_t idt,uint64_t limit,Read read){
+        const uint32_t n=wide?16:8,off=0x2c*n;
+        if(!kernel(idt,wide) || limit>0xffff || limit<off+n-1 ||
+           idt>UINT64_MAX-limit || !kernel(idt+limit,wide))return 0;
+        Bytes b;
+        if(!read(idt+off,n,b) || b.size()!=n ||
+           kd::read16(b,2)!=(wide?0x10:8) || (b[5]&0x9e)!=0x8e ||
+           (wide?((b[4]&0xf8)!=0 || kd::read32(b,12)!=0):b[4]!=0))return 0;
+        uint64_t handler=kd::read16(b,0)|(uint64_t(kd::read16(b,6))<<16);
+        if(wide)handler|=uint64_t(kd::read32(b,8))<<32;
+        return kernel(handler,wide) && handler!=(wide?UINT64_MAX:UINT32_MAX)?handler:0;
+    }
+
+    template<class Read>
+    static AssertionFrame recover(bool wide,const rsp::Registers& regs,Read read){
+        const auto it=regs.find(wide?"rsp":"esp");
+        if(it==regs.end())return {};
+        const auto stack=it->second;
+        const uint32_t n=wide?40:12;
+        if(!kernel(stack,wide) || stack>UINT64_MAX-n || !kernel(stack+n,wide))return {};
+        Bytes b;
+        if(!read(stack,n,b) || b.size()!=n)return {};
+        const uint64_t next=wide?kd::read64(b,0):kd::read32(b,0);
+        AssertionFrame f;
+        f.cs=kd::read16(b,wide?8:4);
+        f.flags=wide?kd::read64(b,16):kd::read32(b,8);
+        // x86 same-CPL entry pushes only EIP, CS and EFLAGS. Long mode
+        // saves the old RSP and SS even without a privilege change.
+        f.sp=wide?kd::read64(b,24):stack+n;
+        f.ss=wide?kd::read16(b,32):(regs.count("ss")?regs.at("ss"):0);
+        if(f.cs!=(wide?0x10:8) || (wide?(f.ss&3)!=0:f.ss!=0x10) ||
+           !kernel(f.sp,wide) || !kernel(next,wide) || !kernel(next-2,wide) ||
+           !rsp::validX86Flags(f.flags) || (f.flags&0x20000u))return {};
+        if(!read(next-2,2,b) || b.size()!=2 || b[0]!=0xcd || b[1]!=0x2c)return {};
+        f.pc=next-2;
+        return f;
+    }
+
+    static bool unchanged(const rsp::Registers& view,const char* const* keys,
+                          const uint64_t* values,size_t count){
+        for(size_t i=0;i<count;++i){
+            auto it=view.find(keys[i]);
+            if(it==view.end() || it->second!=values[i])return false;
+        }
+        return true;
+    }
+
+    void apply(bool wide,rsp::Registers& regs) const {
+        if(!pc)return;
+        regs[wide?"rip":"eip"]=pc;
+        regs[wide?"rsp":"esp"]=sp;
+        regs["cs"]=cs;regs["ss"]=ss;
+        regs["eflags"]=regs["rflags"]=flags;
+    }
+};
+
 // Resolve only named, executable exports from the kernel selected by VDKG.
 // Breakpoints use the transport's Z1 support. Never patch guest instructions.
 struct KernelStops {
     using Bytes=std::vector<uint8_t>;
-    static constexpr const char* names[]={"RtlAssert","DbgBreakPoint","DbgBreakPointWithStatus"};
+    static constexpr const char* names[]={"RtlAssert","DbgBreakPoint","DbgBreakPointWithStatus","INT 2C"};
     struct Site { uint64_t pc=0; bool armed=false; };
-    std::array<Site,3> sites{};
+    std::array<Site,4> sites{};
+    static constexpr int assertion=3;
     uint64_t image=0;
 
     template<class Read>
@@ -40,9 +107,9 @@ struct KernelStops {
         if(!nf || nf>65536 || !nn || nn>65536 || !fits(functions,4*nf) ||
            !fits(strings,4*nn) || !fits(ordinals,2*nn))return false;
         // Sorted export names permit a bounded lookup even on a large image.
-        std::array<Site,3> found{};
+        std::array<Site,4> found{};
         bool any=false;
-        for(size_t i=0;i<found.size();++i){
+        for(size_t i=0;i<3;++i){
             uint32_t lo=0,hi=nn;
             while(lo<hi){
                 const auto mid=lo+(hi-lo)/2;
@@ -77,7 +144,9 @@ struct KernelStops {
     template<class Client>
     bool change(Client& client,bool enable,uint64_t skip=0){
         bool ok=true;
-        for(auto& s:sites){
+        // Give the assertion vector priority when the stub has limited slots.
+        for(size_t i=0;i<sites.size();++i){
+            auto& s=sites[(i+assertion)%sites.size()];
             if(!s.pc || s.armed==enable || (enable && (s.pc==skip || hit(s.pc)>=0)))continue;
             if(!client.lastStopNotification().empty())return false;
             std::string reply;

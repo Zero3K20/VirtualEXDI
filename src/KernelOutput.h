@@ -277,6 +277,10 @@ public:
         ULONG status=0;
         if(control->GetExecutionStatus(&status)==S_OK && status==DEBUG_STATUS_BREAK)
         {
+            if(text.find("[ExdiVBox] Kernel assertion (INT 2C) at ")==0){
+                control->Execute(DEBUG_OUTCTL_ALL_CLIENTS,"ln @$ip",DEBUG_EXECUTE_NOT_LOGGED);
+                if(control->GetExecutionStatus(&status)!=S_OK || status!=DEBUG_STATUS_BREAK)return;
+            }
             const HRESULT hr=control->Execute(DEBUG_OUTCTL_ALL_CLIENTS,"kv",DEBUG_EXECUTE_NOT_LOGGED);
             if(diagnostic)diagnostic("Kernel breakpoint stack trace",hr);
         }

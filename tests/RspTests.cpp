@@ -52,6 +52,63 @@ static std::string littleHex(uint64_t value, size_t bytes) {
     return out;
 }
 
+static void testInlineAssertion(){
+    using Frame=exdi::AssertionFrame;
+    using Bytes=Frame::Bytes;
+    for(bool wide:{false,true}){
+        // Recreate the ROSBE driver's return PC, with synthetic gate and
+        // stack fields. Check long-mode stack alignment and high bits too.
+        const uint64_t high=wide?0xfffff80500000000ULL:0;
+        const auto idt=high+0x80b94000,handler=high+0x8344af8f;
+        const auto stack=high+0x807cd8b0,site=high+0x8f483946;
+        const unsigned n=wide?16:8;
+        const auto oldSp=wide?stack+56:stack+12;
+        Bytes gate(n),frame(wide?40:12),opcode={0xcd,0x2c};
+        auto put=[](Bytes& b,unsigned at,uint64_t value,unsigned size){
+            for(unsigned i=0;i<size;++i)b.at(at+i)=static_cast<uint8_t>(value>>(8*i));
+        };
+        put(gate,0,handler,2);put(gate,2,wide?16:8,2);
+        put(gate,5,0xee,1);put(gate,6,handler>>16,2);
+        if(wide)put(gate,8,handler>>32,4);
+        auto read=[&](uint64_t addr,uint32_t bytes,Bytes& b){
+            if(addr==idt+0x2c*n)b=gate;
+            else if(addr==stack)b=frame;
+            else if(addr==site)b=opcode;
+            else return false;
+            return bytes==b.size();
+        };
+        CHECK(Frame::gate(wide,idt,256*n-1,read)==handler);
+        CHECK(!Frame::gate(wide,idt,0x2d*n-2,read));
+        CHECK(!Frame::gate(wide,UINT64_MAX,0xfff,read));
+        gate[5]=0x6e;CHECK(!Frame::gate(wide,idt,0xfff,read));
+        gate[5]=0xef;CHECK(Frame::gate(wide,idt,0xfff,read)==handler);
+        gate[2]|=3;CHECK(!Frame::gate(wide,idt,0xfff,read));
+        put(frame,0,site+2,n/2);put(frame,n/2,wide?16:8,2);put(frame,n,0x246,4);
+        if(wide){put(frame,24,oldSp,8);put(frame,32,0x18,2);}
+        const auto ip=wide?"rip":"eip",sp=wide?"rsp":"esp",bp=wide?"rbp":"ebp";
+        rsp::Registers live={{sp,stack},{ip,handler},{bp,oldSp+32},{"ss",wide?0x18u:0x10u}};
+        auto recover=[&](){return Frame::recover(wide,live,read);};
+        auto saved=recover();
+        CHECK(saved.pc==site && saved.sp==oldSp && saved.flags==0x246);
+        auto view=live;
+        saved.apply(wide,view);
+        CHECK(view.at(ip)==site && view.at(sp)==oldSp && view.at(bp)==live.at(bp));
+        CHECK(view.at("eflags")==0x246 && view.at("rflags")==0x246);
+        CHECK(live.at(ip)==handler && live.at(sp)==stack);
+        const char* keys[]={ip,sp};
+        uint64_t echo[]={site,oldSp};
+        CHECK(Frame::unchanged(view,keys,echo,2));
+        echo[1]=stack;
+        CHECK(!Frame::unchanged(view,keys,echo,2));
+        opcode[1]=0x2d;CHECK(!recover().pc);opcode[1]=0x2c;
+        frame[n/2]|=3;CHECK(!recover().pc);frame[n/2]&=0xfc;
+        frame[n]=0;CHECK(!recover().pc);frame[n]=0x46;
+        if(wide){put(frame,24,0x1234,8);CHECK(!recover().pc);put(frame,24,oldSp,8);}
+        frame.pop_back();CHECK(!recover().pc);
+        live.erase(sp);CHECK(!recover().pc);
+    }
+}
+
 static void testKernelStops(){
     using K=exdi::KernelStops;
     using Bytes=K::Bytes;
@@ -107,6 +164,14 @@ static void testKernelStops(){
         CHECK(k.change(stub,false));
         stub.reject="Z1,"+rsp::hex(base+0x2010)+",1";
         CHECK(!k.change(stub,true) && k.hit(base+0x2010)<0 && k.hit(base+0x2000)==0);
+        CHECK(k.change(stub,false));
+        k.sites[K::assertion].pc=base+0x2100;
+        stub.reject.clear();stub.sent.clear();
+        CHECK(k.change(stub,true) && stub.sent.size()==4);
+        CHECK(stub.sent.front()=="Z1,"+rsp::hex(base+0x2100)+",1");
+        CHECK(k.hit(base+0x2100)==K::assertion);
+        CHECK(k.change(stub,false) && !k.active());
+        CHECK(k.change(stub,true,base+0x2100) && k.hit(base+0x2100)<0);
         CHECK(k.change(stub,false));
         stub.stop="S02";CHECK(!k.change(stub,true) && !k.active());
         str(0x3200,"Extent != NULL %s");str(0x3400,"udfs\\cow.c");
@@ -410,6 +475,7 @@ static void testKd64(){
 
 int main() {
     try {
+        testInlineAssertion();
         testKernelStops();
         testPrintInterrupt();
         testAmd64Print();
