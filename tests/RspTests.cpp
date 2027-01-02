@@ -1455,6 +1455,24 @@ int main() {
             CHECK(collect(1,1) && data=="hi" && !lost);
             last={};
             CHECK(collect(2,3) && data=="cdefghij");
+            // Runtime stops only deliver a verified tail, even when the
+            // ring has wrapped and a full history is available.
+            auto atStop=[&](uint32_t offset,uint32_t wraps){
+                return exdi::collectPrint(last,{base,8,base+offset,wraps},read,data,lost,
+                                          exdi::PrintHistory::DeltaOnly);
+            };
+            last={};
+            reads=0;
+            CHECK(atStop(2,3) && data.empty() && !lost && !reads);
+            CHECK(atStop(2,3) && data.empty() && !reads);
+            CHECK(atStop(1,3) && data.empty() && !reads);
+            CHECK(atStop(7,1) && data.empty() && !reads);
+            CHECK(atStop(2,2) && data=="hij" && !lost);
+            CHECK(collect(2,2) && data.empty());
+            last={base,16,base+2,2};
+            CHECK(atStop(2,2) && data.empty() && !lost);
+            CHECK(atStop(4,2) && data=="cd");
+            CHECK(collect(5,2) && data=="e");
             CHECK(!exdi::collectPrint(last,{0xfffffff0u,64,0xfffffff0u,0},read,data,lost));
             ring.assign(131072,'x');
             CHECK(exdi::collectPrint(last,{base,131072,base+100000,0},read,data,lost));
@@ -1791,7 +1809,14 @@ int main() {
             store32(0x80510004,3);
             exdi::PrintCursor stopped;
             CHECK(!exdi::discoverPrint(load,stopped));
-            CHECK(exdi::collectPrint(c,stopped,load,delta,dropped) && delta=="efgh");
+            CHECK(exdi::collectPrint(c,stopped,load,delta,dropped,exdi::PrintHistory::DeltaOnly) && delta=="efgh");
+            exdi::PrintPoller emptyPoller;
+            exdi::PrintCursor emptyCursor;
+            store32(0x80510004,0);
+            store32(0x80510000,0x80520000);
+            CHECK(emptyPoller.poll(load,emptyCursor,delta,dropped)==exdi::PrintPoller::Result::Publish);
+            CHECK(delta.empty() && emptyCursor.valid());
+            CHECK(emptyPoller.poll(load,emptyCursor,delta,dropped)==exdi::PrintPoller::Result::Idle);
             // Reboot with the same buffer and cursor. Memory reads fail
             // for longer than the old three-attempt cutoff.
             exdi::PrintPoller poller;
